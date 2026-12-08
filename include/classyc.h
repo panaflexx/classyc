@@ -35,6 +35,7 @@ struct c2mir_options {
   int dump_mir_stats_p; /* -fdump-mir-stats: print per-module MIR func/insn/call counts after gen */
   int dump_midopt_p; /* -fdump-midopt: timed midopt phases + per-func safety walk (stderr) */
   int fibers_p; /* -ffibers: enable `go` / `await` soft keywords (fiber runtime is explicit: cyfiber.h/chan.h) */
+  int no_devirt_p; /* -fno-devirt: keep every virtual call indirect (devirtualization is on by default) */
   size_t module_num;
   FILE *prepro_output_file; /* non-null for prepro_only_p */
   const char *output_file_name;

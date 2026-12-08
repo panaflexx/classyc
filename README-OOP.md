@@ -260,12 +260,29 @@ built-in higher-order functions stay open-coded.
 ```c
 class Temperature {
     double celsius;
-    prop double Fahrenheit {
+    double Fahrenheit {
         get { return celsius * 9 / 5 + 32; }
         set { celsius = (value - 32) * 5 / 9; }
     }
+    int Samples { get; private set; }        // auto-property
+    double Kelvin => celsius + 273.15;       // read-only, expression-bodied
 };
 ```
+
+C# syntax, no keyword: a member whose declarator is followed by `{ get`
+/ `{ set` (or `=>`) is a property.
+
+### Generic constraints
+
+```c
+class Cage<T : Animal> { ... }
+T Biggest<T : IComparable> (List<T> *xs) { ... }
+Cage<Rock> c;    // error at the use: Rock does not derive from Animal
+```
+
+A constraint (a base class or an interface) is checked where the generic
+is instantiated, so a wrong type argument gets one error at the use
+instead of errors inside the expanded body.
 
 ### Diagnostics
 
@@ -331,9 +348,12 @@ An override reuses its base's slot index. Slot 0 is the destructor.
 
 ### Devirtualization
 
-In JIT mode the whole program is visible, so midopt can do class
-hierarchy analysis: a call to a method that is never overridden, or
-on a `sealed` class, becomes a direct call.
+A program is one compilation unit (JIT and AOT alike), so gen can do
+class hierarchy analysis: a virtual call through a pointer to class S is
+direct when S and every class derived from S run the same body for that
+method (it is never overridden below S, or the override is `sealed`). A
+direct call can then be inlined. `-fno-devirt` keeps every virtual call
+indirect.
 
 ### AOT
 
@@ -499,8 +519,17 @@ Each stage stands on its own and leaves existing programs working.
         long loops; now a frame slot), and MIR's inliner did the same for
         by-value struct arguments (`ext/mir/mir.c`).
         Tests: `sketch/oop-4c-events*.cy`, `cy-validate/val-065-events.cy`.
-- [ ] **5. Polish.** Devirtualization, properties, generic constraints
-      (`where T : I`), `[[reflect]]` method tables and `Invoke`.
+- [ ] **5. Polish.**
+  - [x] **5a. Devirtualization.** In gen (`vcall_devirt_target`): a
+        virtual call whose slot resolves to the same body in the
+        receiver's static class and all its subclasses is a direct call,
+        inlinable like any other; `-fno-devirt` turns it off. Also fixed:
+        a derived class with an empty body (`class B : A { };`) now
+        inherits the virtual slots, so a class below it can override.
+        Tests: `sketch/oop-5a-devirt.cy`, `cy-validate/val-067-devirt.cy`.
+  - [ ] **5b. Properties.** C# syntax (see Properties above).
+  - [ ] **5c. `[[reflect]]` method tables and `Invoke`.**
+  - [ ] **5d. Generic constraints.** `<T : Base>` (see above).
 
 ---
 

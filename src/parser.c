@@ -6691,7 +6691,9 @@ DA (type_spec) {
     }
 
     if (M ('{')) {
-      if (!C ('}') && !M (';')) {
+      /* `class B : A { };` -- an empty derived body still inherits A's
+         members and virtual slots (else a class below B cannot override). */
+      if ((!C ('}') || (struct_p == 3 && base_class != NULL)) && !M (';')) {
         if (struct_p == 3) { // T_CLASS == 3
           node_t last_class = parse_ctx->curr_class;
           node_t last_base = parse_ctx->curr_class_base;

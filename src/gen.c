@@ -4381,6 +4381,30 @@ static int class_string_member_store_p (node_t assign) {
   return fe != NULL && builtin_string_type_p (fe->type);
 }
 
+/* Devirtualization (OOP 5a).  The whole program is one unit, so for a
+   virtual call through a pointer to class S, slot K: if S and every
+   polymorphic class derived from S resolve the slot to the same method body
+   (it is never overridden below S, or it is sealed), return that method's
+   definition: the call can be direct.  NULL: keep the vtable dispatch. */
+static node_t vcall_devirt_target (c2m_ctx_t c2m_ctx, node_t s_tag, int k) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t slots, slot, target;
+  if (c2m_options->no_devirt_p || s_tag == NULL || parse_ctx == NULL
+      || parse_ctx->class_vslots == NULL || (slots = class_vslots_of (c2m_ctx, s_tag)) == NULL)
+    return NULL;
+  slot = NL_EL (slots->u.ops, k);
+  if (slot == NULL || ((intptr_t) slot->attr & VSLOT_ABSTRACT)) return NULL;
+  target = vslot_method (c2m_ctx, s_tag, slot->u.s.s, NULL);
+  if (target == NULL || target->code != N_FUNC_DEF) return NULL;
+  for (size_t i = 0; i + 1 < VARR_LENGTH (node_t, parse_ctx->class_vslots); i += 2) {
+    node_t c = VARR_GET (node_t, parse_ctx->class_vslots, i);
+    if (c != s_tag && class_derives_from_p (c2m_ctx, c, s_tag)
+        && vslot_method (c2m_ctx, c, slot->u.s.s, NULL) != target)
+      return NULL;
+  }
+  return target;
+}
+
 /* `g = v` to a String global (or static local): the global keeps a private
    copy (c2m_str_global_set), so it outlives the scope that built v. */
 static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign) {
@@ -9187,7 +9211,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         if (vcall_idx >= 0 && arg_num == 1 && !struct_p && e->type->mode == TM_PTR
             && e->type->u.ptr_type->mode == TM_CLASS) {
           long hdr_off, vt_off;
-          if (vheader_offsets (c2m_ctx, e->type->u.ptr_type->u.tag_type, "VTable", &hdr_off,
+          node_t dv = vcall_devirt_target (c2m_ctx, e->type->u.ptr_type->u.tag_type, vcall_k);
+          decl_t dvd = dv != NULL ? (decl_t) dv->attr : NULL;
+          if (dvd != NULL && dvd->u.item != NULL) {
+            /* Devirtualized (OOP 5a): every class at or below the receiver's
+               static type runs this body, so call it directly. */
+            VARR_SET (MIR_op_t, call_ops, vcall_idx, MIR_new_ref_op (ctx, dvd->u.item));
+            if (gen_mir_inline_ok_p (c2m_ctx, dvd->decl_spec.inline_p)) inline_p = TRUE;
+          } else if (vheader_offsets (c2m_ctx, e->type->u.ptr_type->u.tag_type, "VTable", &hdr_off,
                                &vt_off)) {
             op_t tp = get_new_temp (c2m_ctx, MIR_T_I64), vt = get_new_temp (c2m_ctx, MIR_T_I64);
             op_t fn = get_new_temp (c2m_ctx, MIR_T_I64);
