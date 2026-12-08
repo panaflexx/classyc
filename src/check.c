@@ -10495,6 +10495,123 @@ if (base != NULL && base->code == N_ID) {
           }
           /* Malformed is_pointer<...>(...); fall through to error */
         }
+        /* x is C / x as C (OOP 3c), parsed as __is<C>(x) / __as<C>(x).
+           Upcasts are static; downcasts on a polymorphic class test the
+           object's header with TypeInfo.Cast. */
+        if (op1->code == N_ID && (strcmp (op1->u.s.s, "__is") == 0 || strcmp (op1->u.s.s, "__as") == 0)
+            && NL_NEXT (op1) != NULL && NL_NEXT (NL_NEXT (op1)) != NULL) {
+          int as_p = op1->u.s.s[2] == 'a';
+          node_t targs = NL_NEXT (op1), cargs = NL_NEXT (targs);
+          node_t tid = NL_HEAD (targs->u.ops), x = NL_HEAD (cargs->u.ops);
+          node_t probe, tdef, repl = NULL, S = NULL;
+          struct type *xt;
+          const char *opname = as_p ? "as" : "is";
+          NL_REMOVE (cargs->u.ops, x);
+          probe = copy_node (c2m_ctx, x);
+          check (c2m_ctx, probe, r);
+          xt = probe->attr != NULL ? ((struct expr *) probe->attr)->type : NULL;
+          tdef = find_def (c2m_ctx, S_REGULARS, tid, curr_scope, NULL);
+          if (xt != NULL && xt->mode == TM_CLASS) {
+            S = xt->u.tag_type;
+            x = new_pos_node1 (c2m_ctx, N_ADDR, POS (x), x);
+          } else if (xt != NULL && xt->mode == TM_PTR && xt->u.ptr_type->mode == TM_CLASS) {
+            S = xt->u.ptr_type->u.tag_type;
+          }
+          if (S == NULL) {
+            error (c2m_ctx, POS (r), "'%s %s' needs a class object or class pointer", opname, tid->u.s.s);
+          } else if (tdef == NULL || tdef->code != N_CLASS) {
+            error (c2m_ctx, POS (r), "'%s %s': %s is not a class", opname, tid->u.s.s, tid->u.s.s);
+          } else {
+            node_t tgt = NULL;
+            if (class_derives_from_p (c2m_ctx, S, tdef)) {
+              tgt = x; /* upcast or same class: only null can fail */
+            } else if (class_derives_from_p (c2m_ctx, tdef, S)) {
+              long hdr, vt;
+              if (!vheader_offsets (c2m_ctx, S, "VTable", &hdr, &vt)) {
+                error (c2m_ctx, POS (r),
+                       "'%s %s' on a %s needs run-time type information: %s has no virtual methods",
+                       opname, tid->u.s.s, TAG_ID (S)->u.s.s, TAG_ID (S)->u.s.s);
+              } else {
+                struct type *tt = create_class_type (c2m_ctx, tdef);
+                node_t fld;
+                set_class_layout (c2m_ctx, tdef, tt);
+                fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (r),
+                                     build_id (c2m_ctx, inject_typeinfo (c2m_ctx, tt), POS (r)),
+                                     build_id (c2m_ctx, "Cast", POS (r)));
+                tgt = new_pos_node2 (c2m_ctx, N_CALL, POS (r), fld,
+                                     new_node2 (c2m_ctx, N_LIST, x, new_i_node (c2m_ctx, hdr, POS (r))));
+              }
+            } else {
+              error (c2m_ctx, POS (r), "'%s %s': a %s can never be a %s", opname, tid->u.s.s,
+                     TAG_ID (S)->u.s.s, tid->u.s.s);
+            }
+            if (tgt != NULL && as_p) {
+              node_t tn = new_node2 (c2m_ctx, N_TYPE,
+                                     new_node1 (c2m_ctx, N_LIST, build_id (c2m_ctx, tid->u.s.s, POS (r))),
+                                     new_pos_node2 (c2m_ctx, N_DECL, POS (r), new_node (c2m_ctx, N_IGNORE),
+                                                    new_node1 (c2m_ctx, N_LIST,
+                                                               new_pos_node1 (c2m_ctx, N_POINTER, POS (r),
+                                                                              new_node (c2m_ctx, N_LIST)))));
+              repl = new_pos_node2 (c2m_ctx, N_CAST, POS (r), tn, tgt);
+            } else if (tgt != NULL) {
+              repl = new_pos_node2 (c2m_ctx, N_NE, POS (r), tgt, new_i_node (c2m_ctx, 0, POS (r)));
+            }
+          }
+          if (repl != NULL) {
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            check (c2m_ctx, repl, NULL);
+            *r = *repl;
+            r->op_link = saved_link;
+            e = r->attr;
+          } else {
+            e = create_basic_type_expr (c2m_ctx, r, TP_INT);
+            if (as_p) { /* void * after an error: no follow-on diagnostics */
+              struct type *vt = create_type (c2m_ctx, NULL);
+              vt->mode = TM_BASIC;
+              vt->u.basic_type = TP_VOID;
+              e->type = create_ptr_type (c2m_ctx, vt);
+            }
+          }
+          break;
+        }
+        /* obj.GetType () (OOP 3c): the dynamic type of a polymorphic object
+           (its header), else the static type's TypeInfo.  A user-defined
+           GetType wins. */
+        if ((op1->code == N_FIELD || op1->code == N_DEREF_FIELD) && NL_NEXT (op1) != NULL
+            && NL_HEAD (NL_NEXT (op1)->u.ops) == NULL && NL_EL (op1->u.ops, 1) != NULL
+            && NL_EL (op1->u.ops, 1)->code == N_ID
+            && strcmp (NL_EL (op1->u.ops, 1)->u.s.s, "GetType") == 0) {
+          node_t obj = NL_HEAD (op1->u.ops), probe = copy_node (c2m_ctx, obj), S = NULL, repl = NULL;
+          struct type *xt;
+          int user_p = FALSE;
+          symbol_t gsym;
+          check (c2m_ctx, probe, r);
+          xt = probe->attr != NULL ? ((struct expr *) probe->attr)->type : NULL;
+          if (xt != NULL && xt->mode == TM_CLASS) S = xt->u.tag_type;
+          else if (xt != NULL && xt->mode == TM_PTR && xt->u.ptr_type->mode == TM_CLASS)
+            S = xt->u.ptr_type->u.tag_type;
+          for (node_t c = S; c != NULL; c = class_base_of (c2m_ctx, c))
+            if (symbol_find (c2m_ctx, S_REGULARS, NL_EL (op1->u.ops, 1), c, &gsym)) user_p = TRUE;
+          if (S != NULL && !user_p) {
+            long hdr, vt;
+            if (vheader_offsets (c2m_ctx, S, "VTable", &hdr, &vt)) {
+              NL_REMOVE (op1->u.ops, obj);
+              repl = new_pos_node2 (c2m_ctx, xt->mode == TM_PTR ? N_DEREF_FIELD : N_FIELD, POS (r), obj,
+                                    build_id (c2m_ctx, "__type", POS (r)));
+            } else {
+              struct type *st = create_class_type (c2m_ctx, S);
+              set_class_layout (c2m_ctx, S, st);
+              repl = new_pos_node1 (c2m_ctx, N_ADDR, POS (r),
+                                    build_id (c2m_ctx, inject_typeinfo (c2m_ctx, st), POS (r)));
+            }
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            check (c2m_ctx, repl, NULL);
+            *r = *repl;
+            r->op_link = saved_link;
+            e = r->attr;
+            break;
+          }
+        }
         /* typeinfo<T>() -> &__ti_<key> (synthesized on first use). */
         if (op1->code == N_ID && strcmp (op1->u.s.s, "typeinfo") == 0) {
           node_t type_args = NL_NEXT (op1);

@@ -5113,6 +5113,7 @@ static node_t right_op (c2m_ctx_t c2m_ctx, int no_err_p, int token, int token2, 
 D (mul_expr) { return left_op (c2m_ctx, no_err_p, T_DIVOP, '*', unary_expr); }
 D (add_expr) { return left_op (c2m_ctx, no_err_p, T_ADDOP, -1, mul_expr); }
 D (sh_expr) { return left_op (c2m_ctx, no_err_p, T_SH, -1, add_expr); }
+static node_t find_class_def_by_name (c2m_ctx_t c2m_ctx, const char *name);
 D (rel_expr) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r, n;
@@ -5125,6 +5126,24 @@ D (rel_expr) {
       P (sh_expr);
       op_append (c2m_ctx, n, r);
       r = n;
+    } else if ((C_SOFT ("is") || C_SOFT ("as")) && parse_ctx->class_defs != NULL) {
+      /* x is C / x as C (OOP 3c): soft keywords followed by a class name;
+         lowered to __is<C>(x) / __as<C>(x), resolved in check. */
+      size_t mk = record_start (c2m_ctx);
+      int as_p = C_SOFT ("as");
+      node_t cid;
+      pos = curr_token->pos;
+      M (T_ID);
+      if (C (T_ID) && curr_token->repr != NULL
+          && find_class_def_by_name (c2m_ctx, curr_token->repr) != NULL) {
+        record_stop (c2m_ctx, mk, FALSE);
+        MN (T_ID, cid);
+        r = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, as_p ? "__as" : "__is", pos),
+                           new_node1 (c2m_ctx, N_LIST, cid), new_node1 (c2m_ctx, N_LIST, r));
+      } else {
+        record_stop (c2m_ctx, mk, TRUE);
+        break;
+      }
     } else if (MP_SOFT ("in", pos)) {
       /* "key" in dict  —  dict key-existence check (soft keyword) */
       n = new_pos_node1 (c2m_ctx, N_IN, pos, r);
@@ -9319,6 +9338,17 @@ static const char *const exception_prelude =
   "  const char *Name; unsigned long Size; int Kind; TypeInfo *Elem;\n"
   "  FieldInfo *Fields; int NFields; TypeInfo *Base;\n"
   "  void **VTable; void *Free;\n"
+  "  int Is (TypeInfo *t) {\n"
+  "    for (TypeInfo *p = this; p != 0; p = p.Base) if (p == t) return 1;\n"
+  "    return 0;\n"
+  "  }\n"
+  /* x as C on a polymorphic object: OBJ if its dynamic type (header at
+     byte OFF) is this type or derives from it, else 0. */
+  "  void *Cast (void *obj, long off) {\n"
+  "    if (obj == 0) return 0;\n"
+  "    TypeInfo *t = *(TypeInfo **) ((char *) obj + off);\n"
+  "    return t != 0 && t.Is (this) ? obj : 0;\n"
+  "  }\n"
   "  FieldInfo *Field (const char *name) {\n"
   "    for (int i = 0; i < NFields; i++) {\n"
   "      const char *a = Fields[i].Name, *b = name;\n"

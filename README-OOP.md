@@ -398,8 +398,19 @@ Each stage stands on its own and leaves existing programs working.
       overloaded virtuals, signature mismatch, instantiating an abstract
       class (`new`, by value, `C (...)`). Not yet: generic classes with
       virtuals, `sealed class`. Tests: `sketch/oop-3b-virtual*.cy`.
-- [ ] **3c. Type tests.** `GetType ()`, `is` / `as` (via the header),
-      built-in exceptions as classes under `Exception`.
+- [x] **3c. Type tests.** `x is C` / `x as C` (soft keywords, relational
+      precedence): upcasts and same-class tests are static (only null
+      fails); downcasts on a polymorphic class read the header through
+      `TypeInfo.Cast (obj, header_offset)`; unrelated classes and
+      downcasts without virtual methods are errors.  `obj.GetType ()`
+      returns the header on polymorphic objects, else the static
+      `typeinfo<C> ()` (a user-defined `GetType` wins).  New prelude
+      methods `TypeInfo.Is (t)` and `TypeInfo.Cast`.
+      Tests: `sketch/oop-3c-typetests*.cy`.
+- [ ] **3d. Built-in exceptions as classes** under a root exception
+      class.  Open: `Exception` is today the catch-record struct and
+      `NullException` etc. are enum ids used by `throw (Id, "msg")`, so
+      making them classes needs a compatibility decision.
 - [ ] **4. Storable closures.** `Func<>`, `Event<>`, environments as
       polymorphic classes.
 - [ ] **5. Polish.** Devirtualization, properties, generic constraints
