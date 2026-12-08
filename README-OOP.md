@@ -282,10 +282,18 @@ function-pointer fields are `ref_data` relocations, which `b2obj` /
 
 Each stage stands on its own and leaves existing programs working.
 
-- [ ] **1. Itable `Any<I>`.** Static per-(class, interface) itables;
-      `Any<I>` becomes a two-word value. Removes the per-wrap heap
-      allocation. Existing `val-012`, `val-013`, `val-014`, `val-059` and
-      `examples/test-any*.cy` must keep passing.
+- [x] **1a. Shared itables inside the existing handle.** `Any<I>*` keeps
+      its owning, arena-tracked semantics, but the handle is now
+      `{ data, itab }` and points at one static `__itab_<I>_<C>` per
+      (interface, class) instead of copying every slot into each object
+      (40 → 16 bytes for a 3-method interface). Source-compatible: all
+      Any tests produce identical output in JIT, interpreter and AOT.
+- [ ] **1b. By-value `Any<I>`.** `Any<I>` without `*` as a non-owning
+      two-word `{ obj*, itab* }` view: no allocation, no arena entry,
+      reusing the 1a itables. `Any<I>*` stays the owning form.
+- [ ] **1c. Itables in gen.** Emit itables and thunks from the class
+      model instead of synthesizing source text and reparsing it, which
+      is the base Stage 3's vtables will build on.
 - [ ] **2. TypeInfo and exceptions as classes.** `typeof (T)`,
       `GetType ()`, `is` / `as`, catch by type, field descriptors, dict
       binding moved onto them.
@@ -307,6 +315,6 @@ Each stage stands on its own and leaves existing programs working.
 - Should the `new` modifier for hiding exist at all, or should hiding a
   virtual simply be an error?
 - Are interface default methods (C# 8 style) worth having?
-- Should `Any<I>` keep owning its object (today it deletes through the
-  dtor slot) or become a non-owning view, with ownership left to the
-  caller?
+- `Any<I>*` (owning handle) and `Any<I>` (non-owning view) now both
+  exist in the plan. Is that split clear enough, or should the view get
+  its own name (`Ref<I>`)?

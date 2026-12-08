@@ -15,7 +15,7 @@
  *      name of T as a string literal, so a generic body can compare the
  *      concrete type stored in an Any<I> handle against T.
  *
- * The Any<I> handle layout (data + dtor + method slots) is unchanged; the
+ * The Any<I> handle layout (data first, then the itable pointer) is unchanged; the
  * type tag is kept in a tiny side-registry keyed by handle pointer, which
  * any<I>(x) caller must register via asit_register_type.  Interface-T
  * conformance (Is<Shape>, As<Shape>) uses a header-side class→interfaces
@@ -141,11 +141,11 @@ class Is<T> {
 };
 
 /* As<T>.Of returns the raw concrete pointer (T*) for concrete T.
-   For interface T, use Is<I>.Of to check conformance, then cast the
-   original Any<I>* handle to Any<J>* directly — the handle's vtable
-   slots work for any interface the concrete type satisfies.  As<I>.Of
-   is not suitable for interface T because it returns the concrete
-   pointer, not a re-erased handle. */
+   For interface T, use Is<J>.Of to check conformance, then re-erase the
+   concrete object with any<J>((C*)As<C>.Of(h)).  Do NOT cast an Any<I>*
+   to Any<J>*: each interface has its own itable layout, so the slots
+   would not line up.  As<J>.Of is not suitable for interface T because
+   it returns the concrete pointer, not a re-erased handle. */
 class As<T> {
     static void* Of(void* h) {
         if (Is<T>.Of(h))

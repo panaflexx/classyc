@@ -7633,9 +7633,10 @@ static size_t lex_source_into_tokens (c2m_ctx_t c2m_ctx, const char *src, pos_t 
 }
 
 /* Step 2.1 — synthesize the erased handle class __Any_<I> on first reference.
-   Layout: `void* data; void (*dtor)(void*);` plus one `(*<m>_fn)(...)` slot per
-   interface method, one accessor method per slot that forwards through it, and a
-   destructor that calls dtor.  Built as ClassyC source and reparsed through the
+   Layout: `void* data; const struct __ITab_<I>* itab;` where the itable holds
+   `void (*dtor)(void*)` plus one `(*<m>_fn)(...)` slot per interface method and
+   is shared by every handle of the same concrete class.  One accessor method per
+   interface method forwards through the itable; the destructor calls itab->dtor.  Built as ClassyC source and reparsed through the
    normal class path so all existing layout/scope/check/gen machinery applies.
    Returns an N_ID naming the synthesized class. */
 static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, pos_t pos) {
@@ -7668,10 +7669,14 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
 #define SB_PUTS(s) varr_str_push (sb, (s))
 
   VARR_CREATE (char, sb, alloc, 1024);
-  SB_PUTS ("class ");
-  SB_PUTS (struct_name_u);
+
+  /* Shared interface table (itable) for I: one static instance per concrete
+     class C (emitted by synthesize_any_thunks as __itab_<I>_<C>), so a handle
+     carries a single pointer instead of a per-object copy of every slot.
+        struct __ITab_<I> { void (*dtor)(void*); <ret> (*<m>_fn)(void*, ...); ... }; */
+  SB_PUTS ("struct __ITab_");
+  SB_PUTS (iface_name);
   SB_PUTS (" {\n");
-  SB_PUTS ("void* data;\n");
   SB_PUTS ("void (*dtor)(void*);\n");
 
   /* One function-pointer slot per interface method:
@@ -7694,9 +7699,20 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
       }
     SB_PUTS (");\n");
   }
+  SB_PUTS ("};\n");
 
-  /* One accessor method per interface method, forwarding through its slot:
-        <ret> <name>(<params>) { [return] this.<name>_fn(this.data [, __aN...]); } */
+  /* The handle: the wrapped object first (asit.h reads it as *(void**)h),
+     then the itable pointer. */
+  SB_PUTS ("class ");
+  SB_PUTS (struct_name_u);
+  SB_PUTS (" {\n");
+  SB_PUTS ("void* data;\n");
+  SB_PUTS ("const struct __ITab_");
+  SB_PUTS (iface_name);
+  SB_PUTS ("* itab;\n");
+
+  /* One accessor method per interface method, forwarding through the itable:
+        <ret> <name>(<params>) { [return] this.itab-><name>_fn(this.data [, __aN...]); } */
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
     node_t spec, mid, plist;
     int ret_ptr, idx, nparams = 0, is_void;
@@ -7718,11 +7734,9 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
     nparams = idx;
     SB_PUTS (") { ");
     if (is_void) {
-      SB_PUTS ("if (this.");
-      SB_PUTS (mid->u.s.s);
-      SB_PUTS ("_fn) this.");
+      SB_PUTS ("if (this.itab) this.itab->");
     } else {
-      SB_PUTS ("return this.");
+      SB_PUTS ("return this.itab->");
     }
     SB_PUTS (mid->u.s.s);
     SB_PUTS ("_fn(this.data");
@@ -7737,7 +7751,7 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
   /* Destructor: owns the concrete object, freeing it through dtor. */
   SB_PUTS ("~");
   SB_PUTS (struct_name_u);
-  SB_PUTS ("() { if (this.dtor) this.dtor(this.data); }\n");
+  SB_PUTS ("() { if (this.itab) this.itab->dtor(this.data); }\n");
   SB_PUTS ("};\n");
   /* Per-interface destructor thunk used by the object arena: `delete handle`
      runs ~__Any_I (freeing the wrapped concrete) then frees the handle. */
@@ -7880,7 +7894,8 @@ static int any_thunk_register_p (c2m_ctx_t c2m_ctx, const char *thunk_name) {
    Generates, as ClassyC source reparsed through the normal paths:
      static <R> __thunk_<m>_<C>(void* p, ...) { [return] ((C*)p)->m(...); }
      static void __thunk_dtor_<C>(void* p)     { delete (C*)p; }
-     static __Any_<I>* __any_make_<I>_<C>(C* o) { heap handle + slot fills; }
+     static const struct __ITab_<I> __itab_<I>_<C> = { dtor, m1, ... };
+     static __Any_<I>* __any_make_<I>_<C>(C* o) { heap handle -> &__itab_<I>_<C>; }
    Returns an N_LIST of the new top-level items to inject (NULL if already
    generated for this (C, I)).  *FACTORY_NAME_OUT receives the factory name in
    both cases.  No closures: each thunk captures only the concrete TYPE. */
@@ -7992,7 +8007,29 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
     }
   }
 
-  /* Factory: allocate the handle and wire up its slots. */
+  /* The shared itable for (I, C): read-only after init, one per pair (this
+     function runs once per pair, see the dedup above).  Slot order matches
+     struct __ITab_<I>: dtor first, then the interface methods in order. */
+  SB_PUTS ("static const struct __ITab_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" __itab_");
+  SB_PUTS (iface_name);
+  VARR_PUSH (char, sb, '_');
+  SB_PUTS (concrete_name);
+  SB_PUTS (" = { __thunk_dtor_");
+  SB_PUTS (concrete_name);
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    node_t spec, mid, plist;
+    int ret_ptr;
+    if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+    SB_PUTS (", __thunk_");
+    SB_PUTS (mid->u.s.s);
+    VARR_PUSH (char, sb, '_');
+    SB_PUTS (concrete_name);
+  }
+  SB_PUTS (" };\n");
+
+  /* Factory: allocate the handle and point it at the shared itable. */
   SB_PUTS ("static ");
   SB_PUTS (struct_name);
   SB_PUTS ("* ");
@@ -8007,21 +8044,11 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
   SB_PUTS (struct_name);
   SB_PUTS ("));\n");
   SB_PUTS ("__h->data = (void*)__obj;\n");
-  SB_PUTS ("__h->dtor = __thunk_dtor_");
+  SB_PUTS ("__h->itab = &__itab_");
+  SB_PUTS (iface_name);
+  VARR_PUSH (char, sb, '_');
   SB_PUTS (concrete_name);
   SB_PUTS (";\n");
-  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
-    node_t spec, mid, plist;
-    int ret_ptr;
-    if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
-    SB_PUTS ("__h->");
-    SB_PUTS (mid->u.s.s);
-    SB_PUTS ("_fn = __thunk_");
-    SB_PUTS (mid->u.s.s);
-    VARR_PUSH (char, sb, '_');
-    SB_PUTS (concrete_name);
-    SB_PUTS (";\n");
-  }
   /* Register the handle in the scope-bound object arena so it is reclaimed
      automatically when its scope exits (running ~__Any_I, which frees the
      wrapped concrete object via the dtor slot). */
