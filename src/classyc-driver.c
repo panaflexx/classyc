@@ -2,6 +2,9 @@
    Copyright (C) 2020-2024 Vladimir Makarov <vmakarov.gcc@gmail.com>.
 */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* dladdr (classyc-stacktrace.h) */
+#endif
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -1500,8 +1503,9 @@ int main (int argc, char *argv[], char *env[]) {
                    real_usec_time () - start_time);
         if (optimize_level >= 0)
           MIR_gen_set_optimize_level (main_ctx, (unsigned) optimize_level);
-        /* Match MIR_gen -On.  Unspecified (-1) is MIR default 2. */
-        MIR_set_inline_level (optimize_level >= 0 ? optimize_level : 2);
+        /* Match MIR_gen -On.  Unspecified (-1) is MIR default 2.  -g keeps
+           every call as a frame (stack traces, debugger). */
+        MIR_set_inline_level (options.debug_info_p ? 0 : optimize_level >= 0 ? optimize_level : 2);
         if (gen_debug_level >= 0) {
           MIR_gen_set_debug_file (main_ctx, stderr);
           MIR_gen_set_debug_level (main_ctx, gen_debug_level);
@@ -1527,14 +1531,15 @@ int main (int argc, char *argv[], char *env[]) {
           fprintf (stderr, "MIR link finish        -- %.0f msec\n",
                    (real_usec_time () - start_time) / 1000.0);
         }
-        if (options.debug_info_p) {
-          classyc_register_jit_funcs (main_ctx);
-          cstktr_mir_ctx = main_ctx; /* enable lazy lookup for -el/-eb */
-          classyc_install_crash_handlers ();
-          if (options.verbose_p)
-            fprintf (stderr, "stack-trace handlers installed (%zu funcs registered)\n",
-                     cstktr_count);
-        }
+        /* Stack traces for crashes and uncaught exceptions: function names
+           always; parameters and source lines with -g. */
+        classyc_register_jit_funcs (main_ctx);
+        cstktr_mir_ctx = main_ctx; /* enable lazy lookup for -el/-eb */
+        classyc_install_crash_handlers ();
+        cy__exc_trace_hook = classyc_exc_stacktrace;
+        if (options.verbose_p)
+          fprintf (stderr, "stack-trace handlers installed (%zu funcs registered)\n",
+                   cstktr_count);
         fun_addr = main_func->addr;
         start_time = real_usec_time ();
         result_code = call_jit_main (fun_addr, fun_argc, (void *) fun_argv, env);

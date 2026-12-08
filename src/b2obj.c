@@ -2800,7 +2800,13 @@ int main(int argc, char **argv) {
         const char *opt = getenv("B2OBJ_OPT");
         int level = opt_level >= 0 ? opt_level : (opt != NULL ? atoi(opt) : 1);
         MIR_gen_set_optimize_level(ctx, (unsigned)level);
-        MIR_set_inline_level(level);
+        /* A -g build (modules carry source files) keeps every call as a
+           frame, for gdb and stack traces -- as the classyc JIT does. */
+        int debug_p = 0;
+        for (MIR_module_t m = DLIST_HEAD(MIR_module_t, *MIR_get_module_list(ctx)); m != NULL;
+             m = DLIST_NEXT(MIR_module_t, m))
+            if (m->num_source_files > 0) debug_p = 1;
+        MIR_set_inline_level(debug_p ? 0 : level);
         DBG("optimize level = %d", level);
     }
     DBG("starting MIR_link (eager code generation of all functions)");

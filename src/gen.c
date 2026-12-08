@@ -206,7 +206,11 @@ struct gen_ctx {
   MIR_item_t cy_defer_checkpoint_proto, cy_defer_checkpoint_item; /* size_t cy_defer_checkpoint(void) */
   MIR_item_t cy_defer_discard_one_proto, cy_defer_discard_one_item; /* void cy_defer_discard_one(void) */
   MIR_item_t cy_defer_release_to_proto, cy_defer_release_to_item; /* void cy_defer_release_to(mark) */
-  MIR_item_t safety_trap_proto, safety_trap_item;       /* void  _safety_trap(reason,fid,line) */
+  MIR_item_t safety_trap_proto, safety_trap_item;       /* void  _safety_trap(reason,file,line) */
+  const char *gen_fname;           /* source file of the node being generated */
+  const char *guard_fname;         /* cached file-name literal for guards: */
+  MIR_item_t guard_fname_item;     /*   its data item, valid in guard_fname_module */
+  MIR_module_t guard_fname_module;
   MIR_item_t cy_safe_alloc_proto, cy_safe_alloc_item;  /* void *cy_safe_alloc(size)           */
   MIR_item_t cy_safe_free_proto,  cy_safe_free_item;   /* void  cy_safe_free(ptr,line)        */
   MIR_item_t cy_safe_deref_proto, cy_safe_deref_item;  /* void  cy_safe_deref(ptr,line)       */
@@ -419,6 +423,10 @@ struct gen_ctx {
 #define cy_defer_release_to_item gen_ctx->cy_defer_release_to_item
 #define cy_setjmp_proto gen_ctx->cy_setjmp_proto
 #define cy_setjmp_item gen_ctx->cy_setjmp_item
+#define gen_fname gen_ctx->gen_fname
+#define guard_fname gen_ctx->guard_fname
+#define guard_fname_item gen_ctx->guard_fname_item
+#define guard_fname_module gen_ctx->guard_fname_module
 #define safety_trap_proto gen_ctx->safety_trap_proto
 #define safety_trap_item gen_ctx->safety_trap_item
 #define cy_safe_alloc_proto gen_ctx->cy_safe_alloc_proto
@@ -2855,6 +2863,26 @@ static void safety_ensure_imports (c2m_ctx_t c2m_ctx) {
              "ptr line");
 }
 
+/* The source file name for a guard's _safety_trap call (uncaught
+   messages: "Unhandled NullException: ... at file:line"): one string
+   literal per file and module. */
+static MIR_op_t guard_file_op (c2m_ctx_t c2m_ctx) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_module_t module = DLIST_TAIL (MIR_module_t, *MIR_get_module_list (ctx));
+  if (gen_fname == NULL) return MIR_new_int_op (ctx, 0);
+  if (guard_fname_item == NULL || guard_fname != gen_fname || guard_fname_module != module) {
+    char buff[50];
+    _MIR_get_temp_item_name (ctx, module, buff, sizeof (buff));
+    guard_fname_item
+      = MIR_new_string_data (ctx, buff, (MIR_str_t){strlen (gen_fname) + 1, gen_fname});
+    move_item_to_module_start (module, guard_fname_item);
+    guard_fname = gen_fname;
+    guard_fname_module = module;
+  }
+  return MIR_new_ref_op (ctx, guard_fname_item);
+}
+
 /* Guard: if ptr_op == 0 (NULL), call _safety_trap(2, 0, line).
    ptr_op must already be an I64 register (use force_reg before calling). */
 static void gen_null_check (c2m_ctx_t c2m_ctx, op_t ptr_op, long line) {
@@ -2867,7 +2895,7 @@ static void gen_null_check (c2m_ctx_t c2m_ctx, op_t ptr_op, long line) {
   emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
          ptr_op.mir_op, zero_op.mir_op);
   trap_args[0] = MIR_new_int_op (ctx, 2); /* reason: null-ptr */
-  trap_args[1] = zero_op.mir_op;
+  trap_args[1] = guard_file_op (c2m_ctx);
   trap_args[2] = MIR_new_int_op (ctx, line);
   gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
@@ -2885,7 +2913,7 @@ static void gen_div_zero_check (c2m_ctx_t c2m_ctx, op_t divisor_op, long line) {
   emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
          divisor_op.mir_op, zero_op.mir_op);
   trap_args[0] = MIR_new_int_op (ctx, 3); /* reason: arithmetic */
-  trap_args[1] = zero_op.mir_op;
+  trap_args[1] = guard_file_op (c2m_ctx);
   trap_args[2] = MIR_new_int_op (ctx, line);
   gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
@@ -2909,7 +2937,7 @@ static void gen_div_overflow_check (c2m_ctx_t c2m_ctx, op_t dividend_op, op_t di
   emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
          dividend_op.mir_op, MIR_new_int_op (ctx, min_val));
   trap_args[0] = MIR_new_int_op (ctx, 3); /* reason: arithmetic */
-  trap_args[1] = zero_op.mir_op;
+  trap_args[1] = guard_file_op (c2m_ctx);
   trap_args[2] = MIR_new_int_op (ctx, line);
   gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
@@ -2928,7 +2956,7 @@ static void gen_oob_check (c2m_ctx_t c2m_ctx, op_t idx_op, MIR_op_t len_op, long
   emit3 (c2m_ctx, MIR_UBLT, MIR_new_label_op (c2m_ctx->ctx, ok_label),
          idx_op.mir_op, len_op);
   trap_args[0] = MIR_new_int_op (c2m_ctx->ctx, 1); /* reason: out-of-bounds */
-  trap_args[1] = zero_op.mir_op;
+  trap_args[1] = guard_file_op (c2m_ctx);
   trap_args[2] = MIR_new_int_op (c2m_ctx->ctx, line);
   gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
@@ -3102,7 +3130,7 @@ static void gen_shift_range_check (c2m_ctx_t c2m_ctx, op_t count_op, int width_b
   emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, ok_label));
   emit_label_insn_opt (c2m_ctx, trap_label);
   trap_args[0] = MIR_new_int_op (ctx, 5); /* reason: shift out of range */
-  trap_args[1] = zero_op.mir_op;
+  trap_args[1] = guard_file_op (c2m_ctx);
   trap_args[2] = MIR_new_int_op (ctx, line);
   gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
@@ -3126,7 +3154,7 @@ static void gen_vla_size_check (c2m_ctx_t c2m_ctx, op_t size_op, long line) {
   emit3 (c2m_ctx, MIR_BGT, MIR_new_label_op (ctx, ok_label),
          sz.mir_op, zero_op.mir_op);
   trap_args[0] = MIR_new_int_op (ctx, 3); /* reason: arithmetic */
-  trap_args[1] = zero_op.mir_op;
+  trap_args[1] = guard_file_op (c2m_ctx);
   trap_args[2] = MIR_new_int_op (ctx, line);
   gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
@@ -5908,7 +5936,7 @@ static int try_open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_
             MIR_op_t trap_args[3];
             safety_ensure_imports (c2m_ctx);
             trap_args[0] = MIR_new_int_op (ctx, 1);
-            trap_args[1] = zero_op.mir_op;
+            trap_args[1] = guard_file_op (c2m_ctx);
             trap_args[2] = MIR_new_int_op (ctx, (long) POS (func_def).lno);
             gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
           }
@@ -6451,6 +6479,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   unsigned long long ull;
   int expr_attr_p, stmt_p;
 
+  {
+    pos_t p = POS (r);
+    if (p.fname != NULL && p.lno > 0) gen_fname = p.fname;
+  }
   /* Update source location from the AST node for debug info (only with -g) */
   if (c2m_options->debug_info_p) {
     pos_t p = POS (r);
@@ -9093,6 +9125,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                                                 : MIR_CALL),
                                     VARR_LENGTH (MIR_op_t, call_ops) - ops_start,
                                     VARR_ADDR (MIR_op_t, call_ops) + ops_start);
+      /* -g: the call is on the call expression's line (the arguments may
+         have moved curr_src_line); stack traces map return addresses here. */
+      if (c2m_options->debug_info_p && POS (r).lno > 0 && curr_src_file_id != 0)
+        MIR_insn_set_source_loc (call_insn, curr_src_file_id, (uint32_t) POS (r).lno,
+                                 (uint16_t) (POS (r).ln_pos > 0 ? POS (r).ln_pos : 0));
       MIR_append_insn (ctx, curr_func, call_insn);
       res = target_gen_post_call_res_code (c2m_ctx, func_type->u.func_type->ret_type, res,
                                            call_insn, ops_start);

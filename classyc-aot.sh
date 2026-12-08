@@ -204,7 +204,8 @@ if [ -f "$csrc_dir/mir-aot-runtime.c" ]; then
   rt_cmd=("$CC" -O2)
   [ "$debug" -eq 1 ] && rt_cmd+=(-g)
   [ "$chanfibers" -eq 1 ] && rt_cmd+=(-DCHANFIBERS -I "${ccchan_dir}")
-  rt_cmd+=(-c -I "${include_dir}" -I "${mir_dir}" "$csrc_dir/mir-aot-runtime.c" -o "$rt_obj")
+  rt_cmd+=(-fno-omit-frame-pointer)   # stack traces walk frame records
+  rt_cmd+=(-c -I "${include_dir}" -I "${mir_dir}" -I "$csrc_dir" "$csrc_dir/mir-aot-runtime.c" -o "$rt_obj")
   echo "${rt_cmd[@]}"
   run "${rt_cmd[@]}"
   link_objects+=("$rt_obj")
@@ -281,6 +282,9 @@ link_cmd=("$CC" -o "$output")
 
 # Keep DWARF in the final binary when building a debug executable.
 [ "$debug" -eq 1 ] && link_cmd+=(-g)
+# Export the program's functions so crash / uncaught-exception traces can
+# name them (dladdr).  macOS executables export them already.
+[ "$(uname -s)" != "Darwin" ] && link_cmd+=(-rdynamic)
 
 # Append arrays safely (this avoids unbound variable errors on Bash 3.2)
 [ ${#objects[@]} -gt 0 ] && link_cmd+=("${objects[@]}")

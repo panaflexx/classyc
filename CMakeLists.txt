@@ -219,7 +219,7 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/
 #   - mir-tls.c + the ext/mir headers: needed for mir-tls.c's own compile
 #     step, and for `classyc-aot --with-mir` (e.g. bootstrapping classyc
 #     itself against the real MIR API).
-install(FILES ${CMAKE_SOURCE_DIR}/src/mir-aot-runtime.c
+install(FILES ${CMAKE_SOURCE_DIR}/src/mir-aot-runtime.c ${CMAKE_SOURCE_DIR}/src/cstktr-demangle.h
     DESTINATION ${CMAKE_INSTALL_DATADIR}/classyc/runtime
 )
 install(FILES ${CMAKE_SOURCE_DIR}/${MIRDIR}/mir-tls.c

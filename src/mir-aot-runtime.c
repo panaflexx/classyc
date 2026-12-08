@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* dladdr */
+#endif
 #include <stdint.h>
 
 #define C2M_STR_API
@@ -24,6 +27,183 @@
 #ifdef CHANFIBERS
 #define CYFIBER_IMPLEMENTATION
 #include "cyfiber.h"
+#endif
+
+/* ------------------------------------------------------------------ */
+/*  Stack traces for AOT programs: crashes (SIGSEGV, ...) and uncaught  */
+/*  exceptions print the program's frames, named through dladdr (the    */
+/*  executable is linked -rdynamic).  No source lines: those live in    */
+/*  the DWARF of -g builds, for gdb.  Frames are followed through the   */
+/*  frame records MIR code keeps; the walk stops after main.            */
+/* ------------------------------------------------------------------ */
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(CLASSYC_NO_AOT_TRACE)
+#include <dlfcn.h>
+#include <signal.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
+#include "cstktr-demangle.h"
+
+static void aot_tr_writes (const char *s) {
+  ssize_t r = write (STDERR_FILENO, s, strlen (s));
+  (void) r;
+}
+
+/* Runtime-internal frames above the program's (the exception runtime). */
+static int aot_tr_runtime_name_p (const char *n) {
+  return n == NULL || strncmp (n, "cy_", 3) == 0 || strncmp (n, "cy__", 4) == 0
+         || strcmp (n, "_safety_trap") == 0 || strncmp (n, "aot_tr_", 7) == 0;
+}
+
+static int aot_tr_run_len, aot_tr_printed;
+static const char *aot_tr_run_name;
+
+static void aot_tr_flush_run (void) {
+  if (aot_tr_run_len > 1) {
+    char buf[64];
+    snprintf (buf, sizeof (buf), "  ... repeated %d more times\n", aot_tr_run_len - 1);
+    aot_tr_writes (buf);
+  }
+  aot_tr_run_len = 0;
+}
+
+/* Print the frame at PC; returns 1 once main has been printed. */
+static int aot_tr_frame (uintptr_t pc, int ret_addr_p) {
+  Dl_info info;
+  const char *name = NULL, *lib = NULL;
+  if (dladdr ((void *) (ret_addr_p ? pc - 1 : pc), &info) != 0) {
+    name = info.dli_sname;
+    lib = info.dli_fname;
+  }
+  if (aot_tr_run_len > 0 && name != NULL && name == aot_tr_run_name) {
+    aot_tr_run_len++;
+    return 0;
+  }
+  aot_tr_flush_run ();
+  aot_tr_writes ("  at ");
+  if (name != NULL) {
+    aot_tr_writes (cstktr_demangle (name));
+    aot_tr_writes ("()");
+    if (lib != NULL && strstr (lib, ".so") != NULL) { /* a library frame */
+      const char *base = lib;
+      for (const char *p = lib; *p; p++)
+        if (*p == '/') base = p + 1;
+      aot_tr_writes ("  [");
+      aot_tr_writes (base);
+      aot_tr_writes ("]");
+    }
+  } else {
+    char buf[40];
+    snprintf (buf, sizeof (buf), "<native 0x%lx>", (unsigned long) pc);
+    aot_tr_writes (buf);
+  }
+  aot_tr_writes ("\n");
+  aot_tr_run_name = name;
+  aot_tr_run_len = 1;
+  aot_tr_printed++;
+  return name != NULL && strcmp (name, "main") == 0;
+}
+
+/* Walk frame records from FP (0: from this call); SKIP_RUNTIME_P drops
+   the exception runtime's own frames at the top. */
+__attribute__ ((noinline)) static void aot_tr_walk (uintptr_t fp, int skip_runtime_p) {
+  if (fp == 0) fp = (uintptr_t) __builtin_frame_address (0); /* a live record */
+  for (int i = 0; i < 100000 && fp >= 0x1000 && (fp & (sizeof (void *) - 1)) == 0; i++) {
+    uintptr_t *frame = (uintptr_t *) fp;
+    uintptr_t next_fp = frame[0], ret = frame[1];
+    if (ret == 0) break;
+    if (skip_runtime_p) {
+      Dl_info info;
+      if (dladdr ((void *) (ret - 1), &info) != 0 && aot_tr_runtime_name_p (info.dli_sname)) {
+        fp = next_fp;
+        continue;
+      }
+      skip_runtime_p = 0;
+    }
+    if (aot_tr_printed >= 64) {
+      aot_tr_flush_run ();
+      aot_tr_writes ("  ... (more frames not shown)\n");
+      break;
+    }
+    if (aot_tr_frame (ret, 1)) break;
+    if (next_fp <= fp) break;
+    fp = next_fp;
+  }
+  aot_tr_flush_run ();
+}
+
+static void aot_tr_exc_hook (void) {
+  aot_tr_run_len = aot_tr_printed = 0;
+  aot_tr_walk (0, 1);
+}
+
+static void aot_tr_crash (int sig, siginfo_t *si, void *ucv) {
+  static volatile sig_atomic_t busy = 0;
+  uintptr_t pc = 0, fp = 0, lr = 0;
+  char buf[96];
+  if (busy) _exit (128 + sig);
+  busy = 1;
+#if defined(__linux__) && defined(__aarch64__)
+  ucontext_t *uc = (ucontext_t *) ucv;
+  pc = uc->uc_mcontext.pc;
+  fp = uc->uc_mcontext.regs[29];
+  lr = uc->uc_mcontext.regs[30];
+#elif defined(__linux__) && defined(__x86_64__)
+  ucontext_t *uc = (ucontext_t *) ucv;
+  pc = uc->uc_mcontext.gregs[REG_RIP];
+  fp = uc->uc_mcontext.gregs[REG_RBP];
+#elif defined(__APPLE__) && defined(__aarch64__)
+  ucontext_t *uc = (ucontext_t *) ucv;
+  pc = uc->uc_mcontext->__ss.__pc;
+  fp = uc->uc_mcontext->__ss.__fp;
+  lr = uc->uc_mcontext->__ss.__lr;
+#elif defined(__APPLE__) && defined(__x86_64__)
+  ucontext_t *uc = (ucontext_t *) ucv;
+  pc = uc->uc_mcontext->__ss.__rip;
+  fp = uc->uc_mcontext->__ss.__rbp;
+#endif
+  fflush (stdout);
+  snprintf (buf, sizeof (buf), "\n%s at 0x%lx\n",
+            sig == SIGSEGV  ? "Segmentation fault (SIGSEGV)"
+            : sig == SIGBUS ? "Bus error (SIGBUS)"
+            : sig == SIGFPE ? "Floating-point exception (SIGFPE)"
+            : sig == SIGILL ? "Illegal instruction (SIGILL)"
+                            : "Aborted (SIGABRT)",
+            (unsigned long) (si != NULL ? (uintptr_t) si->si_addr : 0));
+  aot_tr_writes (buf);
+  aot_tr_run_len = aot_tr_printed = 0;
+  int done = pc != 0 && aot_tr_frame (pc, 0);
+  if (!done && lr != 0 && fp >= 0x1000 && ((uintptr_t *) fp)[1] != lr) /* leaf callee */
+    done = aot_tr_frame (lr, 1);
+  if (!done) aot_tr_walk (fp, 0);
+  else aot_tr_flush_run ();
+  aot_tr_writes ("\n");
+  signal (sig, SIG_DFL); /* re-raise: the usual exit status and core dump */
+  raise (sig);
+}
+
+__attribute__ ((constructor)) static void aot_tr_install (void) {
+  static char altstack[64 * 1024]; /* a stack overflow still gets a trace */
+  stack_t ss;
+  struct sigaction sa;
+  ss.ss_sp = altstack;
+  ss.ss_size = sizeof (altstack);
+  ss.ss_flags = 0;
+  sigaltstack (&ss, NULL);
+  memset (&sa, 0, sizeof (sa));
+  sa.sa_sigaction = aot_tr_crash;
+  sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
+  sigemptyset (&sa.sa_mask);
+  sigaction (SIGSEGV, &sa, NULL);
+  sigaction (SIGBUS, &sa, NULL);
+  sigaction (SIGFPE, &sa, NULL);
+  sigaction (SIGILL, &sa, NULL);
+  sigaction (SIGABRT, &sa, NULL);
+  cy__exc_trace_hook = aot_tr_exc_hook;
+}
 #endif
 
 /* ------------------------------------------------------------------ */

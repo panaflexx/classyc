@@ -484,7 +484,19 @@ The handler owns the caught object and deletes it when the handler
 exits (copy `e.Message` if you need it afterwards). `throw;` rethrows
 it; `throw e;` too. Storing it as another exception's `Inner` hands it
 over. Uncaught exceptions print `Unhandled KeyException: msg at
-file:line` and **`exit(1)`**. `CY_EXC_ABORT=1` if you
+file:line` and the call stack, then **`exit(1)`**:
+
+```
+Unhandled ConfigError: relative path not allowed at app.cy:9
+  at Loader.Load(Loader* this, char* path)  [app.cy:9]
+  at parse_args(int n)  [app.cy:13]
+  at main()  [app.cy:14]
+```
+
+A crash (SIGSEGV and friends, including stack overflow) prints the same
+kind of trace. With `-g` every call keeps its frame (no inlining) and
+frames show parameters and the line being executed; without it, names
+only. AOT binaries print names only (`gdb` has the lines). `CY_EXC_ABORT=1` if you
 want a core. `-fno-exceptions` turns the whole mechanism off.
 
 ---

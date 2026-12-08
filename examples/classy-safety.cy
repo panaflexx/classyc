@@ -142,7 +142,7 @@ void test_div_assign_zero() {
 /* Commented out by default: uncomment to see the abort-with-diagnostic.
 void test_uncaught_null() {
     int *p = 0;
-    int v = *p;  // aborts: "fatal: null-pointer dereference (line N)"
+    int v = *p;  // exits: "Unhandled NullException: null-pointer dereference at FILE:N" + trace
 }
 */
 

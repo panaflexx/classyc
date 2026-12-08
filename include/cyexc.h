@@ -16,11 +16,15 @@
  *     ... protected body ...
  *     cy_exc_pop();                  // unwind one frame on normal exit
  *
- *     throw(id, msg)  ->  cy_exc_throw(id, msg, file, line);  // records + longjmp
+ *     throw new E (msg)  ->  cy_exc_throw_obj (obj, typeinfo, free, file, line);
+ *     runtime guards     ->  _safety_trap -> cy_exc_throw (id, msg, file, line),
+ *                            which builds the class object through the
+ *                            program's factory (__cy_exc_make) inside a try
  *
- * `cy_exception_t` mirrors the `Exception` value type injected by the compiler
- * prelude (id, msg, file, line); a `catch` variable is populated by copying
- * *cy_exc_current() into it.
+ * A handler takes ownership of the object (cy_exc_handler_enter) and the
+ * catch variable is a pointer to it.  Uncaught: "Unhandled E: msg at
+ * file:line", the stack from cy__exc_trace_hook when the driver (JIT) or
+ * mir-aot-runtime.c (AOT) installed one, then exit(1).
  *
  * Limitations (v1): single global frame stack (not thread-safe); a `return`,
  * `break`, or `continue` that jumps out of a `try` body does not pop its frame,
@@ -291,6 +295,21 @@ C2M_EXC_API int cy_exc_active (void) {
   return cy__exc_depth > 0;
 }
 
+/* Prints the frames that led to an uncaught exception, under its
+   "Unhandled" line.  The JIT driver installs one (classyc-stacktrace.h);
+   NULL in AOT programs and under the interpreter. */
+static void (*cy__exc_trace_hook) (void) = NULL;
+
+static void cy__exc_report_uncaught (const char *name, const char *msg, const char *file,
+                                     int line) {
+  fflush (stdout); /* the program's output so far comes first */
+  fprintf (stderr, "Unhandled %s: %s", name, msg ? msg : "(no message)");
+  if (file != NULL) fprintf (stderr, " at %s:%d", file, line);
+  fprintf (stderr, "\n");
+  fflush (stderr);
+  if (cy__exc_trace_hook != NULL) cy__exc_trace_hook ();
+}
+
 /* Record an exception and longjmp to the innermost frame.  Never returns: if no
    frame is active the exception is uncaught, so report and exit(1).
    Define CY_EXC_ABORT=1 to keep abort() (core dump) for debugger sessions. */
@@ -298,12 +317,8 @@ static void cy__exc_raise (void) {
   const char *msg = cy__exc_current.msg;
   const cy_typeinfo_t *t = (const cy_typeinfo_t *) cy__exc_current.type;
   if (cy__exc_depth > 0) longjmp (cy__exc_frames[cy__exc_depth - 1], 1);
-  fprintf (stderr, "Unhandled %s: %s",
-           t != NULL ? t->Name : cy__exc_id_name (cy__exc_current.id),
-           msg ? msg : "(no message)");
-  if (cy__exc_current.file != NULL)
-    fprintf (stderr, " at %s:%d", cy__exc_current.file, cy__exc_current.line);
-  fprintf (stderr, "\n");
+  cy__exc_report_uncaught (t != NULL ? t->Name : cy__exc_id_name (cy__exc_current.id), msg,
+                           cy__exc_current.file, cy__exc_current.line);
 #if defined(CY_EXC_ABORT) && CY_EXC_ABORT
   abort ();
 #else
@@ -402,9 +417,7 @@ C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *fil
   cy__exc_current.type = NULL;
   cy__exc_current.free_fn = NULL;
   if (cy__exc_depth > 0) longjmp (cy__exc_frames[cy__exc_depth - 1], 1);
-  fprintf (stderr, "Unhandled %s: %s", cy__exc_id_name (id), msg ? msg : "(no message)");
-  if (file != NULL) fprintf (stderr, " at %s:%d", file, line);
-  fprintf (stderr, "\n");
+  cy__exc_report_uncaught (cy__exc_id_name (id), msg, file, line);
 #if defined(CY_EXC_ABORT) && CY_EXC_ABORT
   abort ();
 #else
@@ -416,7 +429,7 @@ C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *fil
    Converts a detected fault into a catchable exception when inside a try block,
    or exits with a diagnostic when uncaught.
    reason: 1=OOB, 2=null-ptr, 3=div-by-zero, 4=use-after-free, 5=shift-out-of-range. */
-C2M_EXC_API void _safety_trap (long reason, long file_id, long line) {
+C2M_EXC_API void _safety_trap (long reason, long file, long line) {
   static const char *const reasons[]
     = {"unknown fault", "out-of-bounds index", "null-pointer dereference",
        "division by zero", "use-after-free", "shift out of range"};
@@ -427,14 +440,8 @@ C2M_EXC_API void _safety_trap (long reason, long file_id, long line) {
                     : reason == 3 ? CY_EXC_ARITHMETIC
                     : reason == 5 ? CY_EXC_ARITHMETIC
                                   : CY_EXC_RUNTIME;
-  (void) file_id;
-  if (cy_exc_active ()) cy_exc_throw (id, what, NULL, (int) line);
-  fprintf (stderr, "fatal: %s (line %ld)\n", what, line);
-#if defined(CY_EXC_ABORT) && CY_EXC_ABORT
-  abort ();
-#else
-  exit (1);
-#endif
+  /* FILE is the guard's source file name (a string literal), or 0. */
+  cy_exc_throw (id, what, (const char *) (intptr_t) file, (int) line); /* reports if uncaught */
 }
 
 #ifdef __cplusplus

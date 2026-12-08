@@ -164,7 +164,10 @@ try {
   keep it alive for the next handler; passing it as `Inner` of a new
   exception hands it to that object.
 - `finally` desugars to `defer` plus a catch-all that rethrows.
-- Uncaught: `Unhandled ParseException: <Message> at file:line`.
+- Uncaught: `Unhandled ParseException: <Message> at file:line`, then
+  the stack (`at Loader.Load(...)  [app.cy:9]` per frame; lines and
+  parameters with `-g`, which also turns off inlining). Crashes print
+  the same frames. Runtime guards outside any try report the same way.
 - Removed: `throw (Id, "msg")`, integer exception ids, and the
   `msg` / `line` / `file` / `id` / `obj` / `type` fields (each old
   field name gives an error naming its replacement).
