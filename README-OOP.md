@@ -1,0 +1,312 @@
+# ClassyC OOP
+
+Design and roadmap for object-oriented ClassyC: single inheritance,
+virtual dispatch, value-shaped interfaces, runtime type information,
+exceptions as classes, storable closures, and opt-in reflection.
+
+This is the working document for the `oop` branch (top level and
+`ext/mir`). Everything in the code samples below is **proposed**
+unless the roadmap marks it done.
+
+---
+
+## Principle: two kinds of class
+
+ClassyC follows C#'s split, not C++'s.
+
+| | **Plain class** (today) | **Polymorphic class** (new) |
+|---|---|---|
+| Becomes one by | default | a base class, `virtual`, `abstract`, or `[[reflect]]` |
+| Layout | C struct, no header | one hidden `const TypeInfo *` at offset 0 |
+| Held by value | yes (stack, field, `List<T>`) | no: by pointer, or as `Any<I>` |
+| Methods | static dispatch | static by default; `virtual` uses the vtable |
+| C compatible | yes | layout yes, header extra |
+
+Code that works today keeps working: `class Track`, `class Point`, and
+every collection stay headerless C structs. A class pays for the header
+only when it asks for polymorphism.
+
+In `type_kind` terms, polymorphic classes are a new **POLYMORPHIC** kind.
+The by-value gate that already rejects `UNIQUE_RESOURCE` elements also
+rejects these, which stops slicing at compile time.
+
+---
+
+## Tour
+
+### Inheritance, `virtual`, `abstract`, `sealed`
+
+```c
+abstract class Shape {
+    String name;
+
+    Shape (String name) { this.name = name; }
+    virtual ~Shape () { printf ("~Shape(%s)\n", name); }   // implied for any polymorphic class
+
+    abstract double Area ();
+    virtual String Describe () { return f"{name}: area {Area ():.2f}"; }
+};
+
+class Circle : Shape {
+    double r;
+
+    Circle (double r) : base ("circle") { this.r = r; }
+    override double Area () { return M_PI * r * r; }
+};
+
+class Rect : Shape {
+    double w, h;
+
+    Rect (double w, double h) : base ("rect") { this.w = w; this.h = h; }
+    override double Area () { return w * h; }
+    override String Describe () { return "▭ " + base.Describe (); }
+};
+
+sealed class Square : Rect {
+    Square (double s) : base (s, s) { name = "square"; }
+};
+```
+
+- The base class comes after `:`. Interfaces keep the existing `impl`
+  keyword: `class Button : Widget impl Drawable, Clickable`.
+- Single implementation inheritance only. The base is a layout prefix,
+  so `Circle *` converts to `Shape *` for free.
+- `override` is required to replace a virtual; `new` hides one
+  deliberately. A misspelled override is an error, not a new method.
+- `base (...)` chains to the base constructor; `base.M ()` is a static
+  call to the base version.
+
+### Polymorphic use
+
+```c
+auto shapes = List<Shape*> ().owns ();
+shapes.Add (new Circle (1.5));
+shapes.Add (new Rect (2, 3));
+shapes.Add (new Square (4));
+
+for (auto s in shapes)
+    printf ("%s\n", s.Describe ());
+
+for (auto s in shapes) {
+    if (s is Rect r)  printf ("rect %gx%g\n", r.w, r.h);   // test + bind
+    Circle *c = s as Circle;                               // NULL if not a Circle
+    if (c) printf ("radius %g\n", c.r);
+}
+```
+
+### Interfaces as two-word values
+
+```c
+interface Drawable  { void Draw (int x, int y); }
+
+void render (Any<Drawable> d) { d.Draw (10, 20); }   // { obj*, itable* }, no heap
+
+Button *b = new Button ("OK");
+render (b);                          // static itable for (Button, Drawable)
+
+Widget *w = b;
+if (w is Clickable) (w as Clickable).Click (1, 1);   // runtime itable lookup
+```
+
+Plain classes still satisfy interfaces structurally, as today; their
+itable is chosen at compile time.
+
+### Exceptions as classes
+
+```c
+class ParseException : Exception {
+    int line;
+    ParseException (String msg, int line) : base (msg) { this.line = line; }
+};
+
+try {
+    throw new ParseException ("unexpected '}'", 42);
+} catch (ParseException e) {
+    printf ("%s at line %d\n", e.msg, e.line);
+} catch (Exception e) {
+    printf ("%s: %s\n", e.GetType ().Name, e.msg);
+}
+```
+
+`catch` matches by subtype. The built-in exceptions (`NullException`,
+`KeyException`, …) become classes under `Exception`. The old
+`throw (id, "msg")` form maps onto them for compatibility.
+
+### Reflection (opt-in)
+
+```c
+[[reflect]]
+class User {
+    String name;
+    int    age;
+    String Greet (String who) { return f"hi {who}, I'm {name}"; }
+};
+
+Type *t = u.GetType ();                         // == typeof (User)
+for (auto f in t.Fields)
+    printf ("%s : %s @%zu\n", f.Name, f.Type.Name, f.Offset);
+
+t.Field ("age").Set (u, 37);
+String s = (String) t.Method ("Greet").Invoke (u, { "Grace" });
+
+String js = json (u);
+User  *u2 = (User *) Type.Bind (typeof (User), json (js));
+```
+
+Field tables exist for every polymorphic class. Method tables (and
+`Invoke`) need `[[reflect]]`, because they keep methods alive that
+midopt would otherwise prune.
+
+### Storable closures
+
+```c
+class Counter {
+    int n;
+    Event<int> Changed;
+    void Inc () { n++; Changed.Fire (n); }
+};
+
+Counter c = Counter ();
+String label = "count";
+c.Changed += (int v) => printf ("%s=%d\n", label, v);   // capture is stored
+Func<int, int> twice = (int x) => x * 2;
+```
+
+A capturing lambda becomes `{ fn, env* }`. The environment is a
+compiler-generated polymorphic class, so its destructor and its type
+both come from the normal machinery.
+
+### Properties
+
+```c
+class Temperature {
+    double celsius;
+    prop double Fahrenheit {
+        get { return celsius * 9 / 5 + 32; }
+        set { celsius = (value - 32) * 5 / 9; }
+    }
+};
+```
+
+### Diagnostics
+
+```c
+Shape s = Circle (2);     // error: 'Shape' is POLYMORPHIC and cannot be held by value
+List<Rect> rs;            // error: same by-value gate
+double Area () { ... }    // error in a subclass: hides virtual Shape::Area; add 'override' or 'new'
+class Cube : Square {};   // error: 'Square' is sealed
+new Shape ("x");          // error: cannot instantiate abstract class 'Shape' (missing: Area)
+```
+
+---
+
+## Runtime model
+
+### TypeInfo
+
+One read-only record per polymorphic class, emitted as MIR data:
+
+```c
+struct TypeInfo {
+    const char       *name;
+    size_t            size;
+    const TypeInfo   *base;
+    void            (*dtor)(void *);
+    void            **vtable;
+    const ITableEnt  *itables;     /* (interface id, itable*) pairs */
+    const FieldInfo  *fields;  size_t n_fields;
+    const MethodInfo *methods; size_t n_methods;   /* [[reflect]] only */
+};
+```
+
+The object header points at it. Dispatch reads the vtable from it,
+`is` / `as` walk `base`, and reflection reads the field and method tables.
+
+### Layout and dispatch
+
+```c
+struct Shape  { const TypeInfo *__type; String name; };
+struct Circle { struct Shape __base; double r; };
+
+static void *Circle_vtable[] = { Circle_dtor, Circle_Area, Shape_Describe };
+
+/* s.Describe ()  → */
+((String (*)(Shape *)) s->__type->vtable[2]) (s);
+```
+
+An override reuses its base's slot index. Slot 0 is the destructor.
+
+### Construction and destruction
+
+- `new` already `malloc`s and zero-fills before the constructor runs.
+  The header is set to the **final** type before any constructor body
+  runs (C#'s rule), so a virtual call inside a base constructor reaches
+  the override and sees zeroed fields rather than garbage.
+- Constructors chain base-first; destructors run derived-first, and
+  `delete` through a base pointer goes through the vtable.
+- Ownership stays as it is: unique owners, `owned`, `defer`, and the
+  ownership checker. There is no GC.
+
+### Devirtualization
+
+In JIT mode the whole program is visible, so midopt can do class
+hierarchy analysis: a call to a method that is never overridden, or
+on a `sealed` class, becomes a direct call.
+
+### AOT
+
+TypeInfo, vtables and itables are ordinary data items whose
+function-pointer fields are `ref_data` relocations, which `b2obj` /
+`b2objmac` already emit (`R_X86_64_64` / `R_AARCH64_ABS64` /
+`ARM64_RELOC_UNSIGNED`).
+
+---
+
+## How it touches the existing compiler
+
+| Area | Change |
+|---|---|
+| `parser.c` | `: Base`, `base (...)`, `virtual` / `override` / `new` / `abstract` / `sealed`, `is` / `as`, `prop`, `[[reflect]]`, `Func<>` / `Event<>` |
+| `check.c` | inheritance scope lookup, slot assignment, override checks, abstract checks, the POLYMORPHIC kind, upcast rules |
+| `ownership.c` | treat polymorphic pointers like other class pointers; virtual dtor on delete |
+| `midopt.c` | devirtualization; don't prune `[[reflect]]` methods or vtable-reachable overrides |
+| `gen.c` | header store in ctors, TypeInfo / vtable / itable emission, indirect calls |
+| `Any<I>` | replace the per-object heap handle with `{ obj*, itable* }`; generate itables in gen, not by reparsing source text |
+| dict binding / `json (obj)` | move onto field descriptors |
+| exceptions | class hierarchy; ids kept as a compatibility layer |
+| LSP | completion and hover from the same class model |
+
+---
+
+## Roadmap
+
+Each stage stands on its own and leaves existing programs working.
+
+- [ ] **1. Itable `Any<I>`.** Static per-(class, interface) itables;
+      `Any<I>` becomes a two-word value. Removes the per-wrap heap
+      allocation. Existing `val-012`, `val-013`, `val-014`, `val-059` and
+      `examples/test-any*.cy` must keep passing.
+- [ ] **2. TypeInfo and exceptions as classes.** `typeof (T)`,
+      `GetType ()`, `is` / `as`, catch by type, field descriptors, dict
+      binding moved onto them.
+- [ ] **3. Inheritance and virtuals.** Object header, `: Base`, `base`,
+      `virtual` / `override` / `abstract` / `sealed`, virtual
+      destructors, slicing gate.
+- [ ] **4. Storable closures.** `Func<>`, `Event<>`, environments as
+      polymorphic classes.
+- [ ] **5. Polish.** Devirtualization, properties, generic constraints
+      (`where T : I`), `[[reflect]]` method tables and `Invoke`.
+
+---
+
+## Open questions
+
+- Should stack-constructed polymorphic objects be allowed (`Circle c =
+  Circle (2);` with no upcast to a base value)? They're sound as long as
+  nothing copies them as the base; the alternative is pointer-only.
+- Should the `new` modifier for hiding exist at all, or should hiding a
+  virtual simply be an error?
+- Are interface default methods (C# 8 style) worth having?
+- Should `Any<I>` keep owning its object (today it deletes through the
+  dtor slot) or become a non-owning view, with ownership left to the
+  caller?
