@@ -2195,6 +2195,10 @@ static void analyze (flowctx_t *ctx, node_t n) {
   if (n == NULL || ctx->dead_p) return;
 
   switch (n->code) {
+  case N_LAMBDA:
+    /* A lambda's body is its own function (analyzed as such): its `return`
+       is not this function's. */
+    return;
   case N_SPEC_DECL: {
     /* Ownership candidates become Owned at the declaration if they have a
        real initializer (or are managed/auto-defer acquires).  Definite
@@ -2791,6 +2795,7 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
   if (n == NULL) return;
 
   switch (n->code) {
+  case N_LAMBDA: return; /* its own function, see analyze () */
   case N_BLOCK:
     cfg_build_node (b, NL_EL (n->u.ops, 1));
     return;

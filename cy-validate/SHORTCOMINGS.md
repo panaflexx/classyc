@@ -228,6 +228,24 @@ try {
 ```
 See `DOC/FOOTGUNS_AND_IMPROVEMENTS.md` for the fuller writeup.
 
+### 10. A global `String` assigned a function-local String dangles
+Class fields own their Strings (assignment copies, the destructor frees),
+but a file-scope `String` does not: it keeps pointing into the String arena
+of the function that built the value, which is released when that function
+returns.
+```c
+String last = "";
+void on_load(String what) { last = "loaded " + what; }
+...
+on_load("b.txt");
+printf("%s\n", (char *) last);     // garbage
+```
+A global can start out pointing at a literal, so the field mechanism
+(`c2m_str_own` on store, `c2m_str_drop` of the old value) can't simply be
+reused: dropping the literal would free a non-heap pointer.
+**Workaround:** keep long-lived Strings in a class field (`log.Last = ...`
+on a global `Log *log`), which copies and owns them.
+
 ---
 
 ## Fixed
@@ -236,6 +254,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **False "leak" warning after a lambda argument** — a lambda passed as an
+  argument (`call((int x) => x + 1, 1)`, `new C(..., x => ...)`) made the
+  ownership pass read the lambda's own `return` as the enclosing function's,
+  so every live `new` binding was reported as leaked there. Lambda bodies
+  are now skipped (they are analyzed as their own functions).
+  `val-063-func-values.cy`.
 - **Cross-function String arena reclamation** — a helper returning `String`
   (incl. `json()`, `list->join()`) used to leave the caller's loop unbounded.
   Now automatic, layered with a per-iteration loop scope. `val-019-loop-arena.cy`.

@@ -5084,6 +5084,40 @@ static void func_prime_lambda (c2m_ctx_t c2m_ctx, node_t lam, struct type *targe
   }
 }
 
+/* Prime untyped lambda arguments of a call to one of DEFS (overloads of a
+   function / constructor): a position is primed when every candidate of the
+   right arity takes the same Func type there. */
+static void func_prime_args (c2m_ctx_t c2m_ctx, VARR (node_t) * defs, node_t single,
+                             node_t arg_list) {
+  int nargs = (int) NL_LENGTH (arg_list->u.ops), ai = 0;
+  size_t ndefs = defs != NULL ? VARR_LENGTH (node_t, defs) : 0;
+  for (node_t a = NL_HEAD (arg_list->u.ops); a != NULL; a = NL_NEXT (a), ai++) {
+    struct type *want = NULL;
+    int agree = TRUE;
+    if (a->code != N_LAMBDA || a->attr != NULL) continue;
+    for (size_t k = 0; k < (ndefs > 1 ? ndefs : 1) && agree; k++) {
+      node_t def = ndefs > 1 ? VARR_GET (node_t, defs, k) : single;
+      decl_t d;
+      node_t pl, pp;
+      int np, skip;
+      if (def == NULL || def->code != N_FUNC_DEF || (d = def->attr) == NULL
+          || d->decl_spec.type == NULL || d->decl_spec.type->mode != TM_FUNC)
+        continue;
+      pl = d->decl_spec.type->u.func_type->param_list;
+      np = (int) NL_LENGTH (pl->u.ops);
+      skip = !d->decl_spec.static_p && d->decl_spec.type->u.func_type->class_scope != NULL;
+      if (np - skip != nargs) continue;
+      pp = NL_EL (pl->u.ops, ai + skip);
+      if (pp == NULL || (pp->code != N_SPEC_DECL && pp->code != N_TYPE)) continue;
+      struct type *pt = get_param_decl_spec (pp)->type;
+      if (!func_class_type_p (pt)) agree = FALSE;
+      else if (want == NULL) want = pt;
+      else if (want->u.tag_type != pt->u.tag_type) agree = FALSE;
+    }
+    if (agree && want != NULL) func_prime_lambda (c2m_ctx, a, want);
+  }
+}
+
 /* Check a synthetic lambda FUNC_DEF in the middle of checking another
    function.  All per-function check state is saved and restored so the
    enclosing function's check continues undisturbed.  The lambda is checked
@@ -9696,6 +9730,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         /* Type-check all arguments.  For positional calls this must happen
            before overload selection so each argument's type is known for
            scoring.  Named-arg calls have already been reordered above. */
+        if (has_ctor_sym) func_prime_args (c2m_ctx, ctor_sym.defs, ctor_sym.def_node, arg_list);
         for (arg = NL_HEAD (arg_list->u.ops); arg != NULL; arg = NL_NEXT (arg))
           check (c2m_ctx, arg, r);
 
@@ -9724,6 +9759,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           for (; arg != NULL && param != NULL;
                arg = NL_NEXT (arg), param = NL_NEXT (param)) {
             struct decl_spec *pds = get_param_decl_spec (param);
+            node_t co = try_coerce_to_any (c2m_ctx, arg_list, arg, pds->type);
+            if (co != NULL) arg = co;
             check_assignment_types (c2m_ctx, pds->type, NULL, arg->attr, r);
           }
           if (arg != NULL)
@@ -9764,8 +9801,15 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
                        "malformed object initializer for class '%s'", type_id->u.s.s);
                 continue;
               }
-              check (c2m_ctx, fval, el);
               mem = find_class_field_member (c2m_ctx, class_def, fname->u.s.s);
+              if (mem != NULL && mem->attr != NULL)
+                func_prime_lambda (c2m_ctx, fval, ((decl_t) mem->attr)->decl_spec.type);
+              check (c2m_ctx, fval, el);
+              if (mem != NULL && mem->attr != NULL) {
+                node_t co = try_coerce_to_any (c2m_ctx, el, fval,
+                                               ((decl_t) mem->attr)->decl_spec.type);
+                if (co != NULL) fval = co;
+              }
               if (mem == NULL) {
                 error (c2m_ctx, POS (el),
                        "class '%s' has no field '%s' to initialize",
@@ -11298,6 +11342,10 @@ if (base != NULL && base->code == N_ID) {
             struct type *class_type;
 
             if (val_arg_list == NULL) val_arg_list = new_node (c2m_ctx, N_LIST);
+            snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", op1->u.s.s);
+            ctor_id = build_id (c2m_ctx, ctor_name, POS (r));
+            if (find_overload_sym (c2m_ctx, ctor_id, curr_scope, &ctor_sym))
+              func_prime_args (c2m_ctx, ctor_sym.defs, ctor_sym.def_node, val_arg_list);
             for (arg = NL_HEAD (val_arg_list->u.ops); arg != NULL; arg = NL_NEXT (arg))
               check (c2m_ctx, arg, r);
             if (class_abstract_slot (c2m_ctx, class_def) != NULL)
@@ -11333,6 +11381,8 @@ if (base != NULL && base->code == N_ID) {
               for (; arg != NULL && param != NULL;
                    arg = NL_NEXT (arg), param = NL_NEXT (param)) {
                 struct decl_spec *pds = get_param_decl_spec (param);
+                node_t co = try_coerce_to_any (c2m_ctx, val_arg_list, arg, pds->type);
+                if (co != NULL) arg = co;
                 check_assignment_types (c2m_ctx, pds->type, NULL, arg->attr, r);
               }
               if (arg != NULL)
