@@ -182,6 +182,7 @@ typedef enum {
   N_LAMBDA, /* (params) => body — anonymous function (future: untyped/generic lambdas) */
   N_INTERFACE, /* interface Name { sig; ... } — named structural method-set contract */
   N_ANY,    /* any<I>(expr) — wrap a concrete C* as an erased Any<I>* handle */
+  N_REF,    /* ref<I>(expr) — non-owning two-word Ref<I> view of a C* or Any<I>* */
     N_TRY,      /* try block { ... } followed by one or more catch clauses    */
     N_CATCH,    /* catch(Class? var) { handler } — a single clause of an N_TRY */
     N_THROW,    /* throw(id, message) → cy_exc_throw(longjmp frame)            */
@@ -2483,6 +2484,11 @@ static int generic_template_incomplete_p (generic_tmpl_t *t) {
    them while parsing type arguments. */
 static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, pos_t pos);
 static node_t parse_any_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
+static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
+static int ref_view_start_p (c2m_ctx_t c2m_ctx);
+static int any_close_angle_p (c2m_ctx_t c2m_ctx);
+static void any_consume_close_angle (c2m_ctx_t c2m_ctx);
+static node_t find_interface (c2m_ctx_t c2m_ctx, const char *name);
 static node_t parse_synth_func_def (c2m_ctx_t c2m_ctx);
 
 /* Pretty-print a mangled specialization id when it is a simple
@@ -3520,6 +3526,8 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
   else if (MN (T_ID, r)) {
     if (strcmp (r->u.s.s, "Any") == 0 && C (T_CMP) && curr_token->node_code == N_LT) {
       base = parse_any_instantiation (c2m_ctx, POS (r));
+    } else if (strcmp (r->u.s.s, "Ref") == 0 && ref_view_start_p (c2m_ctx)) {
+      base = parse_ref_instantiation (c2m_ctx, POS (r));
     } else if (C (T_CMP) && curr_token->node_code == N_LT && is_generic_class_p(c2m_ctx, r->u.s.s)) {
       base = parse_generic_instantiation(c2m_ctx, r->u.s.s, POS(r));
     } else {
@@ -4806,6 +4814,40 @@ D (unary_expr) {
       }
     }
     record_stop (c2m_ctx, mark, TRUE); /* not any<I>(...): rewind, `any` is an ident */
+  }
+
+  /* ref<Interface>(expr): non-owning Ref<I> view of a C* or an Any<I>* handle.
+     Soft keyword like `any`, and only when Interface is a declared interface,
+     so `ref` stays an ordinary identifier everywhere else. */
+  if (C_SOFT ("ref")) {
+    size_t mark = record_start (c2m_ctx);
+    pos_t rpos = curr_token->pos;
+    node_t iface_id = NULL;
+    M_SOFT ("ref");
+    if (C (T_CMP) && curr_token->node_code == N_LT) {
+      M (T_CMP);
+      if (MN (T_ID, iface_id) && find_interface (c2m_ctx, iface_id->u.s.s) != NULL
+          && C (T_CMP) && curr_token->node_code == N_GT) {
+        M (T_CMP);
+        if (C ('(')) {
+          node_t arg, struct_id, iface_node_id;
+          char nm[256];
+          record_stop (c2m_ctx, mark, FALSE); /* commit */
+          M ('(');
+          P (assign_expr);
+          arg = r;
+          PT (')');
+          synthesize_any_class (c2m_ctx, iface_id->u.s.s, rpos);
+          snprintf (nm, sizeof (nm), "__Ref_%s", iface_id->u.s.s);
+          struct_id = build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, rpos);
+          iface_node_id = build_id (c2m_ctx, iface_id->u.s.s, rpos);
+          r = new_pos_node3 (c2m_ctx, N_REF, rpos, iface_node_id, struct_id, arg);
+          PA (post_expr_part, r);
+          return r;
+        }
+      }
+    }
+    record_stop (c2m_ctx, mark, TRUE); /* not ref<I>(...): rewind */
   }
 
   /* new-expression:  new ClassName ( arg-list? )   — heap allocation + ctor.
@@ -6296,13 +6338,18 @@ DA (type_spec) {
        which the usual pointer/declarator parsing applies (Any<View>* etc.). */
     if (C (T_ID)) {
       size_t any_mark = record_start (c2m_ctx);
-      node_t any_id;
+      node_t any_id = NULL;
       if (MN (T_ID, any_id) && strcmp (any_id->u.s.s, "Any") == 0
           && C (T_CMP) && curr_token->node_code == N_LT) {
         record_stop (c2m_ctx, any_mark, FALSE); /* commit */
         return parse_any_instantiation (c2m_ctx, POS (any_id));
       }
-      record_stop (c2m_ctx, any_mark, TRUE); /* not Any<...>: rewind */
+      if (any_id != NULL && any_id != err_node && strcmp (any_id->u.s.s, "Ref") == 0
+          && ref_view_start_p (c2m_ctx)) {
+        record_stop (c2m_ctx, any_mark, FALSE); /* commit: Ref<Interface> view */
+        return parse_ref_instantiation (c2m_ctx, POS (any_id));
+      }
+      record_stop (c2m_ctx, any_mark, TRUE); /* not Any<...>/Ref<...>: rewind */
     }
     P (typedef_name);
     /* Generic type instantiation: TypeName<TypeArg>
@@ -7632,6 +7679,49 @@ static size_t lex_source_into_tokens (c2m_ctx_t c2m_ctx, const char *src, pos_t 
   return start;
 }
 
+/* Append one forwarding method per interface method, calling through the
+   itable (shared by the owning __Any_<I> handle and the __Ref_<I> view):
+        <ret> <name>(<params>) { [return] this.itab-><name>_fn(this.data [, __aN...]); } */
+static void any_append_accessors (c2m_ctx_t c2m_ctx, VARR (char) * sb, node_t members) {
+#define SB_PUTS(s) varr_str_push (sb, (s))
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    node_t spec, mid, plist;
+    int ret_ptr, idx, nparams = 0, is_void;
+    if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+    is_void = (ret_ptr == 0 && any_specs_are_void (spec));
+    any_append_specs (c2m_ctx, sb, spec);
+    VARR_PUSH (char, sb, ' ');
+    for (int p = 0; p < ret_ptr; p++) VARR_PUSH (char, sb, '*');
+    SB_PUTS (mid->u.s.s);
+    VARR_PUSH (char, sb, '(');
+    idx = 0;
+    if (!any_plist_empty_p (plist))
+      for (node_t pn = NL_HEAD (plist->u.ops); pn != NULL; pn = NL_NEXT (pn)) {
+        if (pn->code != N_SPEC_DECL && pn->code != N_TYPE) continue;
+        if (idx > 0) SB_PUTS (", ");
+        any_append_param (c2m_ctx, sb, pn, idx, TRUE);
+        idx++;
+      }
+    nparams = idx;
+    SB_PUTS (") { ");
+    if (is_void) {
+      SB_PUTS ("if (this.itab) this.itab->");
+    } else {
+      SB_PUTS ("return this.itab->");
+    }
+    SB_PUTS (mid->u.s.s);
+    SB_PUTS ("_fn(this.data");
+    for (int a = 0; a < nparams; a++) {
+      char nb[32];
+      snprintf (nb, sizeof (nb), ", __a%d", a);
+      SB_PUTS (nb);
+    }
+    SB_PUTS ("); }\n");
+  }
+
+#undef SB_PUTS
+}
+
 /* Step 2.1 — synthesize the erased handle class __Any_<I> on first reference.
    Layout: `void* data; const struct __ITab_<I>* itab;` where the itable holds
    `void (*dtor)(void*)` plus one `(*<m>_fn)(...)` slot per interface method and
@@ -7711,42 +7801,7 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
   SB_PUTS (iface_name);
   SB_PUTS ("* itab;\n");
 
-  /* One accessor method per interface method, forwarding through the itable:
-        <ret> <name>(<params>) { [return] this.itab-><name>_fn(this.data [, __aN...]); } */
-  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
-    node_t spec, mid, plist;
-    int ret_ptr, idx, nparams = 0, is_void;
-    if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
-    is_void = (ret_ptr == 0 && any_specs_are_void (spec));
-    any_append_specs (c2m_ctx, sb, spec);
-    VARR_PUSH (char, sb, ' ');
-    for (int p = 0; p < ret_ptr; p++) VARR_PUSH (char, sb, '*');
-    SB_PUTS (mid->u.s.s);
-    VARR_PUSH (char, sb, '(');
-    idx = 0;
-    if (!any_plist_empty_p (plist))
-      for (node_t pn = NL_HEAD (plist->u.ops); pn != NULL; pn = NL_NEXT (pn)) {
-        if (pn->code != N_SPEC_DECL && pn->code != N_TYPE) continue;
-        if (idx > 0) SB_PUTS (", ");
-        any_append_param (c2m_ctx, sb, pn, idx, TRUE);
-        idx++;
-      }
-    nparams = idx;
-    SB_PUTS (") { ");
-    if (is_void) {
-      SB_PUTS ("if (this.itab) this.itab->");
-    } else {
-      SB_PUTS ("return this.itab->");
-    }
-    SB_PUTS (mid->u.s.s);
-    SB_PUTS ("_fn(this.data");
-    for (int a = 0; a < nparams; a++) {
-      char nb[32];
-      snprintf (nb, sizeof (nb), ", __a%d", a);
-      SB_PUTS (nb);
-    }
-    SB_PUTS ("); }\n");
-  }
+  any_append_accessors (c2m_ctx, sb, members);
 
   /* Destructor: owns the concrete object, freeing it through dtor. */
   SB_PUTS ("~");
@@ -7759,7 +7814,29 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
   SB_PUTS (iface_name);
   SB_PUTS ("(void* __p) { delete (");
   SB_PUTS (struct_name_u);
-  SB_PUTS ("*)__p; }\n;\n"); /* trailing ';' is spare lookahead */
+  SB_PUTS ("*)__p; }\n");
+
+  /* Ref<I>: the non-owning two-word view.  Same layout and forwarding methods
+     as the handle, but no destructor, so it is plain data: copied freely,
+     never tracked by the arena, and storable by value in collections. */
+  SB_PUTS ("class __Ref_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" {\nvoid* data;\nconst struct __ITab_");
+  SB_PUTS (iface_name);
+  SB_PUTS ("* itab;\n");
+  any_append_accessors (c2m_ctx, sb, members);
+  SB_PUTS ("};\n");
+  /* Owning handle -> view (ref<I>(h) / implicit *h or h -> Ref<I>). */
+  SB_PUTS ("static __Ref_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" __ref_from_any_");
+  SB_PUTS (iface_name);
+  SB_PUTS ("(");
+  SB_PUTS (struct_name_u);
+  SB_PUTS ("* __h) { __Ref_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" __r; __r.data = __h ? __h->data : (void*)0; __r.itab = __h ? __h->itab : 0; return __r; }\n");
+  SB_PUTS (";\n"); /* trailing ';' is spare lookahead */
   VARR_PUSH (char, sb, '\0');
 
   if (c2m_options->debug_p)
@@ -7822,11 +7899,66 @@ static node_t parse_any_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
     error (c2m_ctx, pos, "expected an interface name in Any<...>");
     return build_id (c2m_ctx, "Any", pos);
   }
-  if (C (T_CMP) && curr_token->node_code == N_GT)
-    M (T_CMP); /* consume '>' */
+  if (any_close_angle_p (c2m_ctx))
+    any_consume_close_angle (c2m_ctx); /* '>' or first half of '>>' */
   else
     error (c2m_ctx, pos, "expected '>' to close Any<...>");
   return synthesize_any_class (c2m_ctx, iface_id->u.s.s, pos);
+}
+
+/* At `>` (or a `>>` that also closes an enclosing generic, e.g.
+   List<Ref<Shape>>): TRUE if one closing angle is available. */
+static int any_close_angle_p (c2m_ctx_t c2m_ctx) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  return (C (T_CMP) && curr_token->node_code == N_GT)
+         || (C (T_SH) && curr_token->node_code == N_RSH);
+}
+
+/* Consume one closing angle.  For `>>`, the second `>` is handed to the
+   enclosing parse_generic_instantiation via c2m_pending_extra_gt. */
+static void any_consume_close_angle (c2m_ctx_t c2m_ctx) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (C (T_SH)) {
+    extern int c2m_pending_extra_gt;
+    c2m_pending_extra_gt = 1;
+    M (T_SH);
+  } else {
+    M (T_CMP);
+  }
+}
+
+/* TRUE when the current tokens are `< Interface >` with Interface a declared
+   interface (and the program has no generic class of its own named Ref), i.e.
+   the preceding `Ref` names the built-in view.  Consumes nothing. */
+static int ref_view_start_p (c2m_ctx_t c2m_ctx) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  size_t mark;
+  node_t id = NULL;
+  int ok;
+
+  if (!(C (T_CMP) && curr_token->node_code == N_LT)) return FALSE;
+  if (is_generic_class_p (c2m_ctx, "Ref")) return FALSE;
+  mark = record_start (c2m_ctx);
+  M (T_CMP);
+  ok = (MN (T_ID, id) && id != NULL && find_interface (c2m_ctx, id->u.s.s) != NULL
+        && any_close_angle_p (c2m_ctx));
+  record_stop (c2m_ctx, mark, TRUE);
+  return ok;
+}
+
+/* Parse `< Interface >` after `Ref` (ref_view_start_p already held) and make
+   sure __Any_<I> / __Ref_<I> exist.  Returns an N_ID naming __Ref_<I>. */
+static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t iface_id = NULL;
+  char nm[256];
+
+  M (T_CMP); /* '<' */
+  MN (T_ID, iface_id);
+  any_consume_close_angle (c2m_ctx); /* '>' or first half of '>>' */
+  synthesize_any_class (c2m_ctx, iface_id->u.s.s, pos);
+  snprintf (nm, sizeof (nm), "__Ref_%s", iface_id->u.s.s);
+  return build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, pos);
 }
 
 /* Parse one synthesized top-level function definition from the current token
@@ -8028,6 +8160,23 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
     SB_PUTS (concrete_name);
   }
   SB_PUTS (" };\n");
+
+  /* View factory for ref<I>(C*): no allocation, no arena entry. */
+  SB_PUTS ("static __Ref_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" __ref_make_");
+  SB_PUTS (iface_name);
+  VARR_PUSH (char, sb, '_');
+  SB_PUTS (concrete_name);
+  SB_PUTS ("(");
+  SB_PUTS (concrete_name);
+  SB_PUTS ("* __obj) { __Ref_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" __r; __r.data = (void*)__obj; __r.itab = __obj ? &__itab_");
+  SB_PUTS (iface_name);
+  VARR_PUSH (char, sb, '_');
+  SB_PUTS (concrete_name);
+  SB_PUTS (" : 0; return __r; }\n");
 
   /* Factory: allocate the handle and point it at the shared itable. */
   SB_PUTS ("static ");

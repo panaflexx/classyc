@@ -7845,6 +7845,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       res = gen (c2m_ctx, call, true_label, false_label, val_p, desirable_dest, expect_res);
     break;
   }
+  case N_REF: {
+    /* ref<I>(expr) was lowered in check to a view-factory call, or left as the
+       Ref<I> value itself (3rd child); emit it. */
+    node_t v = NL_EL (r->u.ops, 2);
+    if (v != NULL)
+      res = gen (c2m_ctx, v, true_label, false_label, val_p, desirable_dest, expect_res);
+    break;
+  }
   case N_NEW: {
     /* new ClassName(args): obj = malloc(sizeof(Class)); memset 0; ctor(obj,args). */
     struct expr *ne = r->attr;

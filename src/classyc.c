@@ -921,6 +921,7 @@ static void print_node (c2m_ctx_t c2m_ctx, FILE *f, node_t n, int indent, int at
   case N_IN:
   case N_NEW:
   case N_ANY:
+  case N_REF:
   case N_LAMBDA:
     if (attr_p && n->attr != NULL) print_expr (c2m_ctx, f, n->attr);
     fprintf (f, "\n");

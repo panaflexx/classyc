@@ -3269,6 +3269,33 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       }
     }
 
+    /* Monomorphize the (C, I) thunks + itable + factories once (Any and Ref
+       share them) and inject them into the module item list just before the
+       item currently being checked, so their MIR is generated ahead of the use.
+       Each item is checked through check_lambda_func_def, which saves/restores
+       the enclosing function's check context -- the same machinery
+       sequence-lambda instantiation uses.  *FACTORY_NAME_OUT gets the Any
+       factory name (NULL on failure). */
+static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
+    static void inject_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
+                                   const char *any_struct_name, const char *cname,
+                                   const char **factory_name_out) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t items = synthesize_any_thunks (c2m_ctx, iface_name, any_struct_name, cname,
+                                            factory_name_out);
+      if (items != NULL && module_item_list != NULL && curr_module_item != NULL) {
+        node_t arr[64];
+        int n = 0;
+        for (node_t it = NL_HEAD (items->u.ops); it != NULL && n < 64; it = NL_NEXT (it))
+          arr[n++] = it;
+        for (int k = 0; k < n; k++) {
+          NL_REMOVE (items->u.ops, arr[k]);
+          DLIST_INSERT_BEFORE (node_t, module_item_list->u.ops, curr_module_item, arr[k]);
+          check_lambda_func_def (c2m_ctx, arr[k]);
+        }
+      }
+    }
+
     /* Implicit erasure: when ARG (currently a concrete C*) is being placed where
        an erased handle __Any_I* is expected, and C structurally satisfies I,
        transparently rewrite ARG in PARENT_LIST as `any<I>(arg)` and check it.
@@ -3285,7 +3312,37 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       node_t iface, anyn, iface_id, struct_id;
       pos_t pos;
 
-      if (parent_list == NULL || arg == NULL || target == NULL || target->mode != TM_PTR) return NULL;
+      if (parent_list == NULL || arg == NULL || target == NULL) return NULL;
+      /* Ref<I> target (by value): a C* satisfying I, an Any<I>* handle, or an
+         Any<I> handle value becomes ref<I>(arg). */
+      if (target->mode == TM_CLASS && (sname = class_type_name (target)) != NULL
+          && strncmp (sname, "__Ref_", 6) == 0) {
+        struct type *at;
+        const char *an;
+        int ok = FALSE;
+        iface_name = sname + 6;
+        ae = arg->attr;
+        if (ae == NULL || (at = ae->type) == NULL) return NULL;
+        if (at->mode == TM_PTR && at->u.ptr_type != NULL && at->u.ptr_type->mode == TM_CLASS
+            && (an = class_type_name (at->u.ptr_type)) != NULL) {
+          if (strncmp (an, "__Any_", 6) == 0) ok = strcmp (an + 6, iface_name) == 0;
+          else if (strncmp (an, "__Ref_", 6) != 0
+                   && (iface = find_interface (c2m_ctx, iface_name)) != NULL)
+            ok = class_satisfies_interface_p (c2m_ctx, at->u.ptr_type->u.tag_type, iface, NULL);
+        } else if (at->mode == TM_CLASS && (an = class_type_name (at)) != NULL) {
+          ok = strncmp (an, "__Any_", 6) == 0 && strcmp (an + 6, iface_name) == 0;
+        }
+        if (!ok) return NULL;
+        pos = POS (arg);
+        anyn = new_pos_node2 (c2m_ctx, N_REF, pos, build_id (c2m_ctx, iface_name, pos),
+                              build_id (c2m_ctx, sname, pos));
+        DLIST_INSERT_BEFORE (node_t, parent_list->u.ops, arg, anyn);
+        NL_REMOVE (parent_list->u.ops, arg);
+        op_append (c2m_ctx, anyn, arg);
+        check (c2m_ctx, anyn, parent_list);
+        return anyn;
+      }
+      if (target->mode != TM_PTR) return NULL;
       tcls = target->u.ptr_type;
       if (tcls == NULL || tcls->mode != TM_CLASS) return NULL;
       sname = class_type_name (tcls); /* e.g. "__Any_View" */
@@ -6262,6 +6319,19 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           }
         }
       }
+      /* Any<I> is an owning handle: a by-value copy (local, global, or
+         parameter) either runs the owner's destructor (deleting the wrapped
+         object behind the real handle's back) or aliases it unowned.  Point at
+         the two intended forms instead. */
+      if (decl_node->code == N_SPEC_DECL && !decl->decl_spec.typedef_p
+          && decl->decl_spec.type != NULL && decl->decl_spec.type->mode == TM_CLASS) {
+        const char *acn = class_type_name (decl->decl_spec.type);
+        if (acn != NULL && strncmp (acn, "__Any_", 6) == 0)
+          error (c2m_ctx, POS (decl_node),
+                 "Any<%s> cannot be held by value (it is an owning handle); "
+                 "use Any<%s>* to own the object or Ref<%s> for a non-owning view",
+                 acn + 6, acn + 6, acn + 6);
+      }
       /* RAII for automatic (stack) class objects.  A local variable of a class
          type that has a constructor and/or destructor runs its ctor when it
          comes into scope and its dtor at scope exit (no free).  Synthesize the
@@ -6492,6 +6562,12 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         }
       }
       check (c2m_ctx, initializer, decl_node);
+      if (initializer->code != N_LIST) {
+        /* `Ref<I> v = &obj;` (or = h / = *h). */
+        node_t coerced = try_coerce_to_any (c2m_ctx, decl_node, initializer,
+                                            decl->decl_spec.type);
+        if (coerced != NULL) initializer = coerced;
+      }
       check_initializer (c2m_ctx, NULL, &decl->decl_spec.type, initializer,
                          decl->decl_spec.linkage == N_STATIC || decl->decl_spec.linkage == N_EXTERN
                            || decl->decl_spec.thread_local_p || decl->decl_spec.static_p,
@@ -8015,6 +8091,11 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
                    (cid != NULL && cid->code == N_ID) ? cid->u.s.s : "?");
           }
         }
+        if (r->code == N_ASSIGN) {
+          /* `view = &obj;` / `view = h;` into a Ref<I> lvalue. */
+          node_t coerced = try_coerce_to_any (c2m_ctx, r, op2, t1);
+          if (coerced != NULL) { op2 = coerced; e2 = op2->attr; t2 = e2->type; }
+        }
         check_assignment_types (c2m_ctx, t1, t2, e2, r);
         /* String arena scope: gen emits c2m_str_release_to at every return,
            and only a *returned* String is protected via release_keeping.
@@ -8271,21 +8352,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
            check_lambda_func_def, which saves/restores the enclosing function's
            check context (curr_func_def, func_decls_for_allocation, ...) — the same
            machinery sequence-lambda instantiation uses. */
-        {
-          node_t items = synthesize_any_thunks (c2m_ctx, iface_id->u.s.s, struct_id->u.s.s,
-                                                cname, &factory_name);
-          if (items != NULL && module_item_list != NULL && curr_module_item != NULL) {
-            node_t arr[64];
-            int n = 0;
-            for (node_t it = NL_HEAD (items->u.ops); it != NULL && n < 64; it = NL_NEXT (it))
-              arr[n++] = it;
-            for (int k = 0; k < n; k++) {
-              NL_REMOVE (items->u.ops, arr[k]);
-              DLIST_INSERT_BEFORE (node_t, module_item_list->u.ops, curr_module_item, arr[k]);
-              check_lambda_func_def (c2m_ctx, arr[k]);
-            }
-          }
-        }
+        inject_any_thunks (c2m_ctx, iface_id->u.s.s, struct_id->u.s.s, cname, &factory_name);
         if (factory_name == NULL) break;
         /* Lower to the factory call: factory_name(arg).  Move arg out of r into
            the call's arg list (a node lives in exactly one op list). */
@@ -8294,6 +8361,90 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         args = new_node (c2m_ctx, N_LIST);
         op_append (c2m_ctx, args, arg);
         call = new_pos_node2 (c2m_ctx, N_CALL, POS (r), callee, args);
+        op_append (c2m_ctx, r, call);
+        check (c2m_ctx, call, r);
+        if (call->attr != NULL) *e->type = *((struct expr *) call->attr)->type;
+        break;
+      }
+      case N_REF: {
+        /* ref<I>(expr): non-owning Ref<I> view.  Children: iface_id(0),
+           struct_id(1, __Ref_I), arg(2).  Lowered in place of arg to:
+             C*            -> __ref_make_<I>_<C>(arg)   (shared 1a itable)
+             Any<I>*       -> __ref_from_any_<I>(arg)
+             Any<I> value  -> __ref_from_any_<I>(&arg)
+             Ref<I>        -> arg itself
+           After lowering r->ops = [iface_id, struct_id, lowered]. */
+        node_t iface_id = NL_HEAD (r->u.ops);
+        node_t struct_id = NL_NEXT (iface_id);
+        node_t arg = NL_NEXT (struct_id);
+        const char *iname = iface_id->u.s.s, *cname = NULL, *missing = NULL;
+        const char *fn_name = NULL;
+        char any_name[256], buf[512];
+        struct type *at;
+        node_t iface, call, args, fn_arg;
+
+        if (!arg->attr) check (c2m_ctx, arg, r);
+        at = ((struct expr *) arg->attr)->type;
+        e = create_expr (c2m_ctx, r);
+        e->type->mode = TM_UNDEF;
+        snprintf (any_name, sizeof (any_name), "__Any_%s", iname);
+        iface = find_interface (c2m_ctx, iname);
+        if (iface == NULL) {
+          error (c2m_ctx, POS (r), "ref<%s>: '%s' is not a declared interface", iname, iname);
+          break;
+        }
+        fn_arg = arg;
+        if (at != NULL && at->mode == TM_CLASS && (cname = class_type_name (at)) != NULL
+            && strcmp (cname, struct_id->u.s.s) == 0) {
+          /* Already a Ref<I>: the view is the value itself. */
+          *e->type = *at;
+          break;
+        } else if (at != NULL && at->mode == TM_CLASS && cname != NULL
+                   && strcmp (cname, any_name) == 0) {
+          /* An owning handle by value (`*h`): view its fields through &arg. */
+          NL_REMOVE (r->u.ops, arg);
+          fn_arg = new_pos_node1 (c2m_ctx, N_ADDR, POS (arg), arg);
+          op_append (c2m_ctx, r, fn_arg);
+          check (c2m_ctx, fn_arg, r);
+          snprintf (buf, sizeof (buf), "__ref_from_any_%s", iname);
+          fn_name = uniq_cstr (c2m_ctx, buf).s;
+        } else if (at != NULL && at->mode == TM_PTR && at->u.ptr_type->mode == TM_CLASS
+                   && (cname = class_type_name (at->u.ptr_type)) != NULL
+                   && strncmp (cname, "__Any_", 6) == 0) {
+          if (strcmp (cname, any_name) != 0) {
+            error (c2m_ctx, POS (r),
+                   "ref<%s>(h): h is an Any<%s>* handle; a handle can only be viewed as "
+                   "its own interface", iname, cname + 6);
+            break;
+          }
+          snprintf (buf, sizeof (buf), "__ref_from_any_%s", iname);
+          fn_name = uniq_cstr (c2m_ctx, buf).s;
+        } else if (at != NULL && at->mode == TM_PTR && at->u.ptr_type->mode == TM_CLASS
+                   && (cname = class_type_name (at->u.ptr_type)) != NULL
+                   && strncmp (cname, "__Ref_", 6) != 0) {
+          const char *factory_name = NULL;
+          if (!class_satisfies_interface_p (c2m_ctx, at->u.ptr_type->u.tag_type, iface,
+                                            &missing)) {
+            error (c2m_ctx, POS (r),
+                   "ref<%s>: class %s does not satisfy interface %s: missing %s()", iname,
+                   cname, iname, missing ? missing : "method");
+            break;
+          }
+          inject_any_thunks (c2m_ctx, iname, any_name, cname, &factory_name);
+          if (factory_name == NULL) break;
+          snprintf (buf, sizeof (buf), "__ref_make_%s_%s", iname, cname);
+          fn_name = uniq_cstr (c2m_ctx, buf).s;
+        } else {
+          error (c2m_ctx, POS (r),
+                 "ref<%s>(x): x must be a class pointer, an Any<%s>* handle, or a Ref<%s>",
+                 iname, iname, iname);
+          break;
+        }
+        /* Lower to fn_name(fn_arg). */
+        NL_REMOVE (r->u.ops, fn_arg);
+        args = new_node (c2m_ctx, N_LIST);
+        op_append (c2m_ctx, args, fn_arg);
+        call = new_pos_node2 (c2m_ctx, N_CALL, POS (r), build_id (c2m_ctx, fn_name, POS (r)), args);
         op_append (c2m_ctx, r, call);
         check (c2m_ctx, call, r);
         if (call->attr != NULL) *e->type = *((struct expr *) call->attr)->type;
@@ -12641,6 +12792,11 @@ if (base != NULL && base->code == N_ID) {
             expr = m;
           }
         }
+      }
+      {
+        /* `return &obj;` from a function returning Ref<I>. */
+        node_t coerced = try_coerce_to_any (c2m_ctx, r, expr, ret_type);
+        if (coerced != NULL) expr = coerced;
       }
       check_assignment_types (c2m_ctx, ret_type, NULL, expr->attr, r);
     }

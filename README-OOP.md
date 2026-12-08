@@ -18,7 +18,7 @@ ClassyC follows C#'s split, not C++'s.
 |---|---|---|
 | Becomes one by | default | a base class, `virtual`, `abstract`, or `[[reflect]]` |
 | Layout | C struct, no header | one hidden `const TypeInfo *` at offset 0 |
-| Held by value | yes (stack, field, `List<T>`) | no: by pointer, or as `Any<I>` |
+| Held by value | yes (stack, field, `List<T>`) | no: by pointer, or viewed as `Ref<I>` |
 | Methods | static dispatch | static by default; `virtual` uses the vtable |
 | C compatible | yes | layout yes, header extra |
 
@@ -94,22 +94,35 @@ for (auto s in shapes) {
 }
 ```
 
-### Interfaces as two-word values
+### Interfaces: owning `Any<I>*` and viewing `Ref<I>`
 
 ```c
 interface Drawable  { void Draw (int x, int y); }
 
-void render (Any<Drawable> d) { d.Draw (10, 20); }   // { obj*, itable* }, no heap
+void render (Ref<Drawable> d) { d.Draw (10, 20); }   // { obj*, itable* }, no heap
 
-Button *b = new Button ("OK");
-render (b);                          // static itable for (Button, Drawable)
+Button b = Button ("OK");
+render (&b);                         // implicit C* -> Ref<I>, static itable for (Button, Drawable)
+Ref<Drawable> v = ref<Drawable> (&b);  // explicit form
 
-Widget *w = b;
-if (w is Clickable) (w as Clickable).Click (1, 1);   // runtime itable lookup
+Any<Drawable>* h = any<Drawable> (new Button ("Go"));   // owning handle, as before
+render (h);                          // a handle views as Ref<I> too (also *h)
+auto all = List<Ref<Drawable>> ();   // views are plain data: by value in collections
+
+Widget *w = &b;
+if (w is Clickable) (w as Clickable).Click (1, 1);   // runtime itable lookup (Stage 2/3)
 ```
 
-Plain classes still satisfy interfaces structurally, as today; their
-itable is chosen at compile time.
+- `Any<I>*` **owns** its object: arena-tracked, `delete` destroys the
+  wrapped object. It cannot be held by value (`Any<I> x;` is an error).
+- `Ref<I>` **views** an object it does not own: two words, no
+  allocation, never destroys anything. Its target must outlive it, like
+  any borrowed pointer.
+- Both share one static itable per (interface, class). Plain classes
+  still satisfy interfaces structurally; the itable is chosen at compile
+  time.
+- `Ref` and `ref` are only special when followed by `<Interface>`, so
+  existing identifiers and a user `class Ref<T>` keep working.
 
 ### Exceptions as classes
 
@@ -271,7 +284,7 @@ function-pointer fields are `ref_data` relocations, which `b2obj` /
 | `ownership.c` | treat polymorphic pointers like other class pointers; virtual dtor on delete |
 | `midopt.c` | devirtualization; don't prune `[[reflect]]` methods or vtable-reachable overrides |
 | `gen.c` | header store in ctors, TypeInfo / vtable / itable emission, indirect calls |
-| `Any<I>` | replace the per-object heap handle with `{ obj*, itable* }`; generate itables in gen, not by reparsing source text |
+| `Any<I>` / `Ref<I>` | shared itables (done), `Ref<I>` view (done); generate itables in gen, not by reparsing source text |
 | dict binding / `json (obj)` | move onto field descriptors |
 | exceptions | class hierarchy; ids kept as a compatibility layer |
 | LSP | completion and hover from the same class model |
@@ -288,9 +301,12 @@ Each stage stands on its own and leaves existing programs working.
       (interface, class) instead of copying every slot into each object
       (40 → 16 bytes for a 3-method interface). Source-compatible: all
       Any tests produce identical output in JIT, interpreter and AOT.
-- [ ] **1b. By-value `Any<I>`.** `Any<I>` without `*` as a non-owning
-      two-word `{ obj*, itab* }` view: no allocation, no arena entry,
-      reusing the 1a itables. `Any<I>*` stays the owning form.
+- [x] **1b. `Ref<I>` view.** A non-owning two-word `{ data, itab }`
+      value reusing the 1a itables: no allocation, no arena entry, no
+      destructor. `ref<I>(x)` from a `C*`, an `Any<I>*` or `*h`, plus
+      implicit conversion for arguments, initializers, assignment,
+      `return` and brace-init. By-value `Any<I>` is now a compile error.
+      Tests: `sketch/oop-1b-*.cy`, `sketch/oop-anytests.sh`.
 - [ ] **1c. Itables in gen.** Emit itables and thunks from the class
       model instead of synthesizing source text and reparsing it, which
       is the base Stage 3's vtables will build on.
@@ -315,6 +331,5 @@ Each stage stands on its own and leaves existing programs working.
 - Should the `new` modifier for hiding exist at all, or should hiding a
   virtual simply be an error?
 - Are interface default methods (C# 8 style) worth having?
-- `Any<I>*` (owning handle) and `Any<I>` (non-owning view) now both
-  exist in the plan. Is that split clear enough, or should the view get
-  its own name (`Ref<I>`)?
+- Should `Ref<I>` accept `NULL` / `0` as an empty view, and should calling
+  through an empty view throw `NullException` rather than fault?
