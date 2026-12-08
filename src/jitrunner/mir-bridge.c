@@ -153,6 +153,8 @@ static void *import_resolver(const char *name){
     if(strcmp(name,"c2m_str_replace_all")==0) return (void*)c2m_str_replace_all;
     if(strcmp(name,"c2m_str_upper")==0) return (void*)c2m_str_upper;
     if(strcmp(name,"c2m_str_lower")==0) return (void*)c2m_str_lower;
+    if(strcmp(name,"c2m_str_clone")==0) return (void*)c2m_str_clone;
+    if(strcmp(name,"c2m_str_global_set")==0) return (void*)c2m_str_global_set;
     if(strcmp(name,"c2m_str_starts_with")==0) return (void*)c2m_str_starts_with;
     if(strcmp(name,"c2m_str_ends_with")==0) return (void*)c2m_str_ends_with;
     if(strcmp(name,"c2m_str_contains")==0) return (void*)c2m_str_contains;

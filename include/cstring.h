@@ -510,6 +510,50 @@ C2M_STR_API char *c2m_str_own (const char *s) {
   return r;
 }
 
+/* c2m_str_clone(s): a fresh, TRACKED copy of `s` in the current scope's
+   arena (NULL stays NULL).  The compiler reads a String field or global into
+   a local through this, so the local keeps its value when the field is
+   reassigned (which frees the field's old buffer). */
+C2M_STR_API char *c2m_str_clone (const char *s) {
+  size_t n;
+  char *r;
+  if (s == NULL) return NULL;
+  n = c2m__bytelen (s);
+  r = (char *) c2m__str_alloc (n + 1);
+  if (r == NULL) return NULL;
+  if (n != 0) c2m__copy (r, s, n);
+  r[n] = '\0';
+  return r;
+}
+
+/* c2m_str_global_set(old, v): the new value of a String global -- a private
+   untracked copy of v (NULL stays NULL).  OLD is freed if an earlier store
+   made it; a global's initial value (a literal) is never freed.  The set of
+   buffers globals own is small: at most one per String global. */
+static const char **c2m__gowned;
+static size_t c2m__gowned_n, c2m__gowned_cap;
+C2M_STR_API char *c2m_str_global_set (const char *old, const char *v) {
+  char *r;
+  if (old != NULL && old == v) return (char *) v;
+  for (size_t i = 0; old != NULL && i < c2m__gowned_n; i++)
+    if (c2m__gowned[i] == old) {
+      c2m__gowned[i] = c2m__gowned[--c2m__gowned_n];
+      free ((void *) old);
+      break;
+    }
+  r = c2m_str_own (v);
+  if (r == NULL) return NULL;
+  if (c2m__gowned_n == c2m__gowned_cap) {
+    size_t cap = c2m__gowned_cap == 0 ? 16 : c2m__gowned_cap * 2;
+    const char **a = (const char **) realloc ((void *) c2m__gowned, cap * sizeof (*a));
+    if (a == NULL) return r; /* untracked: never freed, still correct */
+    c2m__gowned = a;
+    c2m__gowned_cap = cap;
+  }
+  c2m__gowned[c2m__gowned_n++] = r;
+  return r;
+}
+
 /* Free an object-owned String field.  Null-safe.  The field always holds
    either NULL or a plain-malloc'd buffer (see c2m_str_own), so a direct
    free() is correct -- it never touches the scope arena or a literal. */

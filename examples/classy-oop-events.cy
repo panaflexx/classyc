@@ -163,7 +163,7 @@ void bind(Form *form, Settings *s, History *h) {
         h.Record(() => mute.Set(!on), () => mute.Set(on));
     };
     theme.Clicked += () => {
-        String was = s.Theme + "";              /* a copy: SetTheme frees the old Theme */
+        String was = s.Theme;                   /* a copy: SetTheme may change Theme */
         String next = strcmp(was, dark) == 0 ? light : dark;
         s.SetTheme(next);
         theme.Label = "theme: " + next;

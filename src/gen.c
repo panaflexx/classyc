@@ -116,6 +116,8 @@ struct gen_ctx {
   MIR_item_t str_replace_all_proto, str_replace_all_item;
   MIR_item_t str_upper_proto, str_upper_item;
   MIR_item_t str_lower_proto, str_lower_item;
+  MIR_item_t str_clone_proto, str_clone_item;
+  MIR_item_t str_global_set_proto, str_global_set_item;
   MIR_item_t str_starts_with_proto, str_starts_with_item;
   MIR_item_t str_ends_with_proto, str_ends_with_item;
   MIR_item_t str_contains_proto, str_contains_item;
@@ -329,6 +331,10 @@ struct gen_ctx {
 #define str_upper_item gen_ctx->str_upper_item
 #define str_lower_proto gen_ctx->str_lower_proto
 #define str_lower_item gen_ctx->str_lower_item
+#define str_clone_proto gen_ctx->str_clone_proto
+#define str_clone_item gen_ctx->str_clone_item
+#define str_global_set_proto gen_ctx->str_global_set_proto
+#define str_global_set_item gen_ctx->str_global_set_item
 #define str_starts_with_proto gen_ctx->str_starts_with_proto
 #define str_starts_with_item gen_ctx->str_starts_with_item
 #define str_ends_with_proto gen_ctx->str_ends_with_proto
@@ -4178,6 +4184,9 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
              1, "s needle repl");
   rt_import (c2m_ctx, "c2m_str_upper", NULL, &str_upper_proto, &str_upper_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_lower", NULL, &str_lower_proto, &str_lower_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_str_clone", NULL, &str_clone_proto, &str_clone_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_str_global_set", NULL, &str_global_set_proto, &str_global_set_item, 1,
+             "old v");
   rt_import (c2m_ctx, "c2m_str_starts_with", NULL, &str_starts_with_proto, &str_starts_with_item,
              1, "s prefix");
   rt_import (c2m_ctx, "c2m_str_ends_with", NULL, &str_ends_with_proto, &str_ends_with_item, 1,
@@ -4325,6 +4334,7 @@ static op_t gen_string_call_named (c2m_ctx_t c2m_ctx, enum str_method sm,
   case SM_REPLACE_ALL: proto = str_replace_all_proto;  item = str_replace_all_item;  break;
   case SM_UPPER:       proto = str_upper_proto;       item = str_upper_item;       break;
   case SM_LOWER:       proto = str_lower_proto;       item = str_lower_item;       break;
+  case SM_CLONE:       proto = str_clone_proto;       item = str_clone_item;       break;
   case SM_DETACH:      proto = str_detach_proto;      item = str_detach_item;      break;
   case SM_ATTACH:      proto = str_attach_proto;      item = str_attach_item;      break;
   case SM_COPY:        proto = str_copy_proto;        item = str_copy_item;        break;
@@ -4369,6 +4379,22 @@ static int class_string_member_store_p (node_t assign) {
   if (pt == NULL || pt->mode != TM_CLASS) return 0;
   fe = (struct expr *) lhs->attr;
   return fe != NULL && builtin_string_type_p (fe->type);
+}
+
+/* `g = v` to a String global (or static local): the global keeps a private
+   copy (c2m_str_global_set), so it outlives the scope that built v. */
+static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign) {
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  node_t lhs;
+  struct expr *le;
+  decl_t d;
+  if (assign == NULL || assign->code != N_ASSIGN) return 0;
+  lhs = NL_HEAD (assign->u.ops);
+  if (lhs == NULL || lhs->code != N_ID || (le = lhs->attr) == NULL
+      || !builtin_string_type_p (le->type))
+    return 0;
+  if (le->u.lvalue_node == NULL || (d = le->u.lvalue_node->attr) == NULL) return 0;
+  return d->scope == top_scope || d->decl_spec.static_p;
 }
 
 /* Free every owned `String` member of the class object at `obj_ptr_op`.
@@ -4651,14 +4677,14 @@ static int subtree_allocates_string_p (node_t n) {
       if (obj != NULL && obj->code == N_STR && m != NULL && m->code == N_ID) {
         enum str_method sm = get_string_method (m->u.s.s, NULL, NULL);
         if (sm == SM_SUBSTR || sm == SM_REPLACE || sm == SM_UPPER
-            || sm == SM_LOWER || sm == SM_TRIM)
+            || sm == SM_LOWER || sm == SM_TRIM || sm == SM_CLONE)
           return TRUE;
       }
       struct expr *oe = obj == NULL ? NULL : obj->attr;
       if (oe != NULL && builtin_string_type_p (oe->type) && m != NULL && m->code == N_ID) {
         enum str_method sm = get_string_method (m->u.s.s, NULL, NULL);
         if (sm == SM_SUBSTR || sm == SM_REPLACE
-            || sm == SM_UPPER || sm == SM_LOWER || sm == SM_TRIM) return TRUE;
+            || sm == SM_UPPER || sm == SM_LOWER || sm == SM_TRIM || sm == SM_CLONE) return TRUE;
       }
       /* List<String>.join(delim) -> String : the receiver is a List<String>
          (not a String/N_STRING), so the cases above miss it.  The general
@@ -7161,6 +7187,15 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         MIR_op_t drop_arg = oldv.mir_op;
         gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &drop_arg);
         val = owned;
+      } else if (global_string_store_p (c2m_ctx, r)) {
+        MIR_op_t gargs[2];
+        op_t oldv = get_new_temp (c2m_ctx, MIR_T_I64), owned;
+        string_ensure_imports (c2m_ctx);
+        emit2 (c2m_ctx, MIR_MOV, oldv.mir_op, var.mir_op);
+        gargs[0] = oldv.mir_op;
+        gargs[1] = force_reg (c2m_ctx, val, MIR_T_I64).mir_op;
+        owned = gen_rt_call (c2m_ctx, str_global_set_proto, str_global_set_item, 2, gargs);
+        val = force_reg (c2m_ctx, owned, MIR_T_I64);
       }
       if (var.mir_op.mode == MIR_OP_MEM && type_atomic_p (asg_t) && integer_type_p (asg_t)
           && !floating_type_p (asg_t)) {
@@ -8859,6 +8894,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             break;
           case SM_LOWER:
             res = gen_string_call (c2m_ctx, SM_LOWER, vals, 1);
+            break;
+          case SM_CLONE:
+            res = gen_string_call (c2m_ctx, SM_CLONE, vals, 1);
             break;
           case SM_DETACH:
             res = gen_string_call (c2m_ctx, SM_DETACH, vals, 1);

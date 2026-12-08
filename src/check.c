@@ -373,6 +373,7 @@ enum str_method {
   SM_REPLACE_ALL,
   SM_UPPER,
   SM_LOWER,
+  SM_CLONE,
   SM_COPY,
   SM_DETACH,
   SM_ATTACH,
@@ -449,6 +450,7 @@ static void seed_default_string_methods (void) {
     { "String", "replace",      "c2m_str_replace_all",  2, 0, SM_REPLACE_ALL, BMR_STRING },
     { "String", "upper",        "c2m_str_upper",        0, 0, SM_UPPER,       BMR_STRING },
     { "String", "lower",        "c2m_str_lower",        0, 0, SM_LOWER,       BMR_STRING },
+    { "String", "clone",        "c2m_str_clone",        0, 0, SM_CLONE,       BMR_STRING },
     { "String", "detach",       "c2m_str_detach",       0, 0, SM_DETACH,      BMR_CHAR_PTR },
     { "String", "starts_with",  "c2m_str_starts_with",  1, 0, SM_STARTS_WITH, BMR_INT },
     { "String", "ends_with",    "c2m_str_ends_with",    1, 0, SM_ENDS_WITH,   BMR_INT },
@@ -3990,6 +3992,27 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
           return ((decl_t) d->attr)->scope == top_scope;
       }
       return FALSE;
+    }
+
+    /* A String read from a field or global into a local (or returned)
+       becomes FIELD.clone (): the field's buffer is freed when the field is
+       reassigned, so the local must not share it.  N is a checked child of
+       PARENT; returns its replacement. */
+    static node_t string_copy_on_read (c2m_ctx_t c2m_ctx, node_t parent, node_t n) {
+      struct expr *e = n->attr;
+      node_t ph, fld, call;
+      if (n->code == N_IGNORE || e == NULL || !builtin_string_type_p (e->type)
+          || !func_owner_lvalue_p (c2m_ctx, n))
+        return n;
+      ph = new_node (c2m_ctx, N_IGNORE);
+      DLIST_INSERT_BEFORE (node_t, parent->u.ops, n, ph);
+      NL_REMOVE (parent->u.ops, n);
+      fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (n), n, build_id (c2m_ctx, "clone", POS (n)));
+      call = new_pos_node2 (c2m_ctx, N_CALL, POS (n), fld, new_node (c2m_ctx, N_LIST));
+      DLIST_INSERT_BEFORE (node_t, parent->u.ops, ph, call);
+      NL_REMOVE (parent->u.ops, ph);
+      check (c2m_ctx, call, parent);
+      return call;
     }
 
     /* "__Func_int_lint_r" -> "int(int)" (inverse of func_sig_encode); an
@@ -8019,6 +8042,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
       func_prime_lambda (c2m_ctx, initializer, decl->decl_spec.type);
       check (c2m_ctx, initializer, decl_node);
+      if (scope != top_scope && !decl->decl_spec.static_p && decl_node->code == N_SPEC_DECL
+          && builtin_string_type_p (decl->decl_spec.type))
+        initializer = string_copy_on_read (c2m_ctx, decl_node, initializer);
       if (initializer->code != N_LIST) {
         /* `Ref<I> v = &obj;` (or = h / = *h). */
         node_t coerced = try_coerce_to_any (c2m_ctx, decl_node, initializer,
@@ -9667,6 +9693,13 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           if (coerced != NULL) { op2 = coerced; e2 = op2->attr; t2 = e2->type; }
         }
         check_assignment_types (c2m_ctx, t1, t2, e2, r);
+        /* local String = field / global: take a copy (the field's buffer is
+           freed when it is reassigned). */
+        if (r->code == N_ASSIGN && builtin_string_type_p (t1) && op1->code == N_ID
+            && !func_owner_lvalue_p (c2m_ctx, op1)) {
+          op2 = string_copy_on_read (c2m_ctx, r, op2);
+          e2 = op2->attr;
+        }
         /* A Func stored into an owner (class field, global) takes a private
            clone of its environment and frees the old one (OOP 4b). */
         if (r->code == N_ASSIGN && func_class_type_p (t1) && func_owner_lvalue_p (c2m_ctx, op1)) {
@@ -13135,6 +13168,7 @@ if (base != NULL && base->code == N_ID) {
 	                  break;
 	                case SM_UPPER:
 	                case SM_LOWER:
+	                case SM_CLONE:
 	                case SM_SUBSTR:
 	                case SM_REPLACE:
 	                case SM_REPLACE_ALL:
@@ -14703,6 +14737,7 @@ if (base != NULL && base->code == N_ID) {
     func_prime_lambda (c2m_ctx, expr, type->u.func_type->ret_type);
     check (c2m_ctx, expr, r);
     ret_type = type->u.func_type->ret_type;
+    if (builtin_string_type_p (ret_type)) expr = string_copy_on_read (c2m_ctx, r, expr);
 
     /* A slice points into the function's own stack frame (alloca); returning
        one would dangle.  Materialize it into a heap/static container instead. */

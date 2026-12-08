@@ -228,36 +228,6 @@ try {
 ```
 See `DOC/FOOTGUNS_AND_IMPROVEMENTS.md` for the fuller writeup.
 
-### 10. A global `String` assigned a function-local String dangles
-Class fields own their Strings (assignment copies, the destructor frees),
-but a file-scope `String` does not: it keeps pointing into the String arena
-of the function that built the value, which is released when that function
-returns.
-```c
-String last = "";
-void on_load(String what) { last = "loaded " + what; }
-...
-on_load("b.txt");
-printf("%s\n", (char *) last);     // garbage
-```
-A global can start out pointing at a literal, so the field mechanism
-(`c2m_str_own` on store, `c2m_str_drop` of the old value) can't simply be
-reused: dropping the literal would free a non-heap pointer.
-**Workaround:** keep long-lived Strings in a class field (`log.Last = ...`
-on a global `Log *log`), which copies and owns them.
-
-### 11. A local `String` taken from a field dangles once the field changes
-`String from = obj.Field;` does not copy: `from` points at the field's own
-buffer, and assigning the field frees that buffer.
-```c
-void Go(String to) {
-    String from = State;      // shares State's buffer
-    State = to;               // frees it
-    Transition(from, to);     // from is garbage
-}
-```
-**Workaround:** take a copy, `String from = State + "";`.
-
 ---
 
 ## Fixed
@@ -266,6 +236,13 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A String read from a field, or stored in a global, dangled** (were
+  gotchas 10 and 11) — `String from = obj.Field;` shared the field's
+  buffer, which the next `obj.Field = ...` freed; a global assigned a
+  String built in a function kept pointing into that function's released
+  arena. Now a local initialized / assigned from a field or global, and a
+  String returned from one, is a copy (`s.clone ()`), and a String global
+  keeps a private copy of each stored value. `val-066-string-copy-on-read.cy`.
 - **`obj.Method (...) as C` reported "too many arguments"** — the type
   test checked a shallow copy of its operand, which shares the call's
   argument list, so the method call was rewritten twice. Now a deep copy.

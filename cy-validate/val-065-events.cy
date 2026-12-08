@@ -76,7 +76,7 @@ class Door {
     Event<void(String, String)> Transition;   /* from, to */
     Door() { State = "closed"; }
     void Go(String to) {
-        String from = State + "";      /* a copy: State = to frees the old buffer */
+        String from = State;           /* reading a field into a local copies it */
         State = to;
         Transition(from, to);
     }

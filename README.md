@@ -628,6 +628,11 @@ assign a tracked string to a variable declared *outside* the loop,
 per-iteration release is disabled for that loop (the function still
 cleans up on return).
 
+Class fields and globals own their Strings: storing one keeps a private
+copy (the old value is freed), and reading one into a local, or
+returning it, copies it into the current scope (`s.clone ()`). So
+`String from = door.State; door.State = "open";` leaves `from` intact.
+
 **Collections.** `auto xs = List<T>()` is RAII. Transforms return
 values. Use `new` / `owned auto` when a pointer must escape.
 
@@ -766,9 +771,6 @@ monomorphizes.
 
 ## Honest limits
 
-- No `extends` / `super` / `virtual`. Use `interface` + `Any<I>`.
-- A global `String` assigned a String built inside a function dangles
-  (fields and Funcs copy; globals of type `String` do not yet).
 - Generic functions infer type arguments (`Max(3, 5)`).
   `Max<int>(3, 5)` and signatures like `List<T> Sort<T>(List<T>)` are
   not there yet.
