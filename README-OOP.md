@@ -382,11 +382,24 @@ Each stage stands on its own and leaves existing programs working.
       slicing, implicit downcasts, and missing base constructors.
       Methods dispatch statically by declared type until 3b.
       Tests: `sketch/oop-3a-inherit*.cy`.
-- [ ] **3. Inheritance and virtuals (rest).** Object header, `GetType ()`,
-      `is` / `as`, `: Base`, `base`,
-      TypeInfo / vtable / itable emission in gen,
-      `virtual` / `override` / `abstract` / `sealed`, virtual
-      destructors, slicing gate.
+- [x] **3b. Virtual methods.** `virtual` / `override` / `abstract` /
+      `sealed override` (soft keywords). The first polymorphic class in a
+      chain gets a hidden `TypeInfo *__type` header (after any plain-base
+      fields); every constructor stores `typeinfo<C>()` right after the
+      base constructor call, so a base constructor runs base versions
+      (C++ rule, not C#: derived fields are not initialized yet).
+      `TypeInfo.VTable[k]` holds the most-derived method for slot k; gen
+      calls `obj.M (...)` through it (the receiver is evaluated once),
+      `base.M (...)` stays direct. `TypeInfo.Free` (`__vfree_C`) makes
+      `delete` through a base pointer run the dynamic type's destructors;
+      `virtual ~C ()` alone also makes a class polymorphic. Errors:
+      override without a base virtual, hiding a virtual without
+      `override`, re-declaring `virtual`, overriding a sealed method,
+      overloaded virtuals, signature mismatch, instantiating an abstract
+      class (`new`, by value, `C (...)`). Not yet: generic classes with
+      virtuals, `sealed class`. Tests: `sketch/oop-3b-virtual*.cy`.
+- [ ] **3c. Type tests.** `GetType ()`, `is` / `as` (via the header),
+      built-in exceptions as classes under `Exception`.
 - [ ] **4. Storable closures.** `Func<>`, `Event<>`, environments as
       polymorphic classes.
 - [ ] **5. Polish.** Devirtualization, properties, generic constraints

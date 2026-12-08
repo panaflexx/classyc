@@ -71,6 +71,8 @@ struct cy_typeinfo {
   cy_fieldinfo_t *Fields;
   int NFields;
   cy_typeinfo_t *Base;
+  void **VTable; /* polymorphic classes (OOP 3b): slot -> method */
+  void *Free;    /* polymorphic classes: delete through any base pointer */
 };
 
 /* Exception id recorded for class exceptions (matched by type, not id). */

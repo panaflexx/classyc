@@ -763,6 +763,11 @@ struct expr {
   } c;
   /* Unprototyped call (`T f();`) site-specific proto; NULL otherwise. */
   MIR_item_t call_proto_item;
+  /* OOP 3b: on a method-access node, 1 + vtable slot when the call dispatches
+     through the receiver's TypeInfo; 0 for a direct call. */
+  int vslot;
+  /* OOP 3b: this is `base` (a direct, non-virtual receiver). */
+  unsigned int base_recv_p : 1;
 };
 
 struct decl_spec {
@@ -966,6 +971,9 @@ static int compatible_types_p (struct type *type1, struct type *type2, int ignor
   } else {
     assert (type1->mode == TM_STRUCT || type1->mode == TM_UNION || type1->mode == TM_ENUM
             || type1->mode == TM_CLASS || type1->mode == TM_DICT);
+    /* Dict types carry no tag (u is not set for them): all dicts match. */
+    if (type1->mode == TM_DICT)
+      return ignore_quals_p || type_qual_eq_p (&type1->type_qual, &type2->type_qual);
     return (type1->u.tag_type == type2->u.tag_type
             && (ignore_quals_p || type_qual_eq_p (&type1->type_qual, &type2->type_qual)));
   }
@@ -3603,6 +3611,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       if (md == NULL || md->code != N_DECL) return FALSE;
       mid = NL_HEAD (md->u.ops);
       if (mid == NULL || mid->code != N_ID || mid->u.s.s == NULL) return FALSE;
+      if (strcmp (mid->u.s.s, "__type") == 0) return FALSE; /* OOP 3b object header */
       *name_out = mid->u.s.s;
       return TRUE;
     }
@@ -3612,6 +3621,111 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
              && t->u.tag_type != NULL && !incomplete_type_p (c2m_ctx, t)
              && TAG_MEMBER_LIST (t->u.tag_type) != NULL
              && TAG_MEMBER_LIST (t->u.tag_type)->code == N_LIST;
+    }
+
+    /* Byte offset of data member NAME in class/struct TAG (-1 if none). */
+    static long class_field_offset (c2m_ctx_t c2m_ctx, node_t tag, const char *name,
+                                    struct type **type_out) {
+      symbol_t sym;
+      decl_t d;
+      if (tag == NULL
+          || !symbol_find (c2m_ctx, S_REGULARS, build_id (c2m_ctx, name, no_pos), tag, &sym)
+          || sym.def_node == NULL || sym.def_node->code != N_MEMBER
+          || (d = sym.def_node->attr) == NULL)
+        return -1;
+      if (type_out != NULL) *type_out = d->decl_spec.type;
+      return (long) d->offset;
+    }
+
+    /* Polymorphic class (OOP 3b): offsets of the `__type` header in TAG and of
+       field FIELD in TypeInfo.  FALSE when TAG has no header. */
+    static int vheader_offsets (c2m_ctx_t c2m_ctx, node_t tag, const char *field, long *hdr_off,
+                                long *field_off) {
+      struct type *ht = NULL;
+      if (class_vslots_of (c2m_ctx, tag) == NULL
+          || (*hdr_off = class_field_offset (c2m_ctx, tag, "__type", &ht)) < 0 || ht == NULL
+          || ht->mode != TM_PTR || ht->u.ptr_type == NULL || ht->u.ptr_type->mode != TM_CLASS)
+        return FALSE;
+      *field_off = class_field_offset (c2m_ctx, ht->u.ptr_type->u.tag_type, field, NULL);
+      return *field_off >= 0;
+    }
+
+    /* The method declaration of slot NAME seen from class TAG: the nearest
+       class in its base chain declaring NAME.  *ROOT_OUT: the farthest one (the
+       class that introduced the virtual). */
+    static node_t vslot_method (c2m_ctx_t c2m_ctx, node_t tag, const char *name, node_t *root_out) {
+      node_t id = build_id (c2m_ctx, name, no_pos), found = NULL;
+      symbol_t sym;
+      if (root_out != NULL) *root_out = NULL;
+      for (node_t c = tag; c != NULL; c = class_base_of (c2m_ctx, c))
+        if (symbol_find (c2m_ctx, S_REGULARS, id, c, &sym) && sym.def_node != NULL
+            && sym.def_node->code == N_FUNC_DEF) {
+          if (found == NULL) found = sym.def_node;
+          if (root_out != NULL) *root_out = sym.def_node;
+        }
+      return found;
+    }
+
+    /* Same return and parameter types (ignoring `this`)? */
+    static int vmethod_sig_match_p (node_t a, node_t b) {
+      decl_t da = a->attr, db = b->attr;
+      struct func_type *fa, *fb;
+      node_t pa, pb;
+      if (da == NULL || db == NULL || da->decl_spec.type == NULL || db->decl_spec.type == NULL
+          || da->decl_spec.type->mode != TM_FUNC || db->decl_spec.type->mode != TM_FUNC)
+        return TRUE; /* not checked yet: nothing to compare */
+      fa = da->decl_spec.type->u.func_type;
+      fb = db->decl_spec.type->u.func_type;
+      if (fa->dots_p != fb->dots_p || !compatible_types_p (fa->ret_type, fb->ret_type, FALSE))
+        return FALSE;
+      pa = NL_HEAD (fa->param_list->u.ops);
+      pb = NL_HEAD (fb->param_list->u.ops);
+      if (pa == NULL || pb == NULL) return pa == pb;
+      for (pa = NL_NEXT (pa), pb = NL_NEXT (pb); pa != NULL && pb != NULL;
+           pa = NL_NEXT (pa), pb = NL_NEXT (pb)) {
+        if ((pa->code != N_SPEC_DECL && pa->code != N_TYPE)
+            || (pb->code != N_SPEC_DECL && pb->code != N_TYPE))
+          return FALSE;
+        if (!compatible_types_p (get_param_decl_spec (pa)->type, get_param_decl_spec (pb)->type,
+                                 FALSE))
+          return FALSE;
+      }
+      return pa == NULL && pb == NULL;
+    }
+
+    /* Emit `static void __vfree_X (void *)` and `static void *__vt_X[]` for
+       polymorphic class type T (TypeInfo symbol SYM).  Slot entries are
+       placeholders resolved by mref_lookup to the most-derived methods. */
+    static int ti_emit_vtable (c2m_ctx_t c2m_ctx, struct type *t, const char *sym,
+                               VARR (char) * defs) {
+      node_t tag = t->u.tag_type, slots = class_vslots_of (c2m_ctx, tag);
+      const char *cname = class_type_name (t);
+      char buf[640];
+      int k = 0;
+      if (slots == NULL || cname == NULL) return FALSE;
+      snprintf (buf, sizeof (buf),
+                "static void __vfree_%s (void *__p) { delete (%s *) __p; }\n"
+                "static void *__vt_%s[] = { ",
+                sym + 5, cname, sym + 5);
+      varr_str_push (defs, buf);
+      for (node_t s = NL_HEAD (slots->u.ops); s != NULL; s = NL_NEXT (s), k++) {
+        node_t root, def = vslot_method (c2m_ctx, tag, s->u.s.s, &root);
+        snprintf (buf, sizeof (buf), "__mref_vt_%s_%d", sym + 5, k);
+        if (def == NULL) {
+          error (c2m_ctx, POS (tag), "virtual method %s of class %s not found", s->u.s.s, cname);
+          varr_str_push (defs, k ? ", 0" : "0");
+          continue;
+        }
+        if (root != NULL && root != def && !vmethod_sig_match_p (root, def))
+          error (c2m_ctx, POS (def), "override %s.%s does not match the signature of the virtual method",
+                 cname, s->u.s.s);
+        if (mref_lookup (c2m_ctx, buf) == NULL) mref_register (c2m_ctx, uniq_cstr (c2m_ctx, buf).s, def);
+        varr_str_push (defs, k ? ", (void *) " : "(void *) ");
+        varr_str_push (defs, buf);
+      }
+      if (k == 0) varr_str_push (defs, "0"); /* virtual destructor only */
+      varr_str_push (defs, " };\n");
+      return TRUE;
     }
 
     static void ti_emit (c2m_ctx_t c2m_ctx, struct type *t, VARR (char) * fwd, VARR (char) * defs) {
@@ -3677,6 +3791,11 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
         }
         VARR_DESTROY (char, farr);
       }
+      /* Polymorphic class (OOP 3b): vtable + deleter for delete-through-base. */
+      int vt_p = FALSE;
+      if (t->mode == TM_CLASS && t->u.tag_type != NULL
+          && class_vslots_of (c2m_ctx, t->u.tag_type) != NULL)
+        vt_p = ti_emit_vtable (c2m_ctx, t, sym, defs);
       fname = ti_name (c2m_ctx, t);
       snprintf (buf, sizeof (buf), "static TypeInfo %s = { \"%s\", %lu, %d, ", sym, fname,
                 (unsigned long) (t->mode == TM_FUNC || incomplete_type_p (c2m_ctx, t)
@@ -3697,10 +3816,14 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       if (base_t != NULL) {
         varr_str_push (defs, "&");
         varr_str_push (defs, ti_sym (c2m_ctx, base_t));
-        varr_str_push (defs, " };\n");
       } else {
-        varr_str_push (defs, "0 };\n");
+        varr_str_push (defs, "0");
       }
+      if (vt_p) {
+        snprintf (buf, sizeof (buf), ", __vt_%s, (void *) __vfree_%s", sym + 5, sym + 5);
+        varr_str_push (defs, buf);
+      }
+      varr_str_push (defs, " };\n");
     }
 
     /* Make __ti_<key> for T (and its reachable types) exist; return its name. */
@@ -6882,6 +7005,10 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         symbol_t ctor_sym;
 
         if (cid != NULL && cid->code == N_ID) {
+          if (decl->decl_spec.type->mode == TM_CLASS
+              && class_abstract_slot (c2m_ctx, decl->decl_spec.type->u.tag_type) != NULL)
+            error (c2m_ctx, POS (id), "cannot create an instance of abstract class %s (%s is abstract)",
+                   cid->u.s.s, class_abstract_slot (c2m_ctx, decl->decl_spec.type->u.tag_type));
           /* Ban shallow copy-init of List/Map/Set (owning buffer).  Allow
              default/ctor init, `move` from an lvalue, and prvalue bind from a
              call that returns List/Map/Set by value (the first-class idiom). */
@@ -7165,6 +7292,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->mut_sub_p = 0;
       e->c.i_val = 0;
       e->call_proto_item = NULL;
+      e->vslot = 0;
+      e->base_recv_p = FALSE;
       return e;
     }
 
@@ -8229,6 +8358,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
             r->u.s = uniq_cstr (c2m_ctx, "this");
             check (c2m_ctx, r, context);
             e = r->attr;
+            e->base_recv_p = TRUE;
             bt->mode = TM_CLASS;
             bt->u.tag_type = b;
             bt->pos_node = b;
@@ -9024,6 +9154,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         }
         class_type = create_class_type (c2m_ctx, class_def);
         set_class_layout (c2m_ctx, class_def, class_type);
+        if (class_abstract_slot (c2m_ctx, class_def) != NULL)
+          error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s is abstract)",
+                 type_id->u.s.s, class_abstract_slot (c2m_ctx, class_def));
         e->type->mode = TM_PTR;
         e->type->u.ptr_type = class_type;
         set_type_layout (c2m_ctx, e->type);
@@ -10569,6 +10702,9 @@ if (base != NULL && base->code == N_ID) {
             if (val_arg_list == NULL) val_arg_list = new_node (c2m_ctx, N_LIST);
             for (arg = NL_HEAD (val_arg_list->u.ops); arg != NULL; arg = NL_NEXT (arg))
               check (c2m_ctx, arg, r);
+            if (class_abstract_slot (c2m_ctx, class_def) != NULL)
+              error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s is abstract)",
+                     op1->u.s.s, class_abstract_slot (c2m_ctx, class_def));
 
             snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", op1->u.s.s);
             ctor_id = build_id (c2m_ctx, ctor_name, POS (r));
@@ -11652,6 +11788,14 @@ if (base != NULL && base->code == N_ID) {
 
 	                // Determine if this is a static class method (no implicit 'this').
 	                int is_static_meth = decl->decl_spec.static_p;
+
+	                /* Virtual method (OOP 3b): dispatch through the receiver's
+	                   vtable unless the receiver is `base`. */
+	                if (!is_static_meth && op1->attr != NULL
+	                    && (obj->attr == NULL || !((struct expr *) obj->attr)->base_recv_p)) {
+	                  int k = class_vslot_index (c2m_ctx, mowner, method_id->u.s.s);
+	                  if (k >= 0) ((struct expr *) op1->attr)->vslot = k + 1;
+	                }
 
 	                // Detect whether the base expression is the class TYPE itself
 	                // (e.g. ClassName.method()) rather than a class instance (obj.method()).

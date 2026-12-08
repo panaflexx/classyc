@@ -2031,6 +2031,12 @@ struct parse_ctx {
   VARR (node_t) * class_defs;
   VARR (node_t) * class_bases;
   node_t curr_class_base;
+  /* Virtual methods (OOP 3b).  class_vslots: (N_CLASS, N_LIST of slot N_IDs)
+     pairs for polymorphic classes; slot k of every class in a hierarchy names
+     the same method.  curr_vmeths: (method N_FUNC_DEF, modifier bits) pairs
+     collected while a class body is parsed. */
+  VARR (node_t) * class_vslots;
+  VARR (node_t) * curr_vmeths;
   HTAB (tpname_t) * tpname_tab;
   VARR (node_t) * pending_lambdas; /* lambda N_FUNC_DEFs waiting for module injection */
   unsigned lambda_uid;             /* counter for unique lambda names */
@@ -5976,7 +5982,7 @@ static void inherit_from_base (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_
   }
 }
 
-D (class_member_declaration) {
+D (class_member_declaration_1) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r, spec, decl;
 
@@ -6239,6 +6245,277 @@ D (class_member_declaration) {
   return build_shared_member(c2m_ctx, POS(spec), spec, decl, NULL, NULL, NULL);
 }
 
+/* ── Virtual methods (OOP 3b) ──
+   A class is polymorphic when it or a base declares a virtual/abstract method.
+   The first polymorphic class in a chain gets a hidden data member
+   `TypeInfo *__type` (after any inherited fields), which derived classes
+   inherit through the layout prefix.  Every constructor stores
+   typeinfo<C>() there right after the base constructor call (so, as in C++,
+   a base constructor dispatches to base versions).  Slot k of a hierarchy
+   names one method; TypeInfo.VTable[k] holds the most-derived version, which
+   gen calls for `obj.M (...)` (`base.M (...)` stays a direct call). */
+enum { VK_VIRTUAL = 1, VK_OVERRIDE = 2, VK_ABSTRACT = 4, VK_SEALED = 8 };
+#define VSLOT_SEALED ((intptr_t) 1)   /* slot N_ID attr: no further overrides */
+#define VSLOT_ABSTRACT ((intptr_t) 2) /* slot N_ID attr: no implementation yet */
+
+/* Slot list (N_LIST of N_IDs) of class node C, or NULL if not polymorphic. */
+static node_t class_vslots_of (c2m_ctx_t c2m_ctx, node_t c) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (c == NULL || parse_ctx == NULL || parse_ctx->class_vslots == NULL) return NULL;
+  for (size_t i = 0; i + 1 < VARR_LENGTH (node_t, parse_ctx->class_vslots); i += 2)
+    if (VARR_GET (node_t, parse_ctx->class_vslots, i) == c)
+      return VARR_GET (node_t, parse_ctx->class_vslots, i + 1);
+  return NULL;
+}
+
+/* Index of slot NAME in class C's vtable, or -1. */
+static int class_vslot_index (c2m_ctx_t c2m_ctx, node_t c, const char *name) {
+  node_t slots = class_vslots_of (c2m_ctx, c);
+  int k = 0;
+  if (slots == NULL || name == NULL) return -1;
+  for (node_t s = NL_HEAD (slots->u.ops); s != NULL; s = NL_NEXT (s), k++)
+    if (strcmp (s->u.s.s, name) == 0) return k;
+  return -1;
+}
+
+/* First abstract (unimplemented) slot name of class C, or NULL. */
+static const char *class_abstract_slot (c2m_ctx_t c2m_ctx, node_t c) {
+  node_t slots = class_vslots_of (c2m_ctx, c);
+  if (slots == NULL) return NULL;
+  for (node_t s = NL_HEAD (slots->u.ops); s != NULL; s = NL_NEXT (s))
+    if ((intptr_t) s->attr & VSLOT_ABSTRACT) return s->u.s.s;
+  return NULL;
+}
+
+static node_t vslot_find (node_t slots, const char *name) {
+  for (node_t s = NL_HEAD (slots->u.ops); s != NULL; s = NL_NEXT (s))
+    if (strcmp (s->u.s.s, name) == 0) return s;
+  return NULL;
+}
+
+static int func_def_static_p (node_t fd) {
+  node_t specs = NL_HEAD (fd->u.ops);
+  if (specs != NULL && specs->code == N_LIST)
+    for (node_t sp = NL_HEAD (specs->u.ops); sp != NULL; sp = NL_NEXT (sp))
+      if (sp->code == N_STATIC) return TRUE;
+  return FALSE;
+}
+
+/* `this.__type = typeinfo<CNAME> ();` */
+static node_t build_header_store (c2m_ctx_t c2m_ctx, const char *cname, pos_t pos) {
+  node_t fld = new_pos_node1 (c2m_ctx, N_FIELD, pos, build_id (c2m_ctx, "this", pos));
+  node_t ti;
+  op_append (c2m_ctx, fld, build_id (c2m_ctx, "__type", pos));
+  ti = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "typeinfo", pos),
+                      new_node1 (c2m_ctx, N_LIST, build_id (c2m_ctx, cname, pos)),
+                      new_node (c2m_ctx, N_LIST));
+  return new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST),
+                        new_pos_node2 (c2m_ctx, N_ASSIGN, pos, fld, ti));
+}
+
+/* Is STMT the `this.__ctor_B (...)` call chain_base_ctor put first? */
+static int base_ctor_call_stmt_p (node_t stmt) {
+  node_t call, fld, mid;
+  if (stmt == NULL || stmt->code != N_EXPR) return FALSE;
+  call = NL_EL (stmt->u.ops, 1);
+  if (call == NULL || call->code != N_CALL) return FALSE;
+  fld = NL_HEAD (call->u.ops);
+  if (fld == NULL || fld->code != N_FIELD) return FALSE;
+  mid = NL_EL (fld->u.ops, 1);
+  return mid != NULL && mid->code == N_ID && strncmp (mid->u.s.s, "__ctor_", 7) == 0;
+}
+
+/* After the members of class CID (base BASE or NULL) are parsed: assign
+   vtable slots from the modifiers in curr_vmeths[VM_START..], add the header
+   and the constructor stores.  Returns the slot list, NULL if the class is not
+   polymorphic. */
+static node_t setup_virtuals (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_t members,
+                              size_t vm_start, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t bslots = base != NULL ? class_vslots_of (c2m_ctx, base) : NULL;
+  node_t slots = new_node (c2m_ctx, N_LIST);
+  char nm[320];
+  int vdtor = FALSE;
+
+  if (bslots != NULL)
+    for (node_t s = NL_HEAD (bslots->u.ops); s != NULL; s = NL_NEXT (s)) {
+      node_t cp = build_id (c2m_ctx, s->u.s.s, POS (s));
+      cp->attr = s->attr;
+      op_append (c2m_ctx, slots, cp);
+    }
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    const char *mname = class_func_def_name (m);
+    int kind = 0;
+    node_t slot;
+    if (mname == NULL) continue;
+    for (size_t i = vm_start; i + 1 < VARR_LENGTH (node_t, parse_ctx->curr_vmeths); i += 2)
+      if (VARR_GET (node_t, parse_ctx->curr_vmeths, i) == m)
+        kind = (int) (intptr_t) VARR_GET (node_t, parse_ctx->curr_vmeths, i + 1);
+    /* `virtual ~C ()`: polymorphic, so delete through a base pointer runs
+       the derived destructors (the destructor itself takes no slot). */
+    if (strncmp (mname, "__dtor_", 7) == 0) {
+      if (kind & VK_VIRTUAL) vdtor = TRUE;
+      continue;
+    }
+    if (strncmp (mname, "__", 2) == 0) continue;
+    slot = vslot_find (slots, mname);
+    if (kind == 0) {
+      if (slot != NULL && !func_def_static_p (m))
+        error (c2m_ctx, POS (m), "%s hides virtual method %s; declare it override", mname,
+               mname);
+      continue;
+    }
+    for (node_t m2 = NL_HEAD (members->u.ops); m2 != m; m2 = NL_NEXT (m2)) {
+      const char *n2 = class_func_def_name (m2);
+      if (n2 != NULL && strcmp (n2, mname) == 0) {
+        error (c2m_ctx, POS (m), "virtual method %s cannot be overloaded", mname);
+        kind = 0;
+        break;
+      }
+    }
+    if (kind == 0) continue;
+    if (func_def_static_p (m)) {
+      error (c2m_ctx, POS (m), "static method %s cannot be virtual", mname);
+    } else if (kind & VK_OVERRIDE) {
+      if (kind & VK_VIRTUAL)
+        error (c2m_ctx, POS (m), "%s: use either virtual or override, not both", mname);
+      else if (slot == NULL)
+        error (c2m_ctx, POS (m), "%s: no virtual method %s in a base class to override", mname,
+               mname);
+      else if ((intptr_t) slot->attr & VSLOT_SEALED)
+        error (c2m_ctx, POS (m), "%s: cannot override a sealed method", mname);
+      else
+        slot->attr = (void *) (((kind & VK_SEALED) ? VSLOT_SEALED : 0)
+                               | ((kind & VK_ABSTRACT) ? VSLOT_ABSTRACT : 0));
+    } else if (kind & VK_SEALED) {
+      error (c2m_ctx, POS (m), "%s: sealed applies to override methods", mname);
+    } else if (slot != NULL) {
+      error (c2m_ctx, POS (m), "%s is already virtual in a base class; declare it override",
+             mname);
+    } else {
+      slot = build_id (c2m_ctx, mname, POS (m));
+      slot->attr = (void *) ((kind & VK_ABSTRACT) ? VSLOT_ABSTRACT : 0);
+      op_append (c2m_ctx, slots, slot);
+    }
+  }
+  VARR_TRUNC (node_t, parse_ctx->curr_vmeths, vm_start);
+  if (NL_HEAD (slots->u.ops) == NULL && bslots == NULL && !vdtor) return NULL;
+
+  /* The header: first polymorphic class only (bases' fields stay a prefix). */
+  if (bslots == NULL) {
+    node_t declr, hdr, at = NL_HEAD (members->u.ops);
+    node_t bml = base != NULL ? TAG_MEMBER_LIST (base) : NULL;
+    if (bml != NULL && bml->code == N_LIST)
+      for (node_t m = NL_HEAD (bml->u.ops); m != NULL && at != NULL; m = NL_NEXT (m))
+        if (m->code == N_MEMBER && !func_def_static_p (m)) at = NL_NEXT (at);
+    declr = new_pos_node2 (c2m_ctx, N_DECL, pos, build_id (c2m_ctx, "__type", pos),
+                           new_node1 (c2m_ctx, N_LIST,
+                                      new_pos_node1 (c2m_ctx, N_POINTER, pos,
+                                                     new_node (c2m_ctx, N_LIST))));
+    hdr = build_member (c2m_ctx, pos,
+                        new_node1 (c2m_ctx, N_LIST, build_id (c2m_ctx, "TypeInfo", pos)), declr,
+                        NULL, NULL, NULL);
+    if (at != NULL) DLIST_INSERT_BEFORE (node_t, members->u.ops, at, hdr);
+    else op_append (c2m_ctx, members, hdr);
+  }
+
+  /* Every constructor stores the header; synthesize C () if there is none. */
+  snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+  {
+    int has_ctor = FALSE;
+    for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+      const char *fn = class_func_def_name (m);
+      if (fn != NULL && strcmp (fn, nm) == 0) has_ctor = TRUE;
+    }
+    if (!has_ctor) {
+      node_t blk = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST),
+                                  new_node (c2m_ctx, N_LIST));
+      chain_base_ctor (c2m_ctx, blk, NULL, pos);
+      op_append (c2m_ctx, members,
+                 build_ctor_dtor_def (c2m_ctx, nm, new_node (c2m_ctx, N_LIST), blk, pos, pos));
+    }
+  }
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    const char *fn = class_func_def_name (m);
+    node_t blk, items, first, st;
+    if (fn == NULL || strcmp (fn, nm) != 0) continue;
+    blk = NL_EL (m->u.ops, 3);
+    if (blk == NULL || blk->code != N_BLOCK || (items = NL_EL (blk->u.ops, 1)) == NULL) continue;
+    st = build_header_store (c2m_ctx, cid->u.s.s, POS (m));
+    first = NL_HEAD (items->u.ops);
+    if (base_ctor_call_stmt_p (first) && NL_NEXT (first) != NULL)
+      DLIST_INSERT_BEFORE (node_t, items->u.ops, NL_NEXT (first), st);
+    else if (base_ctor_call_stmt_p (first))
+      op_append (c2m_ctx, items, st);
+    else
+      NL_PREPEND (items->u.ops, st);
+  }
+  return slots;
+}
+
+/* Class member with optional C# modifiers: virtual / override / abstract /
+   sealed (soft keywords).  `abstract R m (params);` gets a body that throws. */
+static int any_extract_method (node_t m, node_t *spec_out, node_t *mid_out,
+                               int *ret_ptr_out, node_t *plist_out);
+D (class_member_declaration_1);
+D (class_member_declaration) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t r;
+  int vkind = 0;
+  pos_t vpos = curr_token->pos;
+
+  if (parse_ctx->curr_class != NULL)
+    for (;;) {
+      static const char *const kws[] = {"virtual", "override", "abstract", "sealed"};
+      int k;
+      size_t mk;
+      for (k = 0; k < 4; k++)
+        if (C_SOFT (kws[k])) break;
+      if (k == 4) break;
+      mk = record_start (c2m_ctx);
+      M_SOFT (kws[k]);
+      if (C (';') || C ('=') || C (',') || C ('(') || C ('[') || C (')')) {
+        record_stop (c2m_ctx, mk, TRUE); /* an identifier, not a modifier */
+        break;
+      }
+      record_stop (c2m_ctx, mk, FALSE);
+      if (vkind & (1 << k)) error (c2m_ctx, vpos, "duplicate %s", kws[k]);
+      vkind |= 1 << k;
+    }
+  P (class_member_declaration_1);
+  if (vkind == 0) return r;
+  if ((vkind & VK_ABSTRACT) && r != NULL && r->code == N_LIST && NL_HEAD (r->u.ops) != NULL
+      && NL_NEXT (NL_HEAD (r->u.ops)) == NULL) {
+    node_t mem = NL_HEAD (r->u.ops), spec, mid, plist, blk, msg;
+    int ret_ptr;
+    char text[400];
+    if (any_extract_method (mem, &spec, &mid, &ret_ptr, &plist)) {
+      if (spec != NULL && spec->code == N_SHARE) spec = NL_HEAD (spec->u.ops);
+      snprintf (text, sizeof (text), "abstract method %s.%s called",
+                parse_ctx->curr_class->u.s.s, mid->u.s.s);
+      msg = new_str_node (c2m_ctx, N_STR, uniq_cstr (c2m_ctx, text), vpos);
+      blk = new_pos_node2 (c2m_ctx, N_BLOCK, vpos, new_node (c2m_ctx, N_LIST),
+                           new_node1 (c2m_ctx, N_LIST,
+                                      new_pos_node3 (c2m_ctx, N_THROW, vpos,
+                                                     new_node (c2m_ctx, N_LIST),
+                                                     build_id (c2m_ctx, "RuntimeException", vpos),
+                                                     msg)));
+      r = build_func_def (c2m_ctx, POS (mem), copy_node (c2m_ctx, spec),
+                          copy_node (c2m_ctx, MEMBER_DECL (mem)), new_node (c2m_ctx, N_LIST),
+                          blk);
+    }
+  }
+  if (r == NULL || r->code != N_FUNC_DEF || r->attr == (void *) (intptr_t) -1) {
+    error (c2m_ctx, vpos, "virtual/override/abstract/sealed apply to (non-generic) methods only");
+    return r;
+  }
+  if ((vkind & VK_ABSTRACT) && (vkind & VK_OVERRIDE) == 0 && (vkind & VK_VIRTUAL) != 0)
+    error (c2m_ctx, vpos, "use either virtual or abstract, not both");
+  VARR_PUSH (node_t, parse_ctx->curr_vmeths, r);
+  VARR_PUSH (node_t, parse_ctx->curr_vmeths, (node_t) (intptr_t) vkind);
+  return r;
+}
+
 D (class_member_list) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t list, r;
@@ -6348,7 +6625,7 @@ DA (type_spec) {
     }
 
     /* `: Base` — single inheritance (OOP 3a), classes only. */
-    node_t base_class = NULL;
+    node_t base_class = NULL, vslots = NULL;
     if (struct_p == 3 && id_p && C (':')) {
       node_t bid;
       M (':');
@@ -6427,9 +6704,16 @@ DA (type_spec) {
             }
             generic_body_xref_mark = VARR_LENGTH (generic_crossref_t, generic_crossrefs);
           }
+          size_t vm_start = VARR_LENGTH (node_t, parse_ctx->curr_vmeths);
           P (class_member_list);
           if (base_class != NULL && r != NULL && r->code == N_LIST)
             inherit_from_base (c2m_ctx, op1, base_class, r, pos);
+          if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0)
+            vslots = setup_virtuals (c2m_ctx, op1, base_class, r, vm_start, pos);
+          else if (VARR_LENGTH (node_t, parse_ctx->curr_vmeths) > vm_start) {
+            error (c2m_ctx, pos, "generic classes cannot have virtual methods yet");
+            VARR_TRUNC (node_t, parse_ctx->curr_vmeths, vm_start);
+          }
           parse_ctx->curr_class = last_class;
           parse_ctx->curr_class_base = last_base;
         } else {
@@ -6487,6 +6771,10 @@ DA (type_spec) {
         if (base_class != NULL) {
           VARR_PUSH (node_t, parse_ctx->class_bases, r);
           VARR_PUSH (node_t, parse_ctx->class_bases, base_class);
+        }
+        if (vslots != NULL) {
+          VARR_PUSH (node_t, parse_ctx->class_vslots, r);
+          VARR_PUSH (node_t, parse_ctx->class_vslots, vslots);
         }
       }
       /* Attach the optional impl clause as the third child (id(0), members(1),
@@ -8996,6 +9284,8 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (generic_spec_t, generic_specs, alloc, 8);
   VARR_CREATE (node_t, parse_ctx->class_defs, alloc, 16);
   VARR_CREATE (node_t, parse_ctx->class_bases, alloc, 16);
+  VARR_CREATE (node_t, parse_ctx->class_vslots, alloc, 16);
+  VARR_CREATE (node_t, parse_ctx->curr_vmeths, alloc, 16);
   parse_ctx->curr_class_base = NULL;
   VARR_CREATE (generic_crossref_t, generic_crossrefs, alloc, 4);
   VARR_CREATE (local_type_hoist_t, local_type_hoists, alloc, 4);
@@ -9028,6 +9318,7 @@ static const char *const exception_prelude =
   "class TypeInfo {\n"
   "  const char *Name; unsigned long Size; int Kind; TypeInfo *Elem;\n"
   "  FieldInfo *Fields; int NFields; TypeInfo *Base;\n"
+  "  void **VTable; void *Free;\n"
   "  FieldInfo *Field (const char *name) {\n"
   "    for (int i = 0; i < NFields; i++) {\n"
   "      const char *a = Fields[i].Name, *b = name;\n"
@@ -9201,6 +9492,8 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
       VARR_DESTROY (generic_spec_t, generic_specs);
     if (parse_ctx->class_defs != NULL) VARR_DESTROY (node_t, parse_ctx->class_defs);
     if (parse_ctx->class_bases != NULL) VARR_DESTROY (node_t, parse_ctx->class_bases);
+    if (parse_ctx->class_vslots != NULL) VARR_DESTROY (node_t, parse_ctx->class_vslots);
+    if (parse_ctx->curr_vmeths != NULL) VARR_DESTROY (node_t, parse_ctx->curr_vmeths);
     if (generic_crossrefs != NULL)
       VARR_DESTROY (generic_crossref_t, generic_crossrefs);
     if (generic_deferred_specs != NULL)

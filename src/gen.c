@@ -8091,6 +8091,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         || atomic_fetch_sub_p || atomic_fetch_and_p || atomic_fetch_or_p || atomic_fetch_xor_p
         || atomic_cas_n_p || atomic_fence_p;
     int builtin_call_p = alloca_p || va_arg_p || va_start_p, inline_p = FALSE;
+    long vcall_idx = -1; /* OOP 3b: call_ops index of a virtual callee */
+    int vcall_k = 0;
     node_t block = FUNC_DEF_BLOCK (curr_func_def);
     struct node_scope *ns = block->attr;
     target_arg_info_t arg_info;
@@ -8829,6 +8831,13 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
 
       VARR_PUSH (MIR_op_t, call_ops, op1.mir_op);
+      /* Virtual method (OOP 3b): the callee operand is replaced by the
+         vtable entry once the receiver (first argument) is evaluated. */
+      if (func->attr != NULL && ((struct expr *) func->attr)->vslot > 0) {
+        vcall_k = ((struct expr *) func->attr)->vslot - 1;
+        vcall_idx = (long) VARR_LENGTH (MIR_op_t, call_ops) - 1;
+        inline_p = FALSE;
+      }
     }
     target_init_arg_vars (c2m_ctx, &arg_info);
     arg_area_offset = curr_call_arg_area_offset + ns->size - ns->call_arg_area_size;
@@ -9015,6 +9024,23 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           if (!elide) {
             op2 = force_reg (c2m_ctx, op2, MIR_T_I64);
             gen_null_check (c2m_ctx, op2, (long) POS (r).lno);
+          }
+        }
+        if (vcall_idx >= 0 && arg_num == 1 && !struct_p && e->type->mode == TM_PTR
+            && e->type->u.ptr_type->mode == TM_CLASS) {
+          long hdr_off, vt_off;
+          if (vheader_offsets (c2m_ctx, e->type->u.ptr_type->u.tag_type, "VTable", &hdr_off,
+                               &vt_off)) {
+            op_t tp = get_new_temp (c2m_ctx, MIR_T_I64), vt = get_new_temp (c2m_ctx, MIR_T_I64);
+            op_t fn = get_new_temp (c2m_ctx, MIR_T_I64);
+            op2 = force_reg (c2m_ctx, op2, MIR_T_I64);
+            emit2 (c2m_ctx, MIR_MOV, tp.mir_op,
+                   MIR_new_mem_op (ctx, MIR_T_I64, hdr_off, op2.mir_op.u.reg, 0, 1));
+            emit2 (c2m_ctx, MIR_MOV, vt.mir_op,
+                   MIR_new_mem_op (ctx, MIR_T_I64, vt_off, tp.mir_op.u.reg, 0, 1));
+            emit2 (c2m_ctx, MIR_MOV, fn.mir_op,
+                   MIR_new_mem_op (ctx, MIR_T_I64, 8 * vcall_k, vt.mir_op.u.reg, 0, 1));
+            VARR_SET (MIR_op_t, call_ops, vcall_idx, fn.mir_op);
           }
         }
         assert (param != NULL || NL_HEAD (param_list->u.ops) == NULL
@@ -10975,6 +11001,41 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     MIR_label_t del_skip = MIR_new_label (ctx);
     emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, del_skip), op1.mir_op,
            MIR_new_int_op (ctx, 0));
+    /* Polymorphic class (OOP 3b): the dynamic type's deleter (TypeInfo.Free,
+       __vfree_<C>) runs the right destructors and frees.  __vfree_<C> itself
+       deletes statically. */
+    {
+      struct expr *de = (struct expr *) expr->attr;
+      long hdr_off, free_off;
+      if (de != NULL && de->type != NULL && de->type->mode == TM_PTR
+          && de->type->u.ptr_type->mode == TM_CLASS
+          && strncmp (curr_func->u.func->name, "__vfree_", 8) != 0
+          && vheader_offsets (c2m_ctx, de->type->u.ptr_type->u.tag_type, "Free", &hdr_off,
+                              &free_off)) {
+        op_t tp = get_new_temp (c2m_ctx, MIR_T_I64), fn = get_new_temp (c2m_ctx, MIR_T_I64);
+        MIR_var_t pv;
+        MIR_item_t fproto;
+        char pname[64];
+        pv.name = "p";
+        pv.type = MIR_T_I64;
+        pv.size = 0;
+        sprintf (pname, "__vfreeproto%d", new_proto_count++);
+        fproto = MIR_new_proto_arr (ctx, pname, 0, NULL, 1, &pv);
+        move_item_to_module_start (curr_func->module, fproto);
+        emit2 (c2m_ctx, MIR_MOV, tp.mir_op,
+               MIR_new_mem_op (ctx, MIR_T_I64, hdr_off, op1.mir_op.u.reg, 0, 1));
+        emit2 (c2m_ctx, MIR_MOV, fn.mir_op,
+               MIR_new_mem_op (ctx, MIR_T_I64, free_off, tp.mir_op.u.reg, 0, 1));
+        {
+          MIR_op_t cops[3];
+          cops[0] = MIR_new_ref_op (ctx, fproto);
+          cops[1] = fn.mir_op;
+          cops[2] = op1.mir_op;
+          emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 3, cops));
+        }
+        emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, del_skip));
+      }
+    }
     if (dtor_def != NULL) {
       decl_t cdecl = dtor_def->attr;
       struct func_type *ft = cdecl->decl_spec.type->u.func_type;
