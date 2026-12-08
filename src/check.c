@@ -836,6 +836,9 @@ struct decl {
      String-out-param scope warnings in stdlib methods without silencing
      all .h files. */
   unsigned da_ignore_p : 1;
+  /* A `catch (C e)` variable: gen stores the thrown object into it before
+     the handler block runs, so its default null-initialization is skipped. */
+  unsigned exc_var_p : 1;
   int bit_offset, width; /* for bitfields, -1 bit_offset for non bitfields. */
   mir_size_t offset;     /* var offset in frame or bss */
   /* Extra stack bytes for a class/struct local whose trailing flexible array
@@ -13604,6 +13607,45 @@ if (base != NULL && base->code == N_ID) {
         node_t id_expr  = NL_EL(r->u.ops, 1);
         node_t msg_expr = NL_EL(r->u.ops, 2);
         check(c2m_ctx, id_expr, r);                 /* exception id  (int)     */
+        /* Class exception (OOP 2b): `throw new E(...)` / `throw p;` with p a
+           class pointer.  Gen gets [&__ti_E, __thunk_dtor_E] in the msg slot:
+           the handler that catches it owns the object and deletes it. */
+        {
+          struct expr *ie = id_expr->attr;
+          struct type *it = ie != NULL ? ie->type : NULL;
+          if (it != NULL && it->mode == TM_CLASS) {
+            error (c2m_ctx, POS (id_expr),
+                   "throw a class exception by pointer: throw new %s (...)",
+                   type_reflection_name (c2m_ctx, it, FALSE));
+            break;
+          }
+          if (it != NULL && it->mode == TM_PTR && it->u.ptr_type != NULL
+              && it->u.ptr_type->mode == TM_CLASS && it->u.ptr_type->u.tag_type != NULL) {
+            node_t cid = TAG_ID (it->u.ptr_type->u.tag_type);
+            if (msg_expr != NULL && msg_expr->code != N_IGNORE) {
+              error (c2m_ctx, POS (msg_expr), "throw of a class exception takes no message");
+              break;
+            }
+            if (cid != NULL && cid->code == N_ID) {
+              const char *ti = inject_typeinfo (c2m_ctx, it->u.ptr_type);
+              const char *fr = ensure_defer_thunk (c2m_ctx, cid->u.s.s, POS (r));
+              node_t lst = new_pos_node (c2m_ctx, N_LIST, POS (r));
+              op_append (c2m_ctx, lst,
+                         new_pos_node1 (c2m_ctx, N_ADDR, POS (r), build_id (c2m_ctx, ti, POS (r))));
+              op_append (c2m_ctx, lst, build_id (c2m_ctx, fr, POS (r)));
+              for (node_t c = NL_HEAD (lst->u.ops); c != NULL; c = NL_NEXT (c))
+                check (c2m_ctx, c, r);
+              NL_REMOVE (r->u.ops, msg_expr);
+              op_append (c2m_ctx, r, lst);
+            }
+            break;
+          }
+          if (msg_expr == NULL || msg_expr->code == N_IGNORE)
+            if (it != NULL && !integer_type_p (it))
+              error (c2m_ctx, POS (id_expr),
+                     "throw needs a class exception pointer (throw new E (...)) or an id "
+                     "(throw (id, msg))");
+        }
         if (msg_expr != NULL && msg_expr->code != N_IGNORE)
           check(c2m_ctx, msg_expr, r);              /* message       (String)  */
         break;
@@ -13624,8 +13666,29 @@ if (base != NULL && base->code == N_ID) {
           /* A named class selector must resolve to a constant integer id (an
              enum constant from the exception prelude or any user constant).
              An absent selector or the base type `Exception` => catch-all. */
-          if (class_sel->code == N_ID && strcmp(class_sel->u.s.s, "Exception") != 0)
-            check(c2m_ctx, class_sel, cat);
+          if (class_sel->code == N_ID && strcmp(class_sel->u.s.s, "Exception") != 0) {
+            /* catch (C e) with C a class: match by TypeInfo (rewrite the
+               selector to &__ti_C; gen calls cy_exc_type_is). */
+            node_t cdef = find_def (c2m_ctx, S_REGULARS, class_sel, curr_scope, NULL);
+            if (cdef != NULL && cdef->code == N_CLASS) {
+              struct type *ct = create_type (c2m_ctx, NULL);
+              ct->mode = TM_CLASS;
+              ct->u.tag_type = cdef;
+              ct->pos_node = cdef;
+              set_class_layout (c2m_ctx, cdef, ct);
+              {
+                const char *ti = inject_typeinfo (c2m_ctx, ct);
+                node_t addr = new_pos_node1 (c2m_ctx, N_ADDR, POS (class_sel),
+                                             build_id (c2m_ctx, ti, POS (class_sel)));
+                DLIST_LINK (node_t) saved_link = class_sel->op_link;
+                check (c2m_ctx, addr, cat);
+                *class_sel = *addr;
+                class_sel->op_link = saved_link;
+              }
+            } else {
+              check(c2m_ctx, class_sel, cat);
+            }
+          }
           check(c2m_ctx, handler, cat);             /* declares catch var + body */
         }
         break;

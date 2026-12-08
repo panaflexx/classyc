@@ -44,13 +44,37 @@
 extern "C" {
 #endif
 
-/* Must match the `Exception` typedef injected by the compiler prelude. */
+/* The `Exception` typedef injected by the compiler prelude is a layout PREFIX
+   of this record (a catch variable is filled by copying sizeof(Exception)
+   bytes from it): id, msg, file, line, obj, type.  free_fn is runtime-only.
+   For a class exception (`throw new E(...)`, OOP Stage 2b) obj is the thrown
+   object, type its TypeInfo and free_fn deletes it; all three are NULL for
+   the id form `throw(id, msg)`. */
 typedef struct {
   unsigned int id;
   const char *msg;
   const char *file;
   int line;
+  void *obj;
+  const void *type;
+  void (*free_fn) (void *);
 } cy_exception_t;
+
+/* Mirror of the prelude's class TypeInfo (only the members read here). */
+typedef struct cy_typeinfo cy_typeinfo_t;
+typedef struct { const char *Name; cy_typeinfo_t *Type; unsigned long Offset; } cy_fieldinfo_t;
+struct cy_typeinfo {
+  const char *Name;
+  unsigned long Size;
+  int Kind;
+  cy_typeinfo_t *Elem;
+  cy_fieldinfo_t *Fields;
+  int NFields;
+  cy_typeinfo_t *Base;
+};
+
+/* Exception id recorded for class exceptions (matched by type, not id). */
+#define CY_EXC_OBJECT 0x7fffffffu
 
 #ifndef CY_EXC_MAX_DEPTH
 #define CY_EXC_MAX_DEPTH 256
@@ -71,7 +95,28 @@ static _Thread_local size_t         cy__exc_str_marks[CY_EXC_MAX_DEPTH];
 static _Thread_local size_t         cy__exc_obj_marks[CY_EXC_MAX_DEPTH];
 static _Thread_local size_t         cy__exc_defer_marks[CY_EXC_MAX_DEPTH];
 static _Thread_local int            cy__exc_depth = 0;
-static _Thread_local cy_exception_t cy__exc_current = {0, 0, 0, 0};
+static _Thread_local cy_exception_t cy__exc_current = {0, 0, 0, 0, 0, 0, 0};
+
+/* Class exception objects owned by running catch handlers (innermost last).
+   A handler takes the object on entry and frees it on exit; a try frame
+   banks the depth at entry, so a throw that escapes handlers releases the
+   ones it skipped when the frame is popped (unless the escaping exception
+   IS that object: a rethrow). */
+#ifndef CY_EXC_MAX_HANDLERS
+#define CY_EXC_MAX_HANDLERS 256
+#endif
+typedef struct { void *obj; void (*free_fn) (void *); } cy__exc_handler_entry;
+static _Thread_local cy__exc_handler_entry cy__exc_handlers[CY_EXC_MAX_HANDLERS];
+static _Thread_local size_t cy__exc_handler_len = 0;
+static _Thread_local size_t cy__exc_handler_marks[CY_EXC_MAX_DEPTH];
+
+static void cy__exc_release_handlers_to (size_t mark) {
+  while (cy__exc_handler_len > mark) {
+    cy__exc_handler_entry *h = &cy__exc_handlers[--cy__exc_handler_len];
+    if (h->obj != NULL && h->obj != cy__exc_current.obj && h->free_fn != NULL)
+      h->free_fn (h->obj);
+  }
+}
 
 /* ── defer/owned cleanup stack ────────────────────────────────────────────
  * A third arena alongside the String/object ones above, but its entries are
@@ -141,12 +186,45 @@ C2M_EXC_API void *cy_exc_push (void) {
     fprintf (stderr, "cy_exc: try nesting too deep (> %d)\n", CY_EXC_MAX_DEPTH);
     abort ();
   }
+  cy__exc_handler_marks[cy__exc_depth] = cy__exc_handler_len;
   return (void *) &cy__exc_frames[cy__exc_depth++];
 }
 
-/* Unwind one frame (on normal try completion, or after entering a handler). */
+/* Unwind one frame (on normal try completion, or after entering a handler).
+   Handlers entered since the frame was pushed and not exited normally were
+   left by a throw: release their objects. */
 C2M_EXC_API void cy_exc_pop (void) {
-  if (cy__exc_depth > 0) cy__exc_depth--;
+  if (cy__exc_depth > 0) {
+    cy__exc_depth--;
+    cy__exc_release_handlers_to (cy__exc_handler_marks[cy__exc_depth]);
+  }
+}
+
+/* A catch handler starts: it takes ownership of the current class exception
+   object (if any), which stays valid until cy_exc_handler_exit. */
+C2M_EXC_API void *cy_exc_handler_enter (void) {
+  void *obj = cy__exc_current.obj;
+  if (cy__exc_handler_len < CY_EXC_MAX_HANDLERS) {
+    cy__exc_handlers[cy__exc_handler_len].obj = obj;
+    cy__exc_handlers[cy__exc_handler_len].free_fn = cy__exc_current.free_fn;
+    cy__exc_handler_len++;
+  }
+  cy__exc_current.obj = NULL;
+  cy__exc_current.free_fn = NULL;
+  return obj;
+}
+
+/* A catch handler ends normally (fall-through, return, break, continue). */
+C2M_EXC_API void cy_exc_handler_exit (void) {
+  if (cy__exc_handler_len > 0) cy__exc_release_handlers_to (cy__exc_handler_len - 1);
+}
+
+/* Is the thrown exception's TypeInfo WANT or derived from it? */
+C2M_EXC_API int cy_exc_type_is (const void *want) {
+  const cy_typeinfo_t *t = (const cy_typeinfo_t *) cy__exc_current.type;
+  for (; t != NULL; t = t->Base)
+    if (t == (const cy_typeinfo_t *) want) return 1;
+  return 0;
 }
 
 /* Bank the String/object arena high-water marks captured at try-entry for the
@@ -193,11 +271,71 @@ C2M_EXC_API int cy_exc_active (void) {
 /* Record an exception and longjmp to the innermost frame.  Never returns: if no
    frame is active the exception is uncaught, so report and exit(1).
    Define CY_EXC_ABORT=1 to keep abort() (core dump) for debugger sessions. */
+static void cy__exc_raise (void) {
+  const char *msg = cy__exc_current.msg;
+  const cy_typeinfo_t *t = (const cy_typeinfo_t *) cy__exc_current.type;
+  if (cy__exc_depth > 0) longjmp (cy__exc_frames[cy__exc_depth - 1], 1);
+  if (t != NULL)
+    fprintf (stderr, "uncaught %s: %s", t->Name, msg ? msg : "(no message)");
+  else
+    fprintf (stderr, "uncaught exception %u: %s", cy__exc_current.id, msg ? msg : "(no message)");
+  if (cy__exc_current.file != NULL)
+    fprintf (stderr, " at %s:%d", cy__exc_current.file, cy__exc_current.line);
+  fprintf (stderr, "\n");
+#if defined(CY_EXC_ABORT) && CY_EXC_ABORT
+  abort ();
+#else
+  exit (1);
+#endif
+}
+
+/* Re-raise the current exception unchanged (no catch clause matched). */
+C2M_EXC_API void cy_exc_rethrow (void) { cy__exc_raise (); }
+
+/* Throw class exception OBJ (TypeInfo TYPE, deleted by FREE_FN once handled).
+   The message shown if it goes uncaught is its `msg` or `Message` field when
+   that is a String / char*. */
+C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) (void *),
+                                   const char *file, int line) {
+  const cy_typeinfo_t *t = (const cy_typeinfo_t *) type;
+  const char *msg = NULL;
+  if (obj != NULL && t != NULL)
+    for (int i = 0; i < t->NFields; i++) {
+      const cy_fieldinfo_t *f = &t->Fields[i];
+      if ((strcmp (f->Name, "msg") == 0 || strcmp (f->Name, "Message") == 0) && f->Type != NULL
+          && (strcmp (f->Type->Name, "String") == 0 || strcmp (f->Type->Name, "char*") == 0)) {
+        msg = *(const char **) ((char *) obj + f->Offset);
+        break;
+      }
+    }
+  if (cy__exc_current.obj != NULL && cy__exc_current.obj != obj && cy__exc_current.free_fn != NULL)
+    cy__exc_current.free_fn (cy__exc_current.obj); /* replaced before any handler took it */
+  cy__exc_current.id = CY_EXC_OBJECT;
+  cy__exc_current.msg = msg;
+  cy__exc_current.file = file;
+  cy__exc_current.line = line;
+  cy__exc_current.obj = obj;
+  cy__exc_current.type = type;
+  cy__exc_current.free_fn = free_fn;
+  if (obj == NULL) {
+    cy__exc_current.id = CY_EXC_NULL;
+    cy__exc_current.msg = "throw of a null exception object";
+    cy__exc_current.type = NULL;
+    cy__exc_current.free_fn = NULL;
+  }
+  cy__exc_raise ();
+}
+
 C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *file, int line) {
+  if (cy__exc_current.obj != NULL && cy__exc_current.free_fn != NULL)
+    cy__exc_current.free_fn (cy__exc_current.obj); /* replaced before any handler took it */
   cy__exc_current.id = id;
   cy__exc_current.msg = msg;
   cy__exc_current.file = file;
   cy__exc_current.line = line;
+  cy__exc_current.obj = NULL;
+  cy__exc_current.type = NULL;
+  cy__exc_current.free_fn = NULL;
   if (cy__exc_depth > 0) longjmp (cy__exc_frames[cy__exc_depth - 1], 1);
   fprintf (stderr, "uncaught exception %u: %s", id, msg ? msg : "(no message)");
   if (file != NULL) fprintf (stderr, " at %s:%d", file, line);

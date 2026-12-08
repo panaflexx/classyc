@@ -141,9 +141,26 @@ try {
 }
 ```
 
-`catch` matches by subtype. The built-in exceptions (`NullException`,
-`KeyException`, …) become classes under `Exception`. The old
-`throw (id, "msg")` form maps onto them for compatibility.
+Works today (2b), without the base class:
+
+```c
+class ParseException { String msg; int line; ... };
+
+try { throw new ParseException ("unexpected '}'", 42); }
+catch (ParseException e) { printf ("%s at line %d\n", e.msg, e.line); }   // e is ParseException*
+catch (Exception e)      { printf ("%s\n", e.type ? e.type.Name : "id"); }  // e.obj / e.type
+```
+
+- Any class can be thrown by pointer. The handler that catches it owns
+  the object, and it is deleted when the handler exits (fall-through,
+  `return`, `break`, `continue`, or another throw). `throw e;` rethrows
+  the same object, which stays alive for the next handler.
+- `catch (C e)` matches by TypeInfo through `cy_exc_type_is`, which
+  already walks `Base`, so subtype matching arrives with Stage 3.
+- Uncaught: `uncaught ParseException: <msg>`, where msg is a `msg` or
+  `Message` String / `char*` field found via TypeInfo.
+- The `throw (id, "msg")` form and the built-in ids are unchanged; they
+  become classes under `Exception` once Stage 3 provides the hierarchy.
 
 ### Reflection (opt-in)
 
@@ -337,9 +354,14 @@ Each stage stands on its own and leaves existing programs working.
       its fields, once; self-referential types work. Programs that don't
       use it carry no code or data for it.
       Tests: `sketch/oop-2a-typeinfo.cy`.
-- [ ] **2b. Exceptions as classes.** `throw new E (...)`, catch by
-      TypeInfo (exact type until Stage 3 adds `Base`), built-in
-      exceptions as classes, the id form kept as a compatibility layer.
+- [x] **2b. Exceptions as classes.** `throw new E (...)` / `throw p;`,
+      `catch (E e)` by TypeInfo (exact type until Stage 3 adds `Base`),
+      `catch (Exception e)` sees `e.obj` / `e.type`, handler-owned objects
+      freed on every exit, rethrow, typed uncaught message. The id form
+      is unchanged; built-in exceptions become classes in Stage 3.
+      Also fixed: `return <field of a deferred-freed object>` read the
+      field after the defers ran.
+      Tests: `sketch/oop-2b-exceptions*.cy`.
 - [ ] **2c. Dict / JSON binding on field descriptors.**
 - [ ] **3. Inheritance and virtuals.** Object header, `GetType ()`,
       `is` / `as`, `: Base`, `base`,

@@ -190,6 +190,13 @@ struct gen_ctx {
   MIR_item_t cy_exc_set_marks_proto, cy_exc_set_marks_item;             /* void cy_exc_set_marks(str_mark,obj_mark,defer_mark) */
   MIR_item_t cy_exc_current_str_mark_proto, cy_exc_current_str_mark_item; /* size_t cy_exc_current_str_mark(void) */
   MIR_item_t cy_exc_current_obj_mark_proto, cy_exc_current_obj_mark_item; /* size_t cy_exc_current_obj_mark(void) */
+  /* Class exceptions (OOP 2b): throw_obj(obj, type, free_fn, file, line),
+     rethrow(), handler_enter() -> obj, handler_exit(), type_is(want) -> int. */
+  MIR_item_t cy_exc_throw_obj_proto, cy_exc_throw_obj_item;
+  MIR_item_t cy_exc_rethrow_proto, cy_exc_rethrow_item;
+  MIR_item_t cy_exc_handler_enter_proto, cy_exc_handler_enter_item;
+  MIR_item_t cy_exc_handler_exit_proto, cy_exc_handler_exit_item;
+  MIR_item_t cy_exc_type_is_proto, cy_exc_type_is_item;
   MIR_item_t cy_exc_current_defer_mark_proto, cy_exc_current_defer_mark_item; /* size_t cy_exc_current_defer_mark(void) */
   /* defer/owned cleanup thunk stack (cyexc.h) -- see the comment at
      exception_ensure_imports's rt_import calls for these. */
@@ -384,6 +391,16 @@ struct gen_ctx {
 #define cy_exc_current_str_mark_item gen_ctx->cy_exc_current_str_mark_item
 #define cy_exc_current_obj_mark_proto gen_ctx->cy_exc_current_obj_mark_proto
 #define cy_exc_current_obj_mark_item gen_ctx->cy_exc_current_obj_mark_item
+#define cy_exc_throw_obj_proto gen_ctx->cy_exc_throw_obj_proto
+#define cy_exc_throw_obj_item gen_ctx->cy_exc_throw_obj_item
+#define cy_exc_rethrow_proto gen_ctx->cy_exc_rethrow_proto
+#define cy_exc_rethrow_item gen_ctx->cy_exc_rethrow_item
+#define cy_exc_handler_enter_proto gen_ctx->cy_exc_handler_enter_proto
+#define cy_exc_handler_enter_item gen_ctx->cy_exc_handler_enter_item
+#define cy_exc_handler_exit_proto gen_ctx->cy_exc_handler_exit_proto
+#define cy_exc_handler_exit_item gen_ctx->cy_exc_handler_exit_item
+#define cy_exc_type_is_proto gen_ctx->cy_exc_type_is_proto
+#define cy_exc_type_is_item gen_ctx->cy_exc_type_is_item
 #define cy_exc_current_defer_mark_proto gen_ctx->cy_exc_current_defer_mark_proto
 #define cy_exc_current_defer_mark_item gen_ctx->cy_exc_current_defer_mark_item
 #define cy_defer_push_proto gen_ctx->cy_defer_push_proto
@@ -2479,6 +2496,10 @@ static void gen_heap_free (c2m_ctx_t c2m_ctx, MIR_op_t ptr, long line) {
    the try), so a later `throw` never longjmps into a frame whose function has
    already returned.  A low integer never collides with a real heap node_t. */
 #define CY_EXC_POP_MARKER ((node_t) (intptr_t) 2)
+/* Pushed while generating a catch handler: unwinding it emits
+   cy_exc_handler_exit(), which frees the handler's class exception object on
+   every normal way out (fall-through, return, break, continue). */
+#define CY_EXC_HANDLER_MARKER ((node_t) (intptr_t) 3)
 
 static void exception_ensure_imports (c2m_ctx_t c2m_ctx);
 static MIR_item_t defer_shadow_thunk_item (c2m_ctx_t c2m_ctx, node_t delete_node);
@@ -2496,6 +2517,8 @@ static void gen_run_defers (c2m_ctx_t c2m_ctx, size_t from) {
     d = VARR_GET (node_t, defer_stmts, i);
     if (d == CY_EXC_POP_MARKER) {
       gen_rt_call_void (c2m_ctx, cy_exc_pop_proto, cy_exc_pop_item, 0, NULL);
+    } else if (d == CY_EXC_HANDLER_MARKER) {
+      gen_rt_call_void (c2m_ctx, cy_exc_handler_exit_proto, cy_exc_handler_exit_item, 0, NULL);
     } else {
       /* Keep the exception-path shadow stack (cy__defer_stack, cyexc.h) in
          sync: a cleanup replayed here on a normal exit must not be re-invoked
@@ -2684,6 +2707,15 @@ static void exception_ensure_imports (c2m_ctx_t c2m_ctx) {
              &cy_defer_discard_one_item, 0, "");
   rt_import (c2m_ctx, "cy_defer_release_to", NULL, &cy_defer_release_to_proto,
              &cy_defer_release_to_item, 0, "mark");
+  rt_import (c2m_ctx, "cy_exc_throw_obj", NULL, &cy_exc_throw_obj_proto, &cy_exc_throw_obj_item,
+             0, "obj type free_fn file line");
+  rt_import (c2m_ctx, "cy_exc_rethrow", NULL, &cy_exc_rethrow_proto, &cy_exc_rethrow_item, 0, "");
+  rt_import (c2m_ctx, "cy_exc_handler_enter", NULL, &cy_exc_handler_enter_proto,
+             &cy_exc_handler_enter_item, 1, "");
+  rt_import (c2m_ctx, "cy_exc_handler_exit", NULL, &cy_exc_handler_exit_proto,
+             &cy_exc_handler_exit_item, 0, "");
+  rt_import (c2m_ctx, "cy_exc_type_is", NULL, &cy_exc_type_is_proto, &cy_exc_type_is_item, 1,
+             "want");
 }
 
 /* If NODE is a `delete <class-ptr-expr>;` statement whose class has a
@@ -9257,7 +9289,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
               && decl->decl_spec.type->mode == TM_PTR
               && !builtin_string_type_p (decl->decl_spec.type)
               && id != NULL && id->code == N_ID
-              && id->u.s.s != NULL && strcmp (id->u.s.s, "this") != 0) {
+              && id->u.s.s != NULL && strcmp (id->u.s.s, "this") != 0
+              && !decl->exc_var_p) {
             if (id->attr == NULL) {
               node_t saved_scope = curr_scope;
               curr_scope = decl->scope;
@@ -10782,6 +10815,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       t = get_mir_type (c2m_ctx, ret_type);
       t = promote_mir_int_type (t);
       val = promote (c2m_ctx, val, t, FALSE);
+      /* Read the value NOW: a memory operand (`return e.line;`) would
+         otherwise be loaded by the ret after the defers below ran, i.e.
+         after `defer delete e;` or a catch handler freed the object. */
+      if (VARR_LENGTH (node_t, defer_stmts) > 0 && val.mir_op.mode == MIR_OP_MEM)
+        val = force_reg (c2m_ctx, val, t);
     }
     gen_run_defers (c2m_ctx, 0); /* run all pending defers after computing result */
     /* Reclaim this scope's Any<I> handles before returning.  A handle returned
@@ -11130,6 +11168,24 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     emit_label (c2m_ctx, r);
     if (!c2m_options->exceptions_p) { res = zero_op; break; }
 
+    /* Class exception (check put [&__ti_C, __thunk_dtor_C] in the msg slot):
+       cy_exc_throw_obj(obj, type, free_fn, file, line). */
+    if (msg_node != NULL && msg_node->code == N_LIST) {
+      MIR_op_t ops[5];
+      op_t obj = force_reg (c2m_ctx, val_gen (c2m_ctx, id_node), MIR_T_I64);
+      op_t ti = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_HEAD (msg_node->u.ops)), MIR_T_I64);
+      op_t fr = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_EL (msg_node->u.ops, 1)), MIR_T_I64);
+      exception_ensure_imports (c2m_ctx);
+      ops[0] = obj.mir_op;
+      ops[1] = ti.mir_op;
+      ops[2] = fr.mir_op;
+      ops[3] = zero_op.mir_op; /* file */
+      ops[4] = zero_op.mir_op; /* line */
+      gen_rt_call_void (c2m_ctx, cy_exc_throw_obj_proto, cy_exc_throw_obj_item, 5, ops);
+      res = zero_op;
+      break;
+    }
+
     op_t id_op = val_gen (c2m_ctx, id_node);
     id_op = force_reg (c2m_ctx, id_op, MIR_T_I64);    /* exception id -> i64 */
 
@@ -11287,9 +11343,16 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       for (cat = NL_HEAD (catch_list->u.ops), k = 0;
            cat != NULL && k < CY_MAX_CATCH; cat = NL_NEXT (cat), k++) {
         node_t class_sel = NL_EL (cat->u.ops, 0);
-        int catchall = (class_sel->code != N_ID || strcmp (class_sel->u.s.s, "Exception") == 0);
+        int catchall = (class_sel->code != N_ID || strcmp (class_sel->u.s.s, "Exception") == 0)
+                       && class_sel->code != N_ADDR;
         active = k + 1;
-        if (catchall) {
+        if (class_sel->code == N_ADDR) {
+          /* catch (C e): check rewrote the selector to &__ti_C. */
+          op_t want = force_reg (c2m_ctx, val_gen (c2m_ctx, class_sel), MIR_T_I64);
+          op_t hit = gen_rt_call (c2m_ctx, cy_exc_type_is_proto, cy_exc_type_is_item, 1,
+                                  &want.mir_op);
+          emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, hlabels[k]), hit.mir_op);
+        } else if (catchall) {
           emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, hlabels[k]));
           saw_catchall = 1;
           break; /* subsequent clauses are unreachable */
@@ -11303,15 +11366,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
 
       /* No clause matched: re-throw the current exception to the outer frame. */
       if (!saw_catchall) {
-        op_t e2 = gen_rt_call (c2m_ctx, cy_exc_current_proto, cy_exc_current_item, 0, NULL);
-        e2 = force_reg (c2m_ctx, e2, MIR_T_I64);
-        op_t rid = get_new_temp (c2m_ctx, MIR_T_I64);
-        op_t rmsg = get_new_temp (c2m_ctx, MIR_T_I64);
-        emit2 (c2m_ctx, MIR_MOV, rid.mir_op,
-               MIR_new_mem_op (ctx, MIR_T_U32, 0, e2.mir_op.u.reg, 0, 1));
-        emit2 (c2m_ctx, MIR_MOV, rmsg.mir_op,
-               MIR_new_mem_op (ctx, MIR_T_I64, 8, e2.mir_op.u.reg, 0, 1));
-        gen_exception_throw_call (c2m_ctx, rid.mir_op, rmsg.mir_op);
+        /* Unchanged (keeps a class exception's object, type and site). */
+        gen_rt_call_void (c2m_ctx, cy_exc_rethrow_proto, cy_exc_rethrow_item, 0, NULL);
+        emit_label_insn_opt (c2m_ctx, MIR_new_label (ctx));
       }
 
       /* --- handler bodies --- */
@@ -11326,15 +11383,42 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         node_t decl_node = (blist == NULL) ? NULL : NL_HEAD (blist->u.ops);
         decl_t evar = (decl_node != NULL && decl_node->code == N_SPEC_DECL)
                         ? (decl_t) decl_node->attr : NULL;
-        if (evar != NULL && !evar->reg_p) {
-          op_t src = gen_rt_call (c2m_ctx, cy_exc_current_proto, cy_exc_current_item, 0, NULL);
-          src = force_reg (c2m_ctx, src, MIR_T_I64);
-          op_t src_mem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_I8, 0, src.mir_op.u.reg, 0, 1));
-          gen_memcpy (c2m_ctx, (MIR_disp_t) evar->offset,
-                      MIR_reg (ctx, FP_NAME, curr_func->u.func),
-                      src_mem, type_size (c2m_ctx, evar->decl_spec.type));
+        node_t csel = NL_EL (cat->u.ops, 0);
+        if (csel->code == N_ADDR) {
+          /* catch (C e): `C *e` takes the thrown object. */
+          op_t obj = gen_rt_call (c2m_ctx, cy_exc_handler_enter_proto, cy_exc_handler_enter_item,
+                                  0, NULL);
+          obj = force_reg (c2m_ctx, obj, MIR_T_I64);
+          if (evar != NULL) evar->exc_var_p = TRUE;
+          if (evar != NULL && !evar->reg_p)
+            emit2 (c2m_ctx, MIR_MOV,
+                   MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) evar->offset,
+                                   MIR_reg (ctx, FP_NAME, curr_func->u.func), 0, 1),
+                   obj.mir_op);
+        } else {
+          if (evar != NULL && !evar->reg_p) {
+            op_t src = gen_rt_call (c2m_ctx, cy_exc_current_proto, cy_exc_current_item, 0, NULL);
+            src = force_reg (c2m_ctx, src, MIR_T_I64);
+            op_t src_mem
+              = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_I8, 0, src.mir_op.u.reg, 0, 1));
+            gen_memcpy (c2m_ctx, (MIR_disp_t) evar->offset,
+                        MIR_reg (ctx, FP_NAME, curr_func->u.func),
+                        src_mem, type_size (c2m_ctx, evar->decl_spec.type));
+          }
+          /* Take ownership of a class exception's object (e.obj) for the
+             handler's duration (no-op for the id form). */
+          gen_rt_call (c2m_ctx, cy_exc_handler_enter_proto, cy_exc_handler_enter_item, 0, NULL);
         }
-        gen (c2m_ctx, handler, NULL, NULL, FALSE, NULL, NULL);
+        {
+          size_t hmark = VARR_LENGTH (node_t, defer_stmts);
+          VARR_PUSH (node_t, defer_stmts, CY_EXC_HANDLER_MARKER);
+          gen (c2m_ctx, handler, NULL, NULL, FALSE, NULL, NULL);
+          MIR_insn_t last = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
+          if (last == NULL
+              || (last->code != MIR_RET && last->code != MIR_JRET && last->code != MIR_JMP))
+            gen_run_defers (c2m_ctx, hmark);
+          VARR_TRUNC (node_t, defer_stmts, hmark);
+        }
         emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, after_try));
       }
 

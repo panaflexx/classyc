@@ -800,6 +800,11 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "cy_exc_pop") == 0) return (void *) cy_exc_pop;
     if (strcmp (name, "cy_exc_current") == 0) return (void *) cy_exc_current;
     if (strcmp (name, "cy_exc_throw") == 0) return (void *) cy_exc_throw;
+    if (strcmp (name, "cy_exc_throw_obj") == 0) return (void *) cy_exc_throw_obj;
+    if (strcmp (name, "cy_exc_rethrow") == 0) return (void *) cy_exc_rethrow;
+    if (strcmp (name, "cy_exc_handler_enter") == 0) return (void *) cy_exc_handler_enter;
+    if (strcmp (name, "cy_exc_handler_exit") == 0) return (void *) cy_exc_handler_exit;
+    if (strcmp (name, "cy_exc_type_is") == 0) return (void *) cy_exc_type_is;
     if (strcmp (name, "cy_exc_active") == 0) return (void *) cy_exc_active;
     if (strcmp (name, "cy_exc_set_marks") == 0) return (void *) cy_exc_set_marks;
     if (strcmp (name, "cy_exc_current_str_mark") == 0) return (void *) cy_exc_current_str_mark;

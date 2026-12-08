@@ -6873,6 +6873,16 @@ D (direct_abstract_declarator) {
   return res;
 }
 
+/* Is ID a type name visible from curr_scope (the typedef_name scope walk)? */
+static int tpname_visible_p (c2m_ctx_t c2m_ctx, node_t id) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  tpname_t tpn;
+  for (node_t scope = curr_scope;; scope = scope->attr) {
+    if (tpname_find (c2m_ctx, id, scope, &tpn)) return tpn.typedef_p;
+    if (scope == NULL) return FALSE;
+  }
+}
+
 D (typedef_name) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t scope, r, def;
@@ -7401,10 +7411,13 @@ D (stmt) {
     pos_t tpos = curr_token->pos;
 
     if (!C('(')) {
-        error(c2m_ctx, tpos,
-              "throw must be written as throw(id, msg);");
-        record_stop(c2m_ctx, mark, TRUE);
-        return err_node;
+        /* Class exception: throw <expr>;  e.g. throw new ParseException(...);
+           check() requires a class pointer. */
+        P(expr); op1 = r;
+        PT(';');
+        record_stop(c2m_ctx, mark, FALSE);
+        r = new_pos_node3(c2m_ctx, N_THROW, tpos, l, op1, new_node(c2m_ctx, N_IGNORE));
+        goto throw_done;
     }
     /* Use assign_expr (not expr) so the top-level ',' separates the two
        arguments rather than being parsed as a comma-operator expression. */
@@ -7414,6 +7427,7 @@ D (stmt) {
     PT(')'); PT(';');
     record_stop(c2m_ctx, mark, FALSE);
     r = new_pos_node3(c2m_ctx, N_THROW, tpos, l, op1, op2);
+  throw_done:;
 /* ── Exception: try { body } catch(Class? var) { handler } ... ──
    Layout: N_TRY(labels, body_block, N_LIST:(N_CATCH)+)
            N_CATCH(class_sel | N_IGNORE, var_id, handler_block)
@@ -7458,11 +7472,21 @@ D (stmt) {
       if (!C('{')) { syntax_error(c2m_ctx, "expected '{' after catch(...)"); return err_node; }
       P(compound_stmt);               /* handler block (own scope) */
       handler_block = r;
-      /* Prepend "Exception <var>;" so the handler can read e.id / e.msg. */
+      /* Prepend "Exception <var>;" so the handler can read e.id / e.msg, or
+         for a class selector (catch (ParseException e), OOP 2b) "C *<var>;"
+         bound to the thrown object. */
       specs = new_node(c2m_ctx, N_LIST);
-      op_append(c2m_ctx, specs, build_id(c2m_ctx, "Exception", vpos));
-      declr = new_pos_node2(c2m_ctx, N_DECL, vpos, build_id(c2m_ctx, vname, vpos),
-                            new_node(c2m_ctx, N_LIST));
+      if (class_sel->code == N_ID && strcmp (class_sel->u.s.s, "Exception") != 0
+          && tpname_visible_p (c2m_ctx, class_sel)) {
+        node_t ptr = new_pos_node1 (c2m_ctx, N_POINTER, vpos, new_node (c2m_ctx, N_LIST));
+        op_append(c2m_ctx, specs, build_id(c2m_ctx, class_sel->u.s.s, vpos));
+        declr = new_pos_node2(c2m_ctx, N_DECL, vpos, build_id(c2m_ctx, vname, vpos),
+                              new_node1 (c2m_ctx, N_LIST, ptr));
+      } else {
+        op_append(c2m_ctx, specs, build_id(c2m_ctx, "Exception", vpos));
+        declr = new_pos_node2(c2m_ctx, N_DECL, vpos, build_id(c2m_ctx, vname, vpos),
+                              new_node(c2m_ctx, N_LIST));
+      }
       sd = build_spec_decl(c2m_ctx, vpos, specs, declr, NULL, NULL, NULL);
       blist = NL_EL(handler_block->u.ops, 1);    /* N_BLOCK: [labels, items] */
       op_prepend(c2m_ctx, blist, sd);
@@ -8743,12 +8767,6 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
    resolve them as ordinary constants, and users can extend the set with their
    own `enum { MyException = 100 };`. */
 static const char *const exception_prelude =
-  "typedef struct { unsigned int id; const char *msg; const char *file; int line; } Exception;\n"
-  "enum {\n"
-  "  AnyException = 0, NullException = 1, OutOfBoundsException = 2,\n"
-  "  ArithmeticException = 3, RuntimeException = 4, IOException = 5,\n"
-  "  ValueException = 6, TypeException = 7, KeyException = 8\n"
-  "};\n"
   /* Runtime type information (OOP Stage 2): typeinfo<T>() returns a pointer to
      one static TypeInfo record per type, synthesized on first use (check.c,
      inject_typeinfo).  Field order and offsets are the class/struct layout. */
@@ -8768,7 +8786,14 @@ static const char *const exception_prelude =
   "};\n"
   "enum { TypeKind_Basic = 1, TypeKind_Pointer = 2, TypeKind_Struct = 3, TypeKind_Class = 4,\n"
   "       TypeKind_Enum = 5, TypeKind_Array = 6, TypeKind_Function = 7, TypeKind_Union = 8,\n"
-  "       TypeKind_Other = 9 };\n";
+  "       TypeKind_Other = 9 };\n"
+  "typedef struct { unsigned int id; const char *msg; const char *file; int line;\n"
+  "                void *obj; TypeInfo *type; } Exception;\n"
+  "enum {\n"
+  "  AnyException = 0, NullException = 1, OutOfBoundsException = 2,\n"
+  "  ArithmeticException = 3, RuntimeException = 4, IOException = 5,\n"
+  "  ValueException = 6, TypeException = 7, KeyException = 8\n"
+  "};\n";
 
 static void add_standard_includes (c2m_ctx_t c2m_ctx) {
   const char *str, *name;
