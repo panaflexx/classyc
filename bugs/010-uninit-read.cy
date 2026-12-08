@@ -24,7 +24,7 @@ int main() {
         int v = *p;         /* wild read */
         printf("FAIL: read uninit pointer, got %d\n", v);
     } catch (Exception e) {
-        printf("PASS: caught wild uninit deref: %s\n", e.msg);
+        printf("PASS: caught wild uninit deref: %s\n", e.Message);
         caught++;
     }
 

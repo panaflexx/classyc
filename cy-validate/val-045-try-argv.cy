@@ -40,7 +40,7 @@ int inspect_with_try(int argc, char *argv[]) {
         check(strcmp(argv[0], "prog") == 0, "inspect argv[0] == prog (inside try)");
         ok = 1;
     } catch (Exception e) {
-        printf("  FAIL  inspect threw id=%u msg=%s\n", e.id, e.msg);
+        printf("  FAIL  inspect threw type=%s msg=%s\n", e.GetType().Name, e.Message);
         failed++;
         return 0;
     }
@@ -52,7 +52,7 @@ void mut_index(char *argv[], int i, const char *expect) {
     try {
         check(strcmp(argv[i], expect) == 0, "mut_index argv[i] matches");
     } catch (Exception e) {
-        printf("  FAIL  mut_index threw id=%u msg=%s\n", e.id, e.msg);
+        printf("  FAIL  mut_index threw type=%s msg=%s\n", e.GetType().Name, e.Message);
         failed++;
     }
 }
@@ -87,7 +87,7 @@ int main(void) {
         check(strcmp(local_argv[1], "foo") == 0, "local pointer-array index under try");
         check(strcmp(local_argv[2], "bar") == 0, "local pointer-array index [2] under try");
     } catch (Exception e) {
-        printf("  FAIL  main try threw id=%u msg=%s\n", e.id, e.msg);
+        printf("  FAIL  main try threw type=%s msg=%s\n", e.GetType().Name, e.Message);
         failed++;
     }
 

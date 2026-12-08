@@ -3055,6 +3055,47 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       }
     }
 
+    static int ti_registered_p (c2m_ctx_t c2m_ctx, const char *sym);
+    static void ti_register (c2m_ctx_t c2m_ctx, const char *sym);
+    static void inject_typeinfo_items (c2m_ctx_t c2m_ctx, node_t items);
+    /* ── Exceptions (OOP 3d) ── */
+    /* Is class node C the prelude Exception class or derived from it? */
+    static int exc_class_p (c2m_ctx_t c2m_ctx, node_t c) {
+      for (; c != NULL; c = class_base_of (c2m_ctx, c))
+        if (TAG_ID (c) != NULL && TAG_ID (c)->code == N_ID
+            && strcmp (TAG_ID (c)->u.s.s, "Exception") == 0 && class_base_of (c2m_ctx, c) == NULL)
+          return TRUE;
+      return FALSE;
+    }
+
+    /* Synthesize (once) the program's exception factory: C code raises
+       built-in exceptions by id (cyexc.h CY_EXC_*); inside a try the runtime
+       calls this to get the matching object. */
+    static const char *ensure_exc_factory (c2m_ctx_t c2m_ctx) {
+      static const char *const name = "__cy_exc_make";
+      static const char *const cls[] = {
+        "Exception", "NullException", "OutOfBoundsException", "ArithmeticException",
+        "RuntimeException", "IOException", "ValueException", "TypeException", "KeyException"};
+      VARR (char) * sb;
+      char buf[256];
+      if (ti_registered_p (c2m_ctx, name)) return name;
+      ti_register (c2m_ctx, name);
+      VARR_CREATE (char, sb, c2m_alloc (c2m_ctx), 1024);
+      varr_str_push (sb, "static void *__cy_exc_make (unsigned int id, const char *msg, "
+                         "const char *file, int line) {\n  Exception *e = 0;\n");
+      for (int i = 1; i < 9; i++) {
+        snprintf (buf, sizeof (buf), "  %sif (id == %d) e = new %s (msg);\n", i > 1 ? "else " : "",
+                  i, cls[i]);
+        varr_str_push (sb, buf);
+      }
+      varr_str_push (sb, "  else e = new Exception (msg);\n"
+                         "  e.File = file; e.Line = line;\n  return e;\n}\n;\n");
+      VARR_PUSH (char, sb, '\0');
+      inject_typeinfo_items (c2m_ctx, parse_synth_items (c2m_ctx, VARR_ADDR (char, sb)));
+      VARR_DESTROY (char, sb);
+      return name;
+    }
+
     /* ── Single inheritance (OOP 3a) ── */
     /* Is class node D the same as, or derived from, class node B? */
     static int class_derives_from_p (c2m_ctx_t c2m_ctx, node_t d, node_t b) {
@@ -3127,6 +3168,9 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
              String values; use the same leniency as check_assignment_types. */
           else if (builtin_string_type_p (pt) && str_concat_string_operand_p (at, a))
             score += 2;
+          else if (builtin_string_type_p (pt) && at->mode == TM_PTR && at->u.ptr_type != NULL
+                   && char_type_p (at->u.ptr_type))
+            score += 1; /* char * where a String is expected */
           else if (arithmetic_type_p (pt) && arithmetic_type_p (at))
             score += 1; /* implicit arithmetic conversion */
           else if (pt->mode == TM_PTR && (at->mode == TM_PTR || at->mode == TM_ARR))
@@ -4719,6 +4763,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def) {
   unsigned saved_scope_num = curr_func_scope_num;
   unsigned char saved_in_params_p = in_params_p, saved_jump_ret_p = jump_ret_p;
   mir_size_t saved_arg_area = curr_call_arg_area_offset;
+  int saved_has_try = curr_func_has_try; /* the nested FUNC_DEF check resets it */
   size_t i, fda_len = VARR_LENGTH (decl_t, func_decls_for_allocation);
   size_t lu_len = VARR_LENGTH (node_t, label_uses);
   decl_t *fda_save = NULL;
@@ -4757,6 +4802,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def) {
   in_params_p = saved_in_params_p;
   jump_ret_p = saved_jump_ret_p;
   curr_call_arg_area_offset = saved_arg_area;
+  curr_func_has_try = saved_has_try;
 }
 
 /* Ensure the per-class defer-cleanup thunk exists as a checked,
@@ -7006,6 +7052,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
 
         if (cid != NULL && cid->code == N_ID) {
           if (decl->decl_spec.type->mode == TM_CLASS
+              && class_vslots_of (c2m_ctx, decl->decl_spec.type->u.tag_type) != NULL)
+            inject_typeinfo (c2m_ctx, decl->decl_spec.type);
+          if (decl->decl_spec.type->mode == TM_CLASS
               && class_abstract_slot (c2m_ctx, decl->decl_spec.type->u.tag_type) != NULL)
             error (c2m_ctx, POS (id), "cannot create an instance of abstract class %s (%s is abstract)",
                    cid->u.s.s, class_abstract_slot (c2m_ctx, decl->decl_spec.type->u.tag_type));
@@ -8462,7 +8511,15 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           ;
         else if (t1->mode == TM_PTR && t2->mode == TM_PTR) {
           if (!compatible_types_p (t1, t2, TRUE)
-              && ((r->code != N_EQ && r->code != N_NE) || (!void_ptr_p (t1) && !void_ptr_p (t2)))) {
+              && ((r->code != N_EQ && r->code != N_NE) || (!void_ptr_p (t1) && !void_ptr_p (t2)))
+              /* OOP 3a: Base* vs Derived* (the base is the object's prefix,
+                 so the addresses compare directly). */
+              && !((r->code == N_EQ || r->code == N_NE) && t1->u.ptr_type->mode == TM_CLASS
+                   && t2->u.ptr_type->mode == TM_CLASS
+                   && (class_derives_from_p (c2m_ctx, t1->u.ptr_type->u.tag_type,
+                                             t2->u.ptr_type->u.tag_type)
+                       || class_derives_from_p (c2m_ctx, t2->u.ptr_type->u.tag_type,
+                                                t1->u.ptr_type->u.tag_type)))) {
             (c2m_options->pedantic_p ? error : warning) (c2m_ctx, POS (r),
                                                          "incompatible pointer types in comparison");
           } else if (t1->u.ptr_type->type_qual.atomic_p || t2->u.ptr_type->type_qual.atomic_p) {
@@ -9157,6 +9214,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         if (class_abstract_slot (c2m_ctx, class_def) != NULL)
           error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s is abstract)",
                  type_id->u.s.s, class_abstract_slot (c2m_ctx, class_def));
+        if (class_vslots_of (c2m_ctx, class_def) != NULL) inject_typeinfo (c2m_ctx, class_type);
         e->type->mode = TM_PTR;
         e->type->u.ptr_type = class_type;
         set_type_layout (c2m_ctx, e->type);
@@ -10009,6 +10067,22 @@ if (base != NULL && base->code == N_ID) {
                   e->u.lvalue_node = NULL;
                   break;
                 }
+                /* Exceptions became classes (OOP 3d): point old record fields
+                   at their replacements. */
+                if (op2->code == N_ID && t1->mode == TM_CLASS && exc_class_p (c2m_ctx, t1->u.tag_type)) {
+                  static const char *const old_new[][2]
+                    = {{"msg", "Message"}, {"line", "Line"}, {"file", "File"},
+                       {"id", "GetType ().Name"}, {"type", "GetType ()"},
+                       {"obj", "the caught variable itself (it is the object)"}};
+                  int k;
+                  for (k = 0; k < 6; k++)
+                    if (strcmp (op2->u.s.s, old_new[k][0]) == 0) break;
+                  if (k < 6) {
+                    error (c2m_ctx, POS (r), "exception has no member %s: use %s", op2->u.s.s,
+                           old_new[k][1]);
+                    break;
+                  }
+                }
                 error (c2m_ctx, POS (r), "class has no member %s", op2->u.s.s);
                 break;
               }
@@ -10612,6 +10686,31 @@ if (base != NULL && base->code == N_ID) {
             break;
           }
         }
+        /* __hdrtype<C>() (constructor header store, OOP 3b): &__ti_C with
+           the record only forward-declared, so unused classes (all the
+           prelude exceptions in most programs) cost nothing. */
+        if (op1->code == N_ID && strcmp (op1->u.s.s, "__hdrtype") == 0 && NL_NEXT (op1) != NULL
+            && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL) {
+          struct type *tt = ti_resolve_type_arg (c2m_ctx, NL_HEAD (NL_NEXT (op1)->u.ops));
+          if (tt != NULL) {
+            const char *sym = ti_sym (c2m_ctx, tt);
+            char fwd_key[300], text[400];
+            node_t addr;
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            snprintf (fwd_key, sizeof (fwd_key), "fwd:%s", sym);
+            if (!ti_registered_p (c2m_ctx, sym) && !ti_registered_p (c2m_ctx, fwd_key)) {
+              ti_register (c2m_ctx, uniq_cstr (c2m_ctx, fwd_key).s);
+              snprintf (text, sizeof (text), "static TypeInfo %s;\n;\n", sym);
+              inject_typeinfo_items (c2m_ctx, parse_synth_items (c2m_ctx, text));
+            }
+            addr = new_pos_node1 (c2m_ctx, N_ADDR, POS (r), build_id (c2m_ctx, sym, POS (r)));
+            check (c2m_ctx, addr, NULL);
+            *r = *addr;
+            r->op_link = saved_link;
+            e = r->attr;
+            break;
+          }
+        }
         /* typeinfo<T>() -> &__ti_<key> (synthesized on first use). */
         if (op1->code == N_ID && strcmp (op1->u.s.s, "typeinfo") == 0) {
           node_t type_args = NL_NEXT (op1);
@@ -10822,6 +10921,11 @@ if (base != NULL && base->code == N_ID) {
             if (class_abstract_slot (c2m_ctx, class_def) != NULL)
               error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s is abstract)",
                      op1->u.s.s, class_abstract_slot (c2m_ctx, class_def));
+            if (class_vslots_of (c2m_ctx, class_def) != NULL) {
+              struct type *vt = create_class_type (c2m_ctx, class_def);
+              set_class_layout (c2m_ctx, class_def, vt);
+              inject_typeinfo (c2m_ctx, vt);
+            }
 
             snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", op1->u.s.s);
             ctor_id = build_id (c2m_ctx, ctor_name, POS (r));
@@ -13996,7 +14100,9 @@ if (base != NULL && base->code == N_ID) {
         /* ops: [labels, id_expr, msg_expr?] */
         node_t id_expr  = NL_EL(r->u.ops, 1);
         node_t msg_expr = NL_EL(r->u.ops, 2);
-        check(c2m_ctx, id_expr, r);                 /* exception id  (int)     */
+        if (id_expr->code == N_IGNORE) break;       /* `throw;` (rethrow)      */
+        if (msg_expr != NULL && msg_expr->code != N_IGNORE) break; /* old form: parser reported */
+        check(c2m_ctx, id_expr, r);                 /* the exception object    */
         /* Class exception (OOP 2b): `throw new E(...)` / `throw p;` with p a
            class pointer.  Gen gets [&__ti_E, __thunk_dtor_E] in the msg slot:
            the handler that catches it owns the object and deletes it. */
@@ -14012,6 +14118,11 @@ if (base != NULL && base->code == N_ID) {
           if (it != NULL && it->mode == TM_PTR && it->u.ptr_type != NULL
               && it->u.ptr_type->mode == TM_CLASS && it->u.ptr_type->u.tag_type != NULL) {
             node_t cid = TAG_ID (it->u.ptr_type->u.tag_type);
+            if (!exc_class_p (c2m_ctx, it->u.ptr_type->u.tag_type)) {
+              error (c2m_ctx, POS (id_expr), "thrown class %s does not derive from Exception",
+                     cid != NULL && cid->code == N_ID ? cid->u.s.s : "?");
+              break;
+            }
             if (msg_expr != NULL && msg_expr->code != N_IGNORE) {
               error (c2m_ctx, POS (msg_expr), "throw of a class exception takes no message");
               break;
@@ -14030,14 +14141,9 @@ if (base != NULL && base->code == N_ID) {
             }
             break;
           }
-          if (msg_expr == NULL || msg_expr->code == N_IGNORE)
-            if (it != NULL && !integer_type_p (it))
-              error (c2m_ctx, POS (id_expr),
-                     "throw needs a class exception pointer (throw new E (...)) or an id "
-                     "(throw (id, msg))");
+          if (it != NULL)
+            error (c2m_ctx, POS (id_expr), "throw needs an exception object: throw new E (\"message\");");
         }
-        if (msg_expr != NULL && msg_expr->code != N_IGNORE)
-          check(c2m_ctx, msg_expr, r);              /* message       (String)  */
         break;
       }
 
@@ -14048,19 +14154,39 @@ if (base != NULL && base->code == N_ID) {
 
         /* Force this function's scalar locals/params into memory (see
            curr_func_has_try) so they survive the try's setjmp/longjmp. */
+        /* The program's exception factory (once), passed to cy_exc_push.
+           Synthesized first: checking it resets per-function state. */
+        if (NL_EL (r->u.ops, 3) == NULL) {
+          node_t fid = build_id (c2m_ctx, ensure_exc_factory (c2m_ctx), POS (r));
+          check (c2m_ctx, fid, r);
+          op_append (c2m_ctx, r, fid);
+        }
         curr_func_has_try = TRUE;
         check(c2m_ctx, body, r);                    /* walk try body block     */
+        node_t seen[64];
+        int nseen = 0;
         for (node_t cat = NL_HEAD(catch_list->u.ops); cat != NULL; cat = NL_NEXT(cat)) {
-          node_t class_sel = NL_EL(cat->u.ops, 0);  /* class selector | N_IGNORE */
+          node_t class_sel = NL_EL(cat->u.ops, 0);  /* class selector           */
           node_t handler   = NL_EL(cat->u.ops, 2);  /* handler block            */
-          /* A named class selector must resolve to a constant integer id (an
-             enum constant from the exception prelude or any user constant).
-             An absent selector or the base type `Exception` => catch-all. */
-          if (class_sel->code == N_ID && strcmp(class_sel->u.s.s, "Exception") != 0) {
-            /* catch (C e) with C a class: match by TypeInfo (rewrite the
-               selector to &__ti_C; gen calls cy_exc_type_is). */
+          /* catch (C e): C must be an Exception class.  `Exception` itself
+             catches everything (gen jumps straight to it); other classes are
+             matched by TypeInfo (selector rewritten to &__ti_C). */
+          if (class_sel->code == N_ID) {
             node_t cdef = find_def (c2m_ctx, S_REGULARS, class_sel, curr_scope, NULL);
-            if (cdef != NULL && cdef->code == N_CLASS) {
+            if (cdef == NULL || cdef->code != N_CLASS || !exc_class_p (c2m_ctx, cdef)) {
+              error (c2m_ctx, POS (class_sel), "catch (%s ...): %s is not an Exception class",
+                     class_sel->u.s.s, class_sel->u.s.s);
+              cdef = NULL;
+            }
+            for (int i = 0; cdef != NULL && i < nseen; i++)
+              if (class_derives_from_p (c2m_ctx, cdef, seen[i])) {
+                error (c2m_ctx, POS (class_sel),
+                       "catch (%s ...) is unreachable: catch (%s ...) above already catches it",
+                       class_sel->u.s.s, TAG_ID (seen[i])->u.s.s);
+                break;
+              }
+            if (cdef != NULL && nseen < 64) seen[nseen++] = cdef;
+            if (cdef != NULL && strcmp (class_sel->u.s.s, "Exception") != 0) {
               struct type *ct = create_type (c2m_ctx, NULL);
               ct->mode = TM_CLASS;
               ct->u.tag_type = cdef;
@@ -14075,8 +14201,6 @@ if (base != NULL && base->code == N_ID) {
                 *class_sel = *addr;
                 class_sel->op_link = saved_link;
               }
-            } else {
-              check(c2m_ctx, class_sel, cat);
             }
           }
           check(c2m_ctx, handler, cat);             /* declares catch var + body */

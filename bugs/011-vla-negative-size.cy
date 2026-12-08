@@ -21,7 +21,7 @@ int main() {
         arr[0] = 42;
         printf("FAIL: VLA(-5) succeeded\n");
     } catch (Exception e) {
-        printf("PASS: caught negative VLA size: %s\n", e.msg);
+        printf("PASS: caught negative VLA size: %s\n", e.Message);
         caught++;
     }
 

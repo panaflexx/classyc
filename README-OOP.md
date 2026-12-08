@@ -128,39 +128,47 @@ if (w is Clickable) (w as Clickable).Click (1, 1);   // runtime itable lookup (S
 
 ```c
 class ParseException : Exception {
-    int line;
-    ParseException (String msg, int line) : base (msg) { this.line = line; }
+    int Col;
+    ParseException (String msg, int col) : base (msg) { Col = col; }
 };
 
 try {
     throw new ParseException ("unexpected '}'", 42);
-} catch (ParseException e) {
-    printf ("%s at line %d\n", e.msg, e.line);
+} catch (ParseException e) {                       // e is ParseException*
+    printf ("%s at col %d (%s:%d)\n", e.Message, e.Col, e.File, e.Line);
 } catch (Exception e) {
-    printf ("%s: %s\n", e.GetType ().Name, e.msg);
+    printf ("%s\n", e.ToString ());                // "KeyException: msg"
+} finally {
+    cleanup ();
 }
 ```
 
-Works today (2b), without the base class:
-
-```c
-class ParseException { String msg; int line; ... };
-
-try { throw new ParseException ("unexpected '}'", 42); }
-catch (ParseException e) { printf ("%s at line %d\n", e.msg, e.line); }   // e is ParseException*
-catch (Exception e)      { printf ("%s\n", e.type ? e.type.Name : "id"); }  // e.obj / e.type
-```
-
-- Any class can be thrown by pointer. The handler that catches it owns
-  the object, and it is deleted when the handler exits (fall-through,
-  `return`, `break`, `continue`, or another throw). `throw e;` rethrows
-  the same object, which stays alive for the next handler.
-- `catch (C e)` matches by TypeInfo through `cy_exc_type_is`, which
-  already walks `Base`, so subtype matching arrives with Stage 3.
-- Uncaught: `uncaught ParseException: <msg>`, where msg is a `msg` or
-  `Message` String / `char*` field found via TypeInfo.
-- The `throw (id, "msg")` form and the built-in ids are unchanged; they
-  become classes under `Exception` once Stage 3 provides the hierarchy.
+- The prelude has `class Exception { String Message; const char *File;
+  int Line; Exception *Inner; virtual String ToString (); }` and nine
+  subclasses: `NullException`, `OutOfBoundsException`,
+  `ArithmeticException`, `RuntimeException`, `IOException`,
+  `ValueException`, `TypeException`, `KeyException`,
+  `InvalidOperationException`. Each has `()`, `(msg)` and
+  `(msg, inner)` constructors.
+- `throw` takes an object derived from `Exception`: `throw new E (...)`
+  or `throw p;`. `throw;` rethrows inside a handler. File / Line are
+  set at the throw site unless the constructor set them.
+- Runtime guards (null, bounds, division, ...) raise the matching class
+  through a factory (`__cy_exc_make`) synthesized for programs that
+  have a `try`; without a try they print and exit as before.
+- Clauses are tried in order; a clause after one that catches a base
+  class is an error. `catch (v)` means `catch (Exception v)`.
+- The handler owns the object and deletes it when it exits
+  (fall-through, `return`, `break`, `continue`, or another throw).
+  Copy `e.Message` (`e.Message + ""`) to keep it. `throw e;` / `throw;`
+  keep it alive for the next handler; passing it as `Inner` of a new
+  exception hands it to that object.
+- `finally` desugars to `defer` plus a catch-all that rethrows.
+- Uncaught: `Unhandled ParseException: <Message> at file:line`.
+- Removed: `throw (Id, "msg")`, integer exception ids, and the
+  `msg` / `line` / `file` / `id` / `obj` / `type` fields (each old
+  field name gives an error naming its replacement).
+- Not yet: exception filters (`catch (E e) when (...)`).
 
 ### Reflection (opt-in)
 
@@ -356,7 +364,7 @@ Each stage stands on its own and leaves existing programs working.
       Tests: `sketch/oop-2a-typeinfo.cy`.
 - [x] **2b. Exceptions as classes.** `throw new E (...)` / `throw p;`,
       `catch (E e)` by TypeInfo (exact type until Stage 3 adds `Base`),
-      `catch (Exception e)` sees `e.obj` / `e.type`, handler-owned objects
+      `catch (Exception e)` sees the thrown object, handler-owned objects
       freed on every exit, rethrow, typed uncaught message. The id form
       is unchanged; built-in exceptions become classes in Stage 3.
       Also fixed: `return <field of a deferred-freed object>` read the
@@ -407,10 +415,19 @@ Each stage stands on its own and leaves existing programs working.
       `typeinfo<C> ()` (a user-defined `GetType` wins).  New prelude
       methods `TypeInfo.Is (t)` and `TypeInfo.Cast`.
       Tests: `sketch/oop-3c-typetests*.cy`.
-- [ ] **3d. Built-in exceptions as classes** under a root exception
-      class.  Open: `Exception` is today the catch-record struct and
-      `NullException` etc. are enum ids used by `throw (Id, "msg")`, so
-      making them classes needs a compatibility decision.
+- [x] **3d. Built-in exceptions as classes.** Prelude `Exception`
+      (`Message`, `File`, `Line`, `Inner`, virtual `ToString`) and nine
+      subclasses; runtime guards raise objects through a per-program
+      factory; `throw new E (...)` only (`throw (Id, msg)` and integer
+      ids removed, old fields give hint errors); `throw;`; `finally`;
+      unreachable-catch error; `catch (Base*)` vs `Derived*` pointer
+      compares; `Inner` takes ownership of a handled exception. The
+      exception classes cost a program nothing unless it creates one
+      (their TypeInfo records are only forward-declared). Deferred:
+      `when` filters. Known, pre-existing: at `-O3` (the AOT default) a
+      local assigned in a handler just before a throw can be lost when
+      read in an outer handler of the same function.
+      Tests: `sketch/oop-3d-exceptions*.cy`, `sketch/oop-2b-exceptions*.cy`.
 - [ ] **4. Storable closures.** `Func<>`, `Event<>`, environments as
       polymorphic classes.
 - [ ] **5. Polish.** Devirtualization, properties, generic constraints

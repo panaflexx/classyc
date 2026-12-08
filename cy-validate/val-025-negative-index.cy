@@ -21,7 +21,7 @@ int main() {
         String bad = s.substr(-1, 2);
         printf("FAIL: substr(-1,2) should have thrown\n");
     } catch (e) {
-        printf("PASS: caught substr OOB: %s (line %d)\n", e.msg, e.line);
+        printf("PASS: caught substr OOB: %s (line %d)\n", e.Message, e.Line);
         caught++;
     }
 
@@ -30,7 +30,7 @@ int main() {
         String r = s.replace(-3, 2, "xx");
         printf("FAIL: replace(-3,2,...) should have thrown\n");
     } catch (e) {
-        printf("PASS: caught replace OOB: %s (line %d)\n", e.msg, e.line);
+        printf("PASS: caught replace OOB: %s (line %d)\n", e.Message, e.Line);
         caught++;
     }
 
@@ -39,7 +39,7 @@ int main() {
         String r2 = s.replace(1, -1, "yy");
         printf("FAIL: replace(1,-1,...) should have thrown\n");
     } catch (e) {
-        printf("PASS: caught replace OOB (len): %s (line %d)\n", e.msg, e.line);
+        printf("PASS: caught replace OOB (len): %s (line %d)\n", e.Message, e.Line);
         caught++;
     }
 

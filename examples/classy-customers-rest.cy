@@ -191,7 +191,7 @@ class CustomersController {
             String body = f"{{\"total\":{rows->Count()},\"data\":{this->RowsToJson(rows)}}}";
             return resp_ok(body);
         } catch (SqliteError e) {
-            return resp_500(e.msg);
+            return resp_500(e.Message);
         }
     }
 
@@ -204,7 +204,7 @@ class CustomersController {
             if (rows->Count() == 0) return resp_not_found(f"Customer {id}");
             return resp_ok(rows->Get(0).json());
         } catch (SqliteError e) {
-            return resp_500(e.msg);
+            return resp_500(e.Message);
         }
     }
 
@@ -251,7 +251,7 @@ class CustomersController {
             defer delete created;
             return resp_created(created->Get(0).json());
         } catch (SqliteError e) {
-            return resp_500(e.msg);
+            return resp_500(e.Message);
         }
     }
 
@@ -298,7 +298,7 @@ class CustomersController {
             defer delete fresh;
             return resp_ok(fresh->Get(0).json());
         } catch (SqliteError e) {
-            return resp_500(e.msg);
+            return resp_500(e.Message);
         }
     }
 
@@ -310,7 +310,7 @@ class CustomersController {
             if (n == 0) return resp_not_found(f"Customer {id}");
             return resp_no_content();
         } catch (SqliteError e) {
-            return resp_500(e.msg);
+            return resp_500(e.Message);
         }
     }
 };

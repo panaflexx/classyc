@@ -3512,20 +3512,21 @@ static void midopt_mark_dead_methods (c2m_ctx_t c2m_ctx, node_t n, int *n_method
    prelude's reflection helpers (TypeInfo.Field, ...): every TU carries them,
    and a call always reaches them through a resolved t.Field(...), which
    would have kept them. */
-static void midopt_mark_dead_prelude_methods (node_t n) {
+static void midopt_mark_dead_prelude_methods (c2m_ctx_t c2m_ctx, node_t n) {
   if (n == NULL) return;
   if (n->code == N_FUNC_DEF && midopt_class_method_p (n)) {
     node_t cls = ((decl_t) n->attr)->decl_spec.type->u.func_type->class_scope;
     node_t id = TAG_ID (cls);
     if (id != NULL && id->code == N_ID
-        && (strcmp (id->u.s.s, "TypeInfo") == 0 || strcmp (id->u.s.s, "FieldInfo") == 0)
+        && (strcmp (id->u.s.s, "TypeInfo") == 0 || strcmp (id->u.s.s, "FieldInfo") == 0
+            || (POS (cls).fname != NULL && strcmp (POS (cls).fname, "<exception-prelude>") == 0))
         && !midopt_keep_has (n))
       ((decl_t) n->attr)->midopt_dead_p = TRUE;
     return;
   }
   if (!midopt_node_has_ops (n->code)) return;
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
-    midopt_mark_dead_prelude_methods (c);
+    midopt_mark_dead_prelude_methods (c2m_ctx, c);
 }
 
 /* Free-function bodies are always live roots for method reachability. */
@@ -4234,7 +4235,7 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
   /* 3d) Safety net: zero keeps → do not prune (P1 elision still runs). */
   if (VARR_LENGTH (node_t, midopt_keep) == 0) {
     midopt_log ("no method keeps — skip dead pruning");
-    midopt_mark_dead_prelude_methods (module);
+    midopt_mark_dead_prelude_methods (c2m_ctx, module);
     midopt_log ("phase 4b: commit inlines (cost analyzer)");
     midopt_commit_inlines (c2m_ctx, module);
     /* Pure C TU (oggenc): C16 static DCE has been observed to drop live

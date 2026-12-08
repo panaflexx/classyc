@@ -19,7 +19,7 @@
            db->execute("INSERT INTO customers VALUES (?, ?, ?, ?)",
                        "isss", 1, "Ada", "Lovelace", "ada@analytical.engine");
        } catch (SqliteError e) {
-           printf("db error: %s\n", e.msg);
+           printf("db error: %s\n", e.Message);
        }
 
        List<dict>* rows = db->query(
@@ -88,7 +88,7 @@
 
        The convenience paths (`execute(sql)`, `execute(sql, fmt, ...)`,
        `query(...)`, `prepare(...)`, `Statement::execute/query`) throw
-       SqliteError on failure, with `e.msg` carrying the underlying
+       SqliteError on failure, with `e.Message` carrying the underlying
        sqlite3_errmsg() text.  The granular `Statement::bind()` calls return
        the rc instead of throwing, so granular code can choose its own
        error handling.
@@ -114,11 +114,9 @@
 #include "dict_types.h" /* DictType tag (DICT_INT64 …) for bind(int, dict) */
 
 /* ---- user-defined exception class for SQLite errors ----
-   Throw with:  throw(SqliteError, "msg");
-   Catch with:  catch (SqliteError e) { ... e.id, e.msg ... } */
-enum {
-    SqliteError = 200
-};
+   Throw with:  throw new SqliteError("msg");
+   Catch with:  catch (SqliteError e) { ... e.Message ... } */
+class SqliteError : Exception { SqliteError(String m) : base(m) { } };
 
 /* -------------------------------------------------------------------------
    Sqlite – connection wrapper
@@ -171,7 +169,7 @@ class Sqlite {
             static char buf[512];
             snprintf(buf, sizeof(buf), "execute: %s", msg ? msg : "(no msg)");
             if (errmsg) sqlite3_free(errmsg);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         return sqlite3_changes(this->db);
     }
@@ -193,7 +191,7 @@ class Sqlite {
             snprintf(buf, sizeof(buf), "query/prepare: %s",
                      sqlite3_errmsg(this->db));
             if (stmt) sqlite3_finalize(stmt);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
 
         List<dict>* rows = new List<dict>();
@@ -228,7 +226,7 @@ class Sqlite {
                      sqlite3_errmsg(this->db));
             sqlite3_finalize(stmt);
             delete rows;
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         sqlite3_finalize(stmt);
         return rows;
@@ -260,7 +258,7 @@ class Sqlite {
             snprintf(buf, sizeof(buf), "prepare: %s",
                      sqlite3_errmsg(this->db));
             if (s) sqlite3_finalize(s);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         return new Statement(this, s);
     }
@@ -303,7 +301,7 @@ class Sqlite {
             snprintf(buf, sizeof(buf), "execute/prepare: %s",
                      sqlite3_errmsg(this->db));
             if (stmt) sqlite3_finalize(stmt);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         va_list ap;
         va_start(ap, fmt);
@@ -333,7 +331,7 @@ class Sqlite {
             static char buf[512];
             snprintf(buf, sizeof(buf), "execute/step: %s",
                      sqlite3_errmsg(this->db));
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         return n;
     }
@@ -347,7 +345,7 @@ class Sqlite {
             snprintf(buf, sizeof(buf), "query/prepare: %s",
                      sqlite3_errmsg(this->db));
             if (stmt) sqlite3_finalize(stmt);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         va_list ap;
         va_start(ap, fmt);
@@ -398,7 +396,7 @@ class Sqlite {
                      sqlite3_errmsg(this->db));
             sqlite3_finalize(stmt);
             delete rows;
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         sqlite3_finalize(stmt);
         return rows;
@@ -417,7 +415,7 @@ class Sqlite {
             snprintf(buf, sizeof(buf), "query_one/prepare: %s",
                      sqlite3_errmsg(this->db));
             if (stmt) sqlite3_finalize(stmt);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         va_list ap;
         va_start(ap, fmt);
@@ -466,7 +464,7 @@ class Sqlite {
             snprintf(buf, sizeof(buf), "query_one/step: %s",
                      sqlite3_errmsg(this->db));
             sqlite3_finalize(stmt);
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         sqlite3_finalize(stmt);
         return result;
@@ -603,7 +601,7 @@ class Statement {
             static char buf[512];
             snprintf(buf, sizeof(buf), "stmt/execute: %s",
                      sqlite3_errmsg(h));
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         return sqlite3_changes(h);
     }
@@ -646,7 +644,7 @@ class Statement {
                      sqlite3_errmsg(h));
             sqlite3_reset(this->stmt);
             delete rows;
-            throw(SqliteError, buf);
+            throw new SqliteError(buf);
         }
         sqlite3_reset(this->stmt);
         return rows;

@@ -183,7 +183,7 @@ try {
     auto x = new Box(1);
     defer delete x;                       // now runs across the throw
     owned auto b = new Box(2);            // so does this
-    throw(RuntimeException, "oops");
+    throw new RuntimeException("oops");
 } catch (Exception e) { /* ~Box ran for both */ }
 ```
 Regression test: `cy-validate/val-062-defer-throw.cy`.
@@ -220,9 +220,9 @@ Regression test: `cy-validate/val-062-defer-throw.cy`.
 ```c
 Box *x = new Box(1);
 try {
-    throw(RuntimeException, "oops");
+    throw new RuntimeException("oops");
 } catch (Exception e) {
-    printf("caught: %s\n", (char*)e.msg);
+    printf("caught: %s\n", (char*)e.Message);
     delete x;      // manual cleanup here runs correctly
 }
 ```

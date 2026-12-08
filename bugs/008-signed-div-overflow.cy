@@ -22,7 +22,7 @@ int main() {
         int r = min32 / neg1;
         printf("FAIL: INT_MIN / -1 = %d (no trap)\n", r);
     } catch (Exception e) {
-        printf("PASS: caught INT_MIN/-1 overflow: %s\n", e.msg);
+        printf("PASS: caught INT_MIN/-1 overflow: %s\n", e.Message);
         caught++;
     }
 
@@ -31,7 +31,7 @@ int main() {
         int r2 = min32 % neg1;
         printf("FAIL: INT_MIN %% -1 = %d (no trap)\n", r2);
     } catch (Exception e) {
-        printf("PASS: caught INT_MIN%%-1 overflow: %s\n", e.msg);
+        printf("PASS: caught INT_MIN%%-1 overflow: %s\n", e.Message);
         caught++;
     }
 

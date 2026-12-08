@@ -8,9 +8,9 @@ class MyError {
 };
 
 int risky(int n) {
-    if (n < 0) throw(RuntimeException, "negative");
-    if (n == 0) throw(NullException, "zero");
-    if (n > 100) throw(OutOfBoundsException, "too large");
+    if (n < 0) throw new RuntimeException("negative");
+    if (n == 0) throw new NullException("zero");
+    if (n > 100) throw new OutOfBoundsException("too large");
     return n * 2;
 }
 
@@ -22,13 +22,13 @@ int main() {
             int r = risky(n);
             printf("risky(%d) = %d\n", n, r);
         } catch (NullException e) {
-            printf("caught NullException: %s\n", e.msg);
+            printf("caught NullException: %s\n", e.Message);
         } catch (OutOfBoundsException e) {
-            printf("caught OutOfBoundsException: %s\n", e.msg);
+            printf("caught OutOfBoundsException: %s\n", e.Message);
         } catch (RuntimeException e) {
-            printf("caught RuntimeException: %s\n", e.msg);
+            printf("caught RuntimeException: %s\n", e.Message);
         } catch (Exception e) {
-            printf("caught base Exception: id=%u, msg=%s\n", e.id, e.msg);
+            printf("caught base Exception: type=%s, msg=%s\n", e.GetType().Name, e.Message);
         }
     }
 

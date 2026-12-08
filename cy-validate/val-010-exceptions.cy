@@ -5,15 +5,16 @@
  * guards (null deref, div-by-zero, array OOB) must still fire as catchable
  * exceptions.
  *
- * Also validates user-defined exceptions via plain enum constants (>= 100).
+ * Also validates user-defined exception classes (derived from Exception).
  *
  * Run (no special flags):  ./bin/classyc -g -I include cy-validate/val-010-exceptions.cy -eg
  */
 #include <stdio.h>
 #include <string.h>
 
-/* user-defined exception ids (>= 100 is the user convention) */
-enum { KeyNotFound = 100, ParseError = 101 };
+/* user-defined exceptions: classes derived from Exception */
+class KeyNotFound : Exception { KeyNotFound(String m) : base(m) { } };
+class ParseError : Exception { ParseError(String m) : base(m) { } };
 
 int passed = 0, failed = 0;
 void check(int cond, const char *label) {
@@ -22,13 +23,13 @@ void check(int cond, const char *label) {
 }
 
 void risky(int code) {
-    if (code == 1) throw(NullException, "null");
-    if (code == 2) throw(OutOfBoundsException, "oob");
-    if (code == 3) throw(RuntimeException, "boom");
+    if (code == 1) throw new NullException("null");
+    if (code == 2) throw new OutOfBoundsException("oob");
+    if (code == 3) throw new RuntimeException("boom");
 }
 
 int lookup(int key) {
-    if (key != 42) throw(KeyNotFound, "no such key");
+    if (key != 42) throw new KeyNotFound("no such key");
     return 1;
 }
 
@@ -37,9 +38,9 @@ int main() {
 
     /* 1. basic throw/catch + field access */
     int got = 0;
-    try { throw(NullException, "boom"); }
-    catch (NullException e) { got = (strcmp(e.msg, "boom") == 0); }
-    check(got == 1, "basic throw/catch reads e.msg");
+    try { throw new NullException("boom"); }
+    catch (NullException e) { got = (strcmp(e.Message, "boom") == 0); }
+    check(got == 1, "basic throw/catch reads e.Message");
 
     /* 2. typed multi-catch selects by id (cross-function throw) */
     int tags[3] = {0, 0, 0};
@@ -54,23 +55,23 @@ int main() {
     /* 3. propagation through nested try */
     int outer = 0;
     try {
-        try { throw(RuntimeException, "inner"); }
+        try { throw new RuntimeException("inner"); }
         catch (NullException e) { /* no match */ }
     } catch (Exception e) { outer = 1; }
     check(outer == 1, "unmatched inner propagates to outer");
 
-    /* 4. user-defined enum exception (>= 100) */
+    /* 4. user-defined exception class */
     int uok = 0;
     try { lookup(7); }
-    catch (KeyNotFound e) { uok = (strcmp(e.msg, "no such key") == 0); }
-    check(uok == 1, "user-defined enum exception caught by name");
+    catch (KeyNotFound e) { uok = (strcmp(e.Message, "no such key") == 0); }
+    check(uok == 1, "user-defined exception class caught by name");
 
     /* 5. user exception does NOT match a different clause */
     int wrong = 0, right = 0;
-    try { throw(ParseError, "bad"); }
+    try { throw new ParseError("bad"); }
     catch (KeyNotFound e) { wrong = 1; }
     catch (Exception e)   { right = 1; }
-    check(!wrong && right, "distinct user exception ids don't cross-match");
+    check(!wrong && right, "distinct user exception classes don't cross-match");
 
     /* ---- SAFETY GUARDS (must be active with NO flag) ---- */
 

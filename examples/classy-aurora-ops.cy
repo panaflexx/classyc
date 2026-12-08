@@ -324,7 +324,7 @@ main() {
             (void)miss;
         } catch (e) {
             threw = 1;
-            printf("  Get(NEVER) → KeyException: %s\n", e.msg);
+            printf("  Get(NEVER) → KeyException: %s\n", e.Message);
         }
         printf("  threw? %s\n", threw ? "yes" : "no");
     }

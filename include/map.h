@@ -313,7 +313,7 @@ class Map<K, V> {
     V Get(K key) const {
         int idx = this->find_index(key);
         if (idx >= 0) return *(this->vals + idx); /* Copy rewrite for move-only V */
-        throw(KeyException, "missing key in Map");
+        throw new KeyException("missing key in Map");
         V zero;
         memset((void*)&zero, 0, sizeof(V));
         return zero;
@@ -343,12 +343,12 @@ class Map<K, V> {
      * Throws OutOfBoundsException if index is not in [0, Count()). */
     K KeyAt(int index) const {
         if (index < 0 || index >= this->count)
-            throw(OutOfBoundsException, "Map.KeyAt oob");
+            throw new OutOfBoundsException("Map.KeyAt oob");
         return *(this->keys + index);
     }
     V ValAt(int index) const {
         if (index < 0 || index >= this->count)
-            throw(OutOfBoundsException, "Map.ValAt oob");
+            throw new OutOfBoundsException("Map.ValAt oob");
         return *(this->vals + index);
     }
 
@@ -356,7 +356,7 @@ class Map<K, V> {
      * (Get/ValAt return copies).  Invalidated by rehash/growth. */
     V* ValMut(int index) __mirc_attribute__((da_ignore)) {
         if (index < 0 || index >= this->count)
-            throw(OutOfBoundsException, "Map.ValMut oob");
+            throw new OutOfBoundsException("Map.ValMut oob");
         return this->vals + index;
     }
 
@@ -364,7 +364,7 @@ class Map<K, V> {
      * [] GetMut-lvalue never builds a MEM op from a null pointer. */
     V* GetMut(K key) __mirc_attribute__((da_ignore)) {
         int idx = this->find_index(key);
-        if (idx < 0) throw(KeyException, "Map.GetMut missing key");
+        if (idx < 0) throw new KeyException("Map.GetMut missing key");
         return this->vals + idx;
     }
 

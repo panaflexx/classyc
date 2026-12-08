@@ -25,7 +25,7 @@ class Box {
 
 int main() {
     try {
-        throw(RuntimeException, "x");
+        throw new RuntimeException("x");
     } catch (Exception e) {
     }
     {

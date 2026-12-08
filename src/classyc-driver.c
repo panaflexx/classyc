@@ -805,6 +805,7 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "cy_exc_throw_obj") == 0) return (void *) cy_exc_throw_obj;
     if (strcmp (name, "cy_json_obj") == 0) return (void *) cy_json_obj;
     if (strcmp (name, "cy_exc_rethrow") == 0) return (void *) cy_exc_rethrow;
+    if (strcmp (name, "cy_exc_rethrow_handler") == 0) return (void *) cy_exc_rethrow_handler;
     if (strcmp (name, "cy_exc_handler_enter") == 0) return (void *) cy_exc_handler_enter;
     if (strcmp (name, "cy_exc_handler_exit") == 0) return (void *) cy_exc_handler_exit;
     if (strcmp (name, "cy_exc_type_is") == 0) return (void *) cy_exc_type_is;

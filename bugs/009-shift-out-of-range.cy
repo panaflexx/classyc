@@ -23,7 +23,7 @@ int main() {
         int r = val << big;
         printf("FAIL: 0x%08x << 40 = 0x%08x\n", val, r);
     } catch (Exception e) {
-        printf("PASS: caught wide shift: %s\n", e.msg);
+        printf("PASS: caught wide shift: %s\n", e.Message);
         caught++;
     }
 
@@ -32,7 +32,7 @@ int main() {
         int r2 = val >> neg;
         printf("FAIL: >> -3 succeeded\n");
     } catch (Exception e) {
-        printf("PASS: caught negative shift: %s\n", e.msg);
+        printf("PASS: caught negative shift: %s\n", e.Message);
         caught++;
     }
 

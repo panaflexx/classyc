@@ -71,7 +71,7 @@ class Chan<T> {
        closed channel (Go panics). */
     void send(T v) {
         if (!cy_chan_send_park(this->raw, &v))
-            throw(RuntimeException, "send on closed channel");
+            throw new RuntimeException("send on closed channel");
     }
 
     /* Park until a value arrives; false once closed AND drained. */
@@ -91,7 +91,7 @@ class Chan<T> {
        double close (Go panics). */
     void close() {
         if (!cy_chan_close(this->raw))
-            throw(RuntimeException, "close of closed channel");
+            throw new RuntimeException("close of closed channel");
     }
 
     bool closed() { return cy_chan_is_closed(this->raw) != 0; }

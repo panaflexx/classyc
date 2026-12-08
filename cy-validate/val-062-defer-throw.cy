@@ -60,9 +60,9 @@ class Sq {
     ~Sq() { log_dtor(5); }
 };
 
-enum { MyErr = 100 };
+class MyErr : Exception { MyErr(String m) : base(m) { } };
 
-void thrower(void) { throw(RuntimeException, "deep"); }
+void thrower(void) { throw new RuntimeException("deep"); }
 
 /* The try that catches is in main, two frames up: this frame's defer is never
    reached by the longjmp, so only the shadow stack can run it. */
@@ -82,7 +82,7 @@ void middle(void) {
 void owned_same_func(void) {
     try {
         owned auto b = new Box(4);
-        throw(RuntimeException, "oops");
+        throw new RuntimeException("oops");
     } catch (Exception e) {
     }
 }
@@ -91,7 +91,7 @@ void owned_string_member(void) {
     try {
         String label = (String)"item-" + 1;
         owned auto n = new Named(label, 9);
-        throw(RuntimeException, "oops");
+        throw new RuntimeException("oops");
     } catch (Exception e) {
     }
 }
@@ -104,7 +104,7 @@ int main(void) {
     try {
         Box *x = new Box(1);
         defer delete x;
-        throw(RuntimeException, "oops");
+        throw new RuntimeException("oops");
     } catch (Exception e) {
     }
     check(dtor_count == 1 && dtor_log[0] == 1, "defer delete runs across same-function throw");
@@ -129,7 +129,7 @@ int main(void) {
     try {
         Any<Shape> *h = any<Shape>(new Sq(2.0));
         defer delete h;
-        throw(RuntimeException, "oops");
+        throw new RuntimeException("oops");
     } catch (Exception e) {
     }
     check(dtor_count == 1 && dtor_log[0] == 5, "Any<I>* handle deleted across throw");
@@ -144,7 +144,7 @@ int main(void) {
         try {
             Box *b = new Box(7);
             defer delete b;
-            throw(MyErr, "inner");
+            throw new MyErr("inner");
         } catch (KeyException e) {   /* id 8 != 100: no match -> rethrow */
             log_dtor(999);           /* must not run */
         }
@@ -160,7 +160,7 @@ int main(void) {
         Box *pre = new Box(20);
         defer delete pre;
         try {
-            throw(RuntimeException, "oops");
+            throw new RuntimeException("oops");
         } catch (Exception e) {
         }
         check(dtor_count == 0, "defer before try not fired by caught throw");
@@ -184,7 +184,7 @@ int main(void) {
         for (int i = 0; i < 5; i++) {
             Box *x = new Box(10 + i);
             defer delete x;
-            if (i == 2) throw(RuntimeException, "stop");
+            if (i == 2) throw new RuntimeException("stop");
         }
     } catch (Exception e) {
     }
@@ -198,7 +198,7 @@ int main(void) {
         defer delete m;
         m->Set("a", 1);
         m->Set("b", 2);
-        throw(RuntimeException, "oops");
+        throw new RuntimeException("oops");
     } catch (Exception e) {
     }
     auto m2 = Map<String, int>();   /* the machinery still works afterwards */

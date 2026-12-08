@@ -295,7 +295,7 @@ int main(int argc, char *argv[]) {
             return resp->status;
         }
     } catch (Exception e) {
-        printf("Exception caught: id=%u msg=\"%s\"\n", e.id, e.msg);
+        printf("Exception caught: type=%s msg=\"%s\"\n", e.GetType().Name, e.Message);
         return 1;
     }
 

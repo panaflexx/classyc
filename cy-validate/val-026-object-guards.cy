@@ -58,7 +58,7 @@ int main() {
     {
         int caught = 0;
         try { int r = cond_use(1); if (r) caught = 0; }
-        catch (Exception e) { caught = (strcmp(e.msg, "use-after-free") == 0); }
+        catch (Exception e) { caught = (strcmp(e.Message, "use-after-free") == 0); }
         check(caught == 1, "use-after-free (release via fn, non-null dangling) is caught");
     }
 
@@ -66,7 +66,7 @@ int main() {
     {
         int caught = 0;
         try { double_free(); }
-        catch (Exception e) { caught = (strcmp(e.msg, "double free of object") == 0); }
+        catch (Exception e) { caught = (strcmp(e.Message, "double free of object") == 0); }
         check(caught == 1, "double free of the same object is caught");
     }
 

@@ -56,7 +56,7 @@ static Response* list_items(Request* req) {
         owned auto out = { "total": rows->Count(), "items": rows->ToDict() };
         return resp_ok(out.json());
     } catch (SqliteError e) {
-        return resp_500(e.msg);
+        return resp_500(e.Message);
     }
 }
 
@@ -69,7 +69,7 @@ static Response* get_item(Request* req) {
         if (rows->Count() == 0) return resp_not_found(f"item {id}");
         return resp_ok(rows->Get(0).json());
     } catch (SqliteError e) {
-        return resp_500(e.msg);
+        return resp_500(e.Message);
     }
 }
 
@@ -89,7 +89,7 @@ static Response* create_item(Request* req) {
         owned auto row = g_db->query("SELECT * FROM items WHERE id=?", "l", nid);
         return resp_created(row->Get(0).json());
     } catch (SqliteError e) {
-        return resp_500(e.msg);
+        return resp_500(e.Message);
     }
 }
 
@@ -125,7 +125,7 @@ static Response* update_item(Request* req) {
         owned auto row = g_db->query("SELECT * FROM items WHERE id=?", "i", id);
         return resp_ok(row->Get(0).json());
     } catch (SqliteError e) {
-        return resp_500(e.msg);
+        return resp_500(e.Message);
     }
 }
 
@@ -138,6 +138,6 @@ static Response* delete_item(Request* req) {
         if (n == 0) return resp_not_found(f"item {id}");
         return resp_no_content();
     } catch (SqliteError e) {
-        return resp_500(e.msg);
+        return resp_500(e.Message);
     }
 }

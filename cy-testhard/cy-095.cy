@@ -5,14 +5,14 @@ int main() {
     int caught = 0;
     try {
         try {
-            throw(RuntimeException, "inner");
+            throw new RuntimeException("inner");
         } catch (RuntimeException e) {
-            printf("caught inner: %s\n", e.msg);
+            printf("caught inner: %s\n", e.Message);
             caught = 1;
-            throw(RuntimeException, "rethrow");
+            throw new RuntimeException("rethrow");
         }
     } catch (RuntimeException e) {
-        printf("caught outer: %s\n", e.msg);
+        printf("caught outer: %s\n", e.Message);
         caught = 2;
     }
     printf("nested rethrow: %d\n", caught);

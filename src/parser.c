@@ -2037,6 +2037,7 @@ struct parse_ctx {
      collected while a class body is parsed. */
   VARR (node_t) * class_vslots;
   VARR (node_t) * curr_vmeths;
+  int catch_depth; /* > 0 inside a catch handler: `throw;` allowed (OOP 3d) */
   HTAB (tpname_t) * tpname_tab;
   VARR (node_t) * pending_lambdas; /* lambda N_FUNC_DEFs waiting for module injection */
   unsigned lambda_uid;             /* counter for unique lambda names */
@@ -6320,12 +6321,14 @@ static int func_def_static_p (node_t fd) {
   return FALSE;
 }
 
-/* `this.__type = typeinfo<CNAME> ();` */
+/* `this.__type = __hdrtype<CNAME> ();` — like typeinfo<C> (), but the
+   record is only forward-declared here; it is emitted when a C object is
+   actually created (check: new / by-value / C (...)). */
 static node_t build_header_store (c2m_ctx_t c2m_ctx, const char *cname, pos_t pos) {
   node_t fld = new_pos_node1 (c2m_ctx, N_FIELD, pos, build_id (c2m_ctx, "this", pos));
   node_t ti;
   op_append (c2m_ctx, fld, build_id (c2m_ctx, "__type", pos));
-  ti = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "typeinfo", pos),
+  ti = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__hdrtype", pos),
                       new_node1 (c2m_ctx, N_LIST, build_id (c2m_ctx, cname, pos)),
                       new_node (c2m_ctx, N_LIST));
   return new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST),
@@ -6517,8 +6520,12 @@ D (class_member_declaration) {
                            new_node1 (c2m_ctx, N_LIST,
                                       new_pos_node3 (c2m_ctx, N_THROW, vpos,
                                                      new_node (c2m_ctx, N_LIST),
-                                                     build_id (c2m_ctx, "RuntimeException", vpos),
-                                                     msg)));
+                                                     new_pos_node2 (c2m_ctx, N_NEW, vpos,
+                                                                    build_id (c2m_ctx,
+                                                                              "InvalidOperationException",
+                                                                              vpos),
+                                                                    new_node1 (c2m_ctx, N_LIST, msg)),
+                                                     new_node (c2m_ctx, N_IGNORE))));
       r = build_func_def (c2m_ctx, POS (mem), copy_node (c2m_ctx, spec),
                           copy_node (c2m_ctx, MEMBER_DECL (mem)), new_node (c2m_ctx, N_LIST),
                           blk);
@@ -7967,6 +7974,16 @@ D (stmt) {
     M_SOFT("throw");
     pos_t tpos = curr_token->pos;
 
+    if (C(';')) {
+        /* `throw;` — rethrow the exception being handled (catch handlers only). */
+        M(';');
+        record_stop(c2m_ctx, mark, FALSE);
+        if (parse_ctx->catch_depth == 0)
+          error(c2m_ctx, tpos, "'throw;' (rethrow) is only allowed inside a catch handler");
+        r = new_pos_node3(c2m_ctx, N_THROW, tpos, l, new_node(c2m_ctx, N_IGNORE),
+                          new_node(c2m_ctx, N_IGNORE));
+        goto throw_done;
+    }
     if (!C('(')) {
         /* Class exception: throw <expr>;  e.g. throw new ParseException(...);
            check() requires a class pointer. */
@@ -7983,6 +8000,12 @@ D (stmt) {
     else      op2 = new_node(c2m_ctx, N_IGNORE);
     PT(')'); PT(';');
     record_stop(c2m_ctx, mark, FALSE);
+    /* The id form is gone (OOP 3d): exceptions are objects. */
+    if (op1->code == N_ID)
+      error(c2m_ctx, tpos, "throw (%s, ...) is no longer supported: write throw new %s (\"message\");",
+            op1->u.s.s, op1->u.s.s);
+    else
+      error(c2m_ctx, tpos, "throw (id, ...) is no longer supported: write throw new SomeException (\"message\");");
     r = new_pos_node3(c2m_ctx, N_THROW, tpos, l, op1, op2);
   throw_done:;
 /* ── Exception: try { body } catch(Class? var) { handler } ... ──
@@ -7998,8 +8021,8 @@ D (stmt) {
     P(compound_stmt);                 /* try-body block (own scope) */
     body_block = r;
     catch_list = new_pos_node(c2m_ctx, N_LIST, tpos);
-    if (!C_SOFT("catch")) {
-      syntax_error(c2m_ctx, "expected 'catch' after try block");
+    if (!C_SOFT("catch") && !C_SOFT("finally")) {
+      syntax_error(c2m_ctx, "expected 'catch' or 'finally' after try block");
       return err_node;
     }
     while (C_SOFT("catch")) {          /* one or more catch clauses */
@@ -8019,30 +8042,29 @@ D (stmt) {
           class_sel = build_id(c2m_ctx, n1, p1);
           vname = curr_token->repr; vpos = curr_token->pos;
           read_token(c2m_ctx);
-        } else {                                   /* "var" -> catch-all */
-          class_sel = new_node(c2m_ctx, N_IGNORE);
+        } else {                                   /* "var" -> catch (Exception var) */
+          class_sel = build_id(c2m_ctx, "Exception", p1);
           vname = n1; vpos = p1;
         }
       }
       var_id = build_id(c2m_ctx, vname, vpos);
       PT(')');
       if (!C('{')) { syntax_error(c2m_ctx, "expected '{' after catch(...)"); return err_node; }
-      P(compound_stmt);               /* handler block (own scope) */
+      parse_ctx->catch_depth++;
+      r = compound_stmt(c2m_ctx, no_err_p);   /* handler block (own scope) */
+      parse_ctx->catch_depth--;
+      if (r == err_node) return err_node;
       handler_block = r;
       /* Prepend "Exception <var>;" so the handler can read e.id / e.msg, or
          for a class selector (catch (ParseException e), OOP 2b) "C *<var>;"
          bound to the thrown object. */
       specs = new_node(c2m_ctx, N_LIST);
-      if (class_sel->code == N_ID && strcmp (class_sel->u.s.s, "Exception") != 0
-          && tpname_visible_p (c2m_ctx, class_sel)) {
+      {
+        /* `C *var` bound to the thrown object (OOP 3d: always a class). */
         node_t ptr = new_pos_node1 (c2m_ctx, N_POINTER, vpos, new_node (c2m_ctx, N_LIST));
         op_append(c2m_ctx, specs, build_id(c2m_ctx, class_sel->u.s.s, vpos));
         declr = new_pos_node2(c2m_ctx, N_DECL, vpos, build_id(c2m_ctx, vname, vpos),
                               new_node1 (c2m_ctx, N_LIST, ptr));
-      } else {
-        op_append(c2m_ctx, specs, build_id(c2m_ctx, "Exception", vpos));
-        declr = new_pos_node2(c2m_ctx, N_DECL, vpos, build_id(c2m_ctx, vname, vpos),
-                              new_node(c2m_ctx, N_LIST));
       }
       sd = build_spec_decl(c2m_ctx, vpos, specs, declr, NULL, NULL, NULL);
       blist = NL_EL(handler_block->u.ops, 1);    /* N_BLOCK: [labels, items] */
@@ -8050,7 +8072,51 @@ D (stmt) {
       op_append(c2m_ctx, catch_list,
                 new_pos_node3(c2m_ctx, N_CATCH, tpos, class_sel, var_id, handler_block));
     }
-    r = new_pos_node3(c2m_ctx, N_TRY, tpos, l, body_block, catch_list);
+    if (NL_HEAD(catch_list->u.ops) != NULL)
+      r = new_pos_node3(c2m_ctx, N_TRY, tpos, new_node(c2m_ctx, N_LIST), body_block, catch_list);
+    else
+      r = body_block;
+    if (C_SOFT("finally")) {
+      /* try ... finally { F }  =>
+           { defer F;  try { <try ...> } catch (Exception __fin) { F; throw; } }
+         The defer covers normal exits, return, break and continue; the catch
+         covers an exception escaping (a throw's longjmp skips the defer). */
+      node_t fin, fin2, items, handler, hitems, decl_specs, ptr, ddecl, inner;
+      M_SOFT("finally");
+      if (!C('{')) { syntax_error(c2m_ctx, "expected '{' after finally"); return err_node; }
+      parse_ctx->catch_depth++; /* `throw;` is meaningful in the copy below */
+      fin = compound_stmt(c2m_ctx, no_err_p);
+      parse_ctx->catch_depth--;
+      if (fin == err_node) return err_node;
+      fin2 = copy_node(c2m_ctx, fin);
+      inner = new_pos_node2(c2m_ctx, N_BLOCK, tpos, new_node(c2m_ctx, N_LIST),
+                            new_node1(c2m_ctx, N_LIST, r));
+      hitems = new_node(c2m_ctx, N_LIST);
+      decl_specs = new_node1(c2m_ctx, N_LIST, build_id(c2m_ctx, "Exception", tpos));
+      ptr = new_pos_node1(c2m_ctx, N_POINTER, tpos, new_node(c2m_ctx, N_LIST));
+      ddecl = new_pos_node2(c2m_ctx, N_DECL, tpos, build_id(c2m_ctx, "__fin", tpos),
+                            new_node1(c2m_ctx, N_LIST, ptr));
+      op_append(c2m_ctx, hitems, build_spec_decl(c2m_ctx, tpos, decl_specs, ddecl, NULL, NULL, NULL));
+      op_append(c2m_ctx, hitems, fin2);
+      op_append(c2m_ctx, hitems, new_pos_node3(c2m_ctx, N_THROW, tpos, new_node(c2m_ctx, N_LIST),
+                                               new_node(c2m_ctx, N_IGNORE),
+                                               new_node(c2m_ctx, N_IGNORE)));
+      handler = new_pos_node2(c2m_ctx, N_BLOCK, tpos, new_node(c2m_ctx, N_LIST), hitems);
+      catch_list = new_node1(c2m_ctx, N_LIST,
+                             new_pos_node3(c2m_ctx, N_CATCH, tpos, build_id(c2m_ctx, "Exception", tpos),
+                                           build_id(c2m_ctx, "__fin", tpos), handler));
+      items = new_node(c2m_ctx, N_LIST);
+      op_append(c2m_ctx, items, new_pos_node2(c2m_ctx, N_DEFER, tpos, new_node(c2m_ctx, N_LIST), fin));
+      op_append(c2m_ctx, items, new_pos_node3(c2m_ctx, N_TRY, tpos, new_node(c2m_ctx, N_LIST),
+                                              inner, catch_list));
+      r = new_pos_node2(c2m_ctx, N_BLOCK, tpos, l, items);
+    } else if (NL_HEAD(catch_list->u.ops) == NULL) {
+      syntax_error(c2m_ctx, "expected 'catch' or 'finally' after try block");
+      return err_node;
+    } else {
+      NL_REMOVE(r->u.ops, NL_HEAD(r->u.ops)); /* labels belong on the try itself */
+      NL_PREPEND(r->u.ops, l);
+    }
   } else { /* expression-statement */
     if (C (';')) {
       r = new_node (c2m_ctx, N_IGNORE);
@@ -9306,6 +9372,7 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (node_t, parse_ctx->class_vslots, alloc, 16);
   VARR_CREATE (node_t, parse_ctx->curr_vmeths, alloc, 16);
   parse_ctx->curr_class_base = NULL;
+  parse_ctx->catch_depth = 0;
   VARR_CREATE (generic_crossref_t, generic_crossrefs, alloc, 4);
   VARR_CREATE (local_type_hoist_t, local_type_hoists, alloc, 4);
   VARR_CREATE (iface_t, interfaces, alloc, 4);
@@ -9361,13 +9428,39 @@ static const char *const exception_prelude =
   "enum { TypeKind_Basic = 1, TypeKind_Pointer = 2, TypeKind_Struct = 3, TypeKind_Class = 4,\n"
   "       TypeKind_Enum = 5, TypeKind_Array = 6, TypeKind_Function = 7, TypeKind_Union = 8,\n"
   "       TypeKind_Other = 9 };\n"
-  "typedef struct { unsigned int id; const char *msg; const char *file; int line;\n"
-  "                void *obj; TypeInfo *type; } Exception;\n"
-  "enum {\n"
-  "  AnyException = 0, NullException = 1, OutOfBoundsException = 2,\n"
-  "  ArithmeticException = 3, RuntimeException = 4, IOException = 5,\n"
-  "  ValueException = 6, TypeException = 7, KeyException = 8\n"
-  "};\n";
+  /* Exceptions (OOP 3d): everything thrown is an Exception.  `throw new
+     KeyException ("msg");`, `catch (KeyException e) { e.Message }`.  File
+     and Line are filled in at the throw site; Inner is owned (deleted with
+     the exception).  Runtime faults and errors raised by C code inside a
+     try become the built-in subclasses (cyexc.h ids 1..8). */
+  "class Exception {\n"
+  "  String Message; const char *File; int Line; Exception *Inner;\n"
+  "  Exception () { Message = \"\"; File = 0; Line = 0; Inner = 0; }\n"
+  "  Exception (String message) { Message = message; File = 0; Line = 0; Inner = 0; }\n"
+  "  Exception (String message, Exception *inner) {\n"
+  "    Message = message; File = 0; Line = 0; Inner = inner;\n"
+  "  }\n"
+  "  virtual String ToString () { return this.GetType ().Name + \": \" + Message; }\n"
+  "  ~Exception () { if (Inner != 0) delete Inner; }\n"
+  "};\n"
+  "class NullException : Exception { NullException () { } NullException (String m) : base (m) { }\n"
+  "  NullException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class OutOfBoundsException : Exception { OutOfBoundsException () { } OutOfBoundsException (String m) : base (m) { }\n"
+  "  OutOfBoundsException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class ArithmeticException : Exception { ArithmeticException () { } ArithmeticException (String m) : base (m) { }\n"
+  "  ArithmeticException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class RuntimeException : Exception { RuntimeException () { } RuntimeException (String m) : base (m) { }\n"
+  "  RuntimeException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class IOException : Exception { IOException () { } IOException (String m) : base (m) { }\n"
+  "  IOException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class ValueException : Exception { ValueException () { } ValueException (String m) : base (m) { }\n"
+  "  ValueException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class TypeException : Exception { TypeException () { } TypeException (String m) : base (m) { }\n"
+  "  TypeException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class KeyException : Exception { KeyException () { } KeyException (String m) : base (m) { }\n"
+  "  KeyException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class InvalidOperationException : Exception { InvalidOperationException () { } InvalidOperationException (String m) : base (m) { }\n"
+  "  InvalidOperationException (String m, Exception *inner) : base (m, inner) { } };\n";
 
 static void add_standard_includes (c2m_ctx_t c2m_ctx) {
   const char *str, *name;

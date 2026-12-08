@@ -217,7 +217,7 @@ class List<T> {
      * to deep Copy() on return of storage.  Prefer GetMut to mutate in place. */
     T Get(int index) {
         if (index < 0 || index >= this->length)
-            throw(OutOfBoundsException, "List.Get oob");
+            throw new OutOfBoundsException("List.Get oob");
         return *(this->data + index);
     }
 
@@ -227,24 +227,24 @@ class List<T> {
      * lower to GetMut and yield a true element lvalue (not a Get() copy). */
     T* GetMut(int index) __mirc_attribute__((da_ignore)) {
         if (index < 0 || index >= this->length)
-            throw(OutOfBoundsException, "List.GetMut oob");
+            throw new OutOfBoundsException("List.GetMut oob");
         return this->data + index;
     }
 
     T First() {
-        if (this->length == 0) throw(OutOfBoundsException, "First empty");
+        if (this->length == 0) throw new OutOfBoundsException("First empty");
         return *(this->data + 0);
     }
     T* FirstMut() __mirc_attribute__((da_ignore)) {
-        if (this->length == 0) throw(OutOfBoundsException, "FirstMut empty");
+        if (this->length == 0) throw new OutOfBoundsException("FirstMut empty");
         return this->data + 0;
     }
     T Last() {
-        if (this->length == 0) throw(OutOfBoundsException, "Last empty");
+        if (this->length == 0) throw new OutOfBoundsException("Last empty");
         return *(this->data + (this->length - 1));
     }
     T* LastMut() __mirc_attribute__((da_ignore)) {
-        if (this->length == 0) throw(OutOfBoundsException, "LastMut empty");
+        if (this->length == 0) throw new OutOfBoundsException("LastMut empty");
         return this->data + (this->length - 1);
     }
     T GetOr(int index, T fb) {
@@ -333,7 +333,7 @@ class List<T> {
 
     void Set(int index, T item) {
         if (index < 0 || index >= this->length)
-            throw(OutOfBoundsException, "Set oob");
+            throw new OutOfBoundsException("Set oob");
         if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
         *(this->data + index) = move item;
@@ -380,7 +380,7 @@ class List<T> {
 
     /* Remove and return the last element. Ownership transfers to the caller. */
     T Pop() {
-        if (this->length == 0) throw(OutOfBoundsException, "Pop empty");
+        if (this->length == 0) throw new OutOfBoundsException("Pop empty");
         this->length--;
         T item = move *(this->data + this->length);
         memset((void*)(this->data + this->length), 0, sizeof(T));
@@ -389,7 +389,7 @@ class List<T> {
 
     void RemoveAt(int index) {
         if (index < 0 || index >= this->length)
-            throw(OutOfBoundsException, "RemoveAt oob");
+            throw new OutOfBoundsException("RemoveAt oob");
         if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
         if (index < this->length - 1) {
@@ -771,11 +771,11 @@ class List<T> {
         return move r;
     }
     static List<T> Range(int start, int count) __mirc_attribute__((da_ignore)) {
-        if (count < 0) throw(OutOfBoundsException, "List.Range count < 0");
+        if (count < 0) throw new OutOfBoundsException("List.Range count < 0");
         const char* tn = nameof<T>();
         if (strcmp(tn, "int") != 0 && strcmp(tn, "short") != 0 && strcmp(tn, "long") != 0
                 && strcmp(tn, "unsigned") != 0 && strcmp(tn, "bool") != 0) {
-            throw(RuntimeException, "List.Range requires integral T");
+            throw new RuntimeException("List.Range requires integral T");
         }
         auto r = List<T>(count > 0 ? count : 4);
         for (int i = 0; i < count; i++) {
@@ -1060,20 +1060,20 @@ class ListView<T> {
 
     T Get(int index) {
         if (index < 0 || index >= this->length)
-            throw(OutOfBoundsException, "ListView.Get oob");
+            throw new OutOfBoundsException("ListView.Get oob");
         return *(this->data + index);
     }
     T* GetMut(int index) __mirc_attribute__((da_ignore)) {
         if (index < 0 || index >= this->length)
-            throw(OutOfBoundsException, "ListView.GetMut oob");
+            throw new OutOfBoundsException("ListView.GetMut oob");
         return this->data + index;
     }
     T First() {
-        if (this->length == 0) throw(OutOfBoundsException, "ListView.First empty");
+        if (this->length == 0) throw new OutOfBoundsException("ListView.First empty");
         return *(this->data + 0);
     }
     T Last() {
-        if (this->length == 0) throw(OutOfBoundsException, "ListView.Last empty");
+        if (this->length == 0) throw new OutOfBoundsException("ListView.Last empty");
         return *(this->data + (this->length - 1));
     }
 

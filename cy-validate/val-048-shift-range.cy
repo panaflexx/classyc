@@ -28,7 +28,7 @@ int main(void) {
         (void)r;
         check(0, "1a wide shift should throw");
     } catch (Exception e) {
-        check(e.msg != NULL && strstr(e.msg, "shift") != NULL,
+        check(e.Message != NULL && strstr(e.Message, "shift") != NULL,
               "1a wide shift throws (msg mentions shift)");
         caught++;
     }

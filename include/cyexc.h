@@ -82,12 +82,30 @@ struct cy_typeinfo {
 #define CY_EXC_MAX_DEPTH 256
 #endif
 
-/* Built-in exception class ids — mirror the prelude enum in classyc.c. */
+/* Runtime-internal ids of the built-in exception classes (OOP 3d).  ClassyC
+   code only sees the classes; C code (this file, generated guards, dict
+   binders) raises by id and the program's factory (__cy_exc_make,
+   synthesized by the compiler for programs with a try, and passed to
+   cy_exc_push) turns the id into an object of the matching class. */
 #define CY_EXC_ANY                0
 #define CY_EXC_NULL               1
 #define CY_EXC_OUT_OF_BOUNDS      2
 #define CY_EXC_ARITHMETIC         3
 #define CY_EXC_RUNTIME            4
+#define CY_EXC_IO                 5
+#define CY_EXC_VALUE              6
+#define CY_EXC_TYPE               7
+#define CY_EXC_KEY                8
+
+static const char *cy__exc_id_name (unsigned int id) {
+  static const char *const names[]
+    = {"Exception",        "NullException",  "OutOfBoundsException",
+       "ArithmeticException", "RuntimeException", "IOException",
+       "ValueException",   "TypeException",  "KeyException"};
+  return id < sizeof (names) / sizeof (names[0]) ? names[id] : "Exception";
+}
+
+typedef void *(*cy_exc_factory_t) (unsigned int id, const char *msg, const char *file, int line);
 
 /* Per-thread exception state: each OS thread gets its own try/catch frame
    stack and current-exception cell, so throws on one thread never disturb
@@ -98,6 +116,7 @@ static _Thread_local size_t         cy__exc_obj_marks[CY_EXC_MAX_DEPTH];
 static _Thread_local size_t         cy__exc_defer_marks[CY_EXC_MAX_DEPTH];
 static _Thread_local int            cy__exc_depth = 0;
 static _Thread_local cy_exception_t cy__exc_current = {0, 0, 0, 0, 0, 0, 0};
+static _Thread_local cy_exc_factory_t cy__exc_factory = NULL;
 
 /* Class exception objects owned by running catch handlers (innermost last).
    A handler takes the object on entry and frees it on exit; a try frame
@@ -182,8 +201,10 @@ C2M_EXC_API void cy_defer_release_to (size_t mark) {
   }
 }
 
-/* Push a new frame; return a pointer to its jmp_buf for the inline setjmp(). */
-C2M_EXC_API void *cy_exc_push (void) {
+/* Push a new frame; return a pointer to its jmp_buf for the inline setjmp().
+   FACTORY builds exception objects for throws raised by id (see above). */
+C2M_EXC_API void *cy_exc_push (void *factory) {
+  if (factory != NULL) cy__exc_factory = (cy_exc_factory_t) factory;
   if (cy__exc_depth >= CY_EXC_MAX_DEPTH) {
     fprintf (stderr, "cy_exc: try nesting too deep (> %d)\n", CY_EXC_MAX_DEPTH);
     abort ();
@@ -277,10 +298,9 @@ static void cy__exc_raise (void) {
   const char *msg = cy__exc_current.msg;
   const cy_typeinfo_t *t = (const cy_typeinfo_t *) cy__exc_current.type;
   if (cy__exc_depth > 0) longjmp (cy__exc_frames[cy__exc_depth - 1], 1);
-  if (t != NULL)
-    fprintf (stderr, "uncaught %s: %s", t->Name, msg ? msg : "(no message)");
-  else
-    fprintf (stderr, "uncaught exception %u: %s", cy__exc_current.id, msg ? msg : "(no message)");
+  fprintf (stderr, "Unhandled %s: %s",
+           t != NULL ? t->Name : cy__exc_id_name (cy__exc_current.id),
+           msg ? msg : "(no message)");
   if (cy__exc_current.file != NULL)
     fprintf (stderr, " at %s:%d", cy__exc_current.file, cy__exc_current.line);
   fprintf (stderr, "\n");
@@ -294,6 +314,25 @@ static void cy__exc_raise (void) {
 /* Re-raise the current exception unchanged (no catch clause matched). */
 C2M_EXC_API void cy_exc_rethrow (void) { cy__exc_raise (); }
 
+/* `throw;` inside a catch handler: raise the handler's exception object
+   again.  Ownership moves back from the handler to the in-flight exception
+   (the frame pop that releases handlers skips the in-flight object). */
+C2M_EXC_API void cy_exc_rethrow_handler (void) {
+  if (cy__exc_handler_len > 0) {
+    cy__exc_handler_entry *h = &cy__exc_handlers[cy__exc_handler_len - 1];
+    if (h->obj != NULL) {
+      const cy_typeinfo_t *t = *(const cy_typeinfo_t *const *) h->obj; /* header */
+      cy__exc_current.id = CY_EXC_OBJECT;
+      cy__exc_current.obj = h->obj;
+      cy__exc_current.type = t;
+      cy__exc_current.free_fn = h->free_fn;
+      h->obj = NULL; /* the handler no longer owns it */
+      h->free_fn = NULL;
+    }
+  }
+  cy__exc_raise ();
+}
+
 /* Throw class exception OBJ (TypeInfo TYPE, deleted by FREE_FN once handled).
    The message shown if it goes uncaught is its `msg` or `Message` field when
    that is a String / char*. */
@@ -304,10 +343,26 @@ C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) 
   if (obj != NULL && t != NULL)
     for (int i = 0; i < t->NFields; i++) {
       const cy_fieldinfo_t *f = &t->Fields[i];
-      if ((strcmp (f->Name, "msg") == 0 || strcmp (f->Name, "Message") == 0) && f->Type != NULL
-          && (strcmp (f->Type->Name, "String") == 0 || strcmp (f->Type->Name, "char*") == 0)) {
-        msg = *(const char **) ((char *) obj + f->Offset);
-        break;
+      char *p = (char *) obj + f->Offset;
+      if (strcmp (f->Name, "Message") == 0) {
+        msg = *(const char **) p;
+      } else if (strcmp (f->Name, "File") == 0) { /* const char *: throw site */
+        if (*(const char **) p == NULL) *(const char **) p = file;
+        else file = *(const char **) p;
+      } else if (strcmp (f->Name, "Line") == 0) {
+        if (*(int *) p == 0) *(int *) p = line;
+        else line = *(int *) p;
+      } else if (strcmp (f->Name, "Inner") == 0) {
+        /* `throw new E (msg, e)` from a handler: the new object now owns the
+           handled one through Inner (~Exception deletes it), so no handler
+           may release it.  Inner sits at the same offset in every class
+           derived from Exception. */
+        for (void *in = *(void **) p; in != NULL; in = *(void **) ((char *) in + f->Offset))
+          for (size_t h = 0; h < cy__exc_handler_len; h++)
+            if (cy__exc_handlers[h].obj == in) {
+              cy__exc_handlers[h].obj = NULL;
+              cy__exc_handlers[h].free_fn = NULL;
+            }
       }
     }
   if (cy__exc_current.obj != NULL && cy__exc_current.obj != obj && cy__exc_current.free_fn != NULL)
@@ -329,6 +384,14 @@ C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) 
 }
 
 C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *file, int line) {
+  /* Inside a try: raise an object of the built-in class for ID. */
+  if (cy__exc_depth > 0 && cy__exc_factory != NULL) {
+    void *obj = cy__exc_factory (id, msg, file, line);
+    if (obj != NULL) {
+      const cy_typeinfo_t *t = *(const cy_typeinfo_t *const *) obj; /* header */
+      cy_exc_throw_obj (obj, t, (void (*) (void *)) t->Free, file, line);
+    }
+  }
   if (cy__exc_current.obj != NULL && cy__exc_current.free_fn != NULL)
     cy__exc_current.free_fn (cy__exc_current.obj); /* replaced before any handler took it */
   cy__exc_current.id = id;
@@ -339,7 +402,7 @@ C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *fil
   cy__exc_current.type = NULL;
   cy__exc_current.free_fn = NULL;
   if (cy__exc_depth > 0) longjmp (cy__exc_frames[cy__exc_depth - 1], 1);
-  fprintf (stderr, "uncaught exception %u: %s", id, msg ? msg : "(no message)");
+  fprintf (stderr, "Unhandled %s: %s", cy__exc_id_name (id), msg ? msg : "(no message)");
   if (file != NULL) fprintf (stderr, " at %s:%d", file, line);
   fprintf (stderr, "\n");
 #if defined(CY_EXC_ABORT) && CY_EXC_ABORT

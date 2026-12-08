@@ -60,7 +60,7 @@ int main() {
         (void) u2;
     } catch (KeyException e) {
         caught_key = 1;
-        caught_msg = e.msg;
+        caught_msg = e.Message + "";   /* copy: the handler deletes e (and its Message) */
     }
     check(caught_key == 1,                              "strict: missing field throws KeyException");
     check(strstr((char*)caught_msg, "missing field") != NULL,

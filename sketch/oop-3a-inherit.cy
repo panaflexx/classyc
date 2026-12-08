@@ -36,8 +36,8 @@ class Square : Rect {
 class Counter { int n; Counter() { n = 41; } void Inc() { n++; } };
 class Tally : Counter { int extra; };                 /* implicit ctor chains Counter() */
 
-class AppError { String msg; AppError(String m) { msg = m; } };
-class ParseError : AppError { int line; ParseError(String m, int l) : base(m) { line = l; } };
+class AppError : Exception { AppError(String m) : base(m) { } };
+class ParseError : AppError { int Col; ParseError(String m, int c) : base(m) { Col = c; } };
 
 int fails = 0;
 void check(int ok, const char *m) { printf("  %s  %s\n", ok ? "PASS" : "FAIL", m); if (!ok) fails++; }
@@ -71,7 +71,7 @@ int main() {
 
     int caught = 0;
     try { throw new ParseError("bad", 3); }
-    catch (AppError e) { caught = strcmp(e.msg, "bad") == 0 ? 1 : -1; }
+    catch (AppError e) { caught = strcmp(e.Message, "bad") == 0 ? 1 : -1; }
     check(caught == 1, "catch (Base e) catches a derived exception");
 
     printf("%s\n", fails ? "FAILED" : "ALL PASSED");

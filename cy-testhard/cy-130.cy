@@ -73,7 +73,7 @@ int main() {
         auto badTask = any<Task>((Task*)NULL);
         badTask->execute();
     } catch (NullException e) {
-        printf("Caught null task: %s\n", e.msg);
+        printf("Caught null task: %s\n", e.Message);
     }
 
     return 0;

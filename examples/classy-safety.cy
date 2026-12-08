@@ -15,8 +15,8 @@
 
 /* ── helpers ────────────────────────────────────────────────────────────── */
 
-void caught(const char *what, Exception e) {
-    printf("  CAUGHT %s: id=%u msg=\"%s\"\n", what, e.id, e.msg);
+void caught(const char *what, Exception *e) {
+    printf("  CAUGHT %s: type=%s msg=\"%s\"\n", what, e.GetType().Name, e.Message);
 }
 
 /* ── 1. null pointer dereference (*ptr) ─────────────────────────────────── */

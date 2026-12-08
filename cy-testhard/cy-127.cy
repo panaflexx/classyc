@@ -33,7 +33,7 @@ int main() {
         success = 1;
     } catch (Exception e) {
         c2->query("ROLLBACK");
-        printf("error: %s\n", e.msg);
+        printf("error: %s\n", e.Message);
     }
     c2->close();
     printf("success: %d\n", success);

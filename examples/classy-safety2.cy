@@ -15,8 +15,8 @@
 #include <stdio.h>
 
 /* ── shared helper ────────────────────────────────────────────────────── */
-void caught(const char *what, Exception e) {
-    printf("  CAUGHT %s: id=%u msg=\"%s\"\n", what, e.id, e.msg);
+void caught(const char *what, Exception *e) {
+    printf("  CAUGHT %s: type=%s msg=\"%s\"\n", what, e.GetType().Name, e.Message);
 }
 
 /* ── a simple class used throughout ──────────────────────────────────── */

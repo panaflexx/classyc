@@ -37,7 +37,7 @@ class Point {
 int returns_from_try(int x) {
     try {
         if (x > 0) return 42;   /* non-local exit out of try body */
-        throw(RuntimeException, "neg");
+        throw new RuntimeException("neg");
     } catch (Exception e) {
         return -1;
     }
@@ -68,7 +68,7 @@ int main() {
         try {
             v = 222;
             p = "after";
-            throw(RuntimeException, "x");
+            throw new RuntimeException("x");
         } catch (Exception e) {
             check(v == 222, "GAP2: local modified in try survives into catch");
             check(strcmp(p, "after") == 0, "GAP2: pointer modified in try survives into catch");
@@ -80,7 +80,7 @@ int main() {
     check(returns_from_try(1) == 42, "GAP3: return out of try returns correct value");
     {
         int caught = 0;
-        try { throw(RuntimeException, "after returned-out-of try"); }
+        try { throw new RuntimeException("after returned-out-of try"); }
         catch (Exception e) { caught = 1; }
         check(caught == 1, "GAP3: later throw caught (no longjmp into dead frame)");
     }

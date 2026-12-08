@@ -21,7 +21,7 @@ int main() {
         int v = m->Get("missing");
         printf("ERROR: Get survived (bad)\n");
     } catch (e) {
-        printf("CAUGHT Get KeyException: %s\n", e.msg);
+        printf("CAUGHT Get KeyException: %s\n", e.Message);
     }
 
     /* Option 2: TryGet fast bool path */

@@ -13,7 +13,7 @@ void riskyOperation(int fail) {
     defer delete new Resource("deferred1");
 
     if (fail) {
-        throw(RuntimeException, "operation failed");
+        throw new RuntimeException("operation failed");
     }
 
     Resource r2("resource2");
@@ -28,14 +28,14 @@ int main() {
     try {
         riskyOperation(0);
     } catch (Exception e) {
-        printf("caught: %s\n", e.msg);
+        printf("caught: %s\n", e.Message);
     }
 
     printf("\n=== Failure case ===\n");
     try {
         riskyOperation(1);
     } catch (Exception e) {
-        printf("caught: %s\n", e.msg);
+        printf("caught: %s\n", e.Message);
     }
 
     printf("\n=== Nested try with defer ===\n");
@@ -43,13 +43,13 @@ int main() {
         defer printf("outer defer\n");
         try {
             defer printf("inner defer\n");
-            throw(RuntimeException, "inner throw");
+            throw new RuntimeException("inner throw");
         } catch (RuntimeException e) {
-            printf("caught inner: %s\n", e.msg);
+            printf("caught inner: %s\n", e.Message);
         }
         printf("after inner catch\n");
     } catch (Exception e) {
-        printf("caught outer: %s\n", e.msg);
+        printf("caught outer: %s\n", e.Message);
     }
 
     return 0;

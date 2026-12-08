@@ -344,7 +344,7 @@ int main() {
             db->execute("INSRT INTO customers VALUES (1)");   // typo
         } catch (SqliteError e) {
             caught = 1;
-            printf("  caught SqliteError: %s\n", e.msg);
+            printf("  caught SqliteError: %s\n", e.Message);
         }
         check(caught == 1, "13a SqliteError on malformed SQL (execute)");
 
@@ -354,7 +354,7 @@ int main() {
             if (bad) delete bad;
         } catch (SqliteError e) {
             caught = 1;
-            printf("  caught SqliteError: %s\n", e.msg);
+            printf("  caught SqliteError: %s\n", e.Message);
         }
         check(caught == 1, "13b SqliteError on missing table (query)");
 
@@ -365,7 +365,7 @@ int main() {
             /* row id=1 already exists -> PRIMARY KEY conflict */
         } catch (SqliteError e) {
             caught = 1;
-            printf("  caught SqliteError: %s\n", e.msg);
+            printf("  caught SqliteError: %s\n", e.Message);
         }
         check(caught == 1, "13c SqliteError on PK conflict (bound execute)");
     }

@@ -64,9 +64,8 @@ class Bird : Animal {
 class Res { virtual ~Res() { note("~Res"); } };
 class File : Res { int fd; ~File() { note("~File"); } };
 
-class AppError {
-    String msg;
-    AppError(String m) { msg = m; }
+class AppError : Exception {
+    AppError(String m) : base(m) { }
     virtual int Code() { return 1; }
 };
 class IoError : AppError {

@@ -454,22 +454,37 @@ try {
     int *p = 0;
     int v = *p;
 } catch (NullException e) {
-    printf ("caught: %s\n", e.msg);
+    printf ("caught: %s\n", e.Message);
 }
 
-throw (OutOfBoundsException, "bad index");
+throw new OutOfBoundsException ("bad index");
 ```
 
-Built-in (no include): `Exception`, `NullException`,
-`OutOfBoundsException`, `ArithmeticException`, `RuntimeException`,
-`KeyException` (8), `TypeException` (7). User IDs start at 100:
+Exceptions are objects. The built-in classes (no include) all derive
+from `Exception`: `NullException`, `OutOfBoundsException`,
+`ArithmeticException`, `RuntimeException`, `IOException`,
+`ValueException`, `TypeException`, `KeyException`,
+`InvalidOperationException`. `Exception` has `Message`, `File`, `Line`
+(the throw site, filled in by `throw`), `Inner`, and a virtual
+`ToString ()`. Your own exceptions derive from it:
 
 ```c
-enum { MyKeyError = 100 };
-throw (MyKeyError, "key missing");
+class ConfigError : Exception {
+    String Key;
+    ConfigError (String key, Exception *inner) : base ("bad config", inner) { Key = key; }
+};
+
+try { load (); }
+catch (KeyException e) { ... }          // e is KeyException*; first match wins
+catch (Exception e)    { printf ("%s\n", e.ToString ()); }
+finally                { cleanup (); }
 ```
 
-Uncaught exceptions print and **`exit(1)`**. `CY_EXC_ABORT=1` if you
+The handler owns the caught object and deletes it when the handler
+exits (copy `e.Message` if you need it afterwards). `throw;` rethrows
+it; `throw e;` too. Storing it as another exception's `Inner` hands it
+over. Uncaught exceptions print `Unhandled KeyException: msg at
+file:line` and **`exit(1)`**. `CY_EXC_ABORT=1` if you
 want a core. `-fno-exceptions` turns the whole mechanism off.
 
 ---

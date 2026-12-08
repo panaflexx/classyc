@@ -1,6 +1,6 @@
 /* classy-exceptions.cy — try / catch / throw exercise.
  *
- * throw(id, msg)        : id is an integer exception class, msg a string.
+ * throw new id(msg)        : id is an integer exception class, msg a string.
  * catch(Class var)      : runs when the thrown id matches Class.
  * catch(Exception var)  : base / catch-all clause (also `catch(var)`).
  *
@@ -15,15 +15,15 @@
 
 /* A helper that throws across a call boundary (caught by its caller). */
 void risky(int code) {
-    if (code == 1) throw(NullException, "null pointer encountered");
-    if (code == 2) throw(OutOfBoundsException, "index out of range");
-    if (code == 3) throw(RuntimeException, "generic runtime failure");
+    if (code == 1) throw new NullException("null pointer encountered");
+    if (code == 2) throw new OutOfBoundsException("index out of range");
+    if (code == 3) throw new RuntimeException("generic runtime failure");
     printf("    risky(%d): completed normally\n", code);
 }
 
 /* Deep throw helpers: throw originates two call frames below the try. */
 void deepest() {
-    throw(RuntimeException, "deep throw from two levels down");
+    throw new RuntimeException("deep throw from two levels down");
 }
 
 void middle() {
@@ -36,7 +36,7 @@ void deep_risky() {
 
 /* Three more frames (four total below try). */
 void deeper3() {
-    throw(RuntimeException, "four frames deep");
+    throw new RuntimeException("four frames deep");
 }
 
 void level2() {
@@ -53,7 +53,7 @@ void super_deep() {
 
 /* Three-class deep throw: try in main, throw originates in ctor of C. */
 class C {
-    C() { throw(RuntimeException, "thrown from C ctor (three classes deep)"); }
+    C() { throw new RuntimeException("thrown from C ctor (three classes deep)"); }
 };
 
 class B {
@@ -71,9 +71,9 @@ int main() {
     printf("[1] basic throw/catch\n");
     try {
         printf("    in try, throwing...\n");
-        throw(NullException, "boom");
+        throw new NullException("boom");
     } catch (NullException e) {
-        printf("    caught: id=%u msg=\"%s\"\n", e.id, e.msg);
+        printf("    caught: type=%s msg=\"%s\"\n", e.GetType().Name, e.Message);
     }
 
     /* 2. Typed multi-catch: the matching clause is selected by id. */
@@ -82,11 +82,11 @@ int main() {
         try {
             risky(i);
         } catch (NullException e) {
-            printf("    [%d] NullException: %s\n", i, e.msg);
+            printf("    [%d] NullException: %s\n", i, e.Message);
         } catch (OutOfBoundsException e) {
-            printf("    [%d] OutOfBoundsException: %s\n", i, e.msg);
+            printf("    [%d] OutOfBoundsException: %s\n", i, e.Message);
         } catch (Exception e) {
-            printf("    [%d] other (id=%u): %s\n", i, e.id, e.msg);
+            printf("    [%d] other (type=%s): %s\n", i, e.GetType().Name, e.Message);
         }
     }
 
@@ -94,12 +94,12 @@ int main() {
     printf("\n[3] propagation through nested try\n");
     try {
         try {
-            throw(RuntimeException, "from inner");
+            throw new RuntimeException("from inner");
         } catch (NullException e) {
             printf("    WRONG: inner should not match\n");
         }
     } catch (Exception e) {
-        printf("    outer caught propagated: id=%u msg=\"%s\"\n", e.id, e.msg);
+        printf("    outer caught propagated: type=%s msg=\"%s\"\n", e.GetType().Name, e.Message);
     }
 
     /* 4. Body completes normally -> handler is skipped. */
@@ -115,7 +115,7 @@ int main() {
     	try {
     	    deep_risky();
     	} catch (Exception e) {
-    	    printf("    caught deep throw: id=%u msg=\"%s\"\n", e.id, e.msg);
+    	    printf("    caught deep throw: type=%s msg=\"%s\"\n", e.GetType().Name, e.Message);
     	}
 
 	/* 6. Even deeper: four frames below the try. */
@@ -123,7 +123,7 @@ int main() {
 	try {
 	    super_deep();
 	} catch (Exception e) {
-	    printf("    caught four-deep: id=%u msg=\"%s\"\n", e.id, e.msg);
+	    printf("    caught four-deep: type=%s msg=\"%s\"\n", e.GetType().Name, e.Message);
 	}
 
 	/* 7. Three classes deep: throw in ctor of C, caught in main. */
@@ -131,7 +131,7 @@ int main() {
 	try {
 	    new A();
 	} catch (Exception e) {
-	    printf("    caught from C ctor: id=%u msg=\"%s\"\n", e.id, e.msg);
+	    printf("    caught from C ctor: type=%s msg=\"%s\"\n", e.GetType().Name, e.Message);
 	}
 
 	printf("\n=== done ===\n");

@@ -30,7 +30,7 @@ class Fish : Animal { int fins; };
 class Point { int x, y; };
 class Named { String GetType() { return "mine"; } };
 
-class AppError { String msg; AppError(String m) { msg = m; } virtual int Code() { return 1; } };
+class AppError : Exception { AppError(String m) : base(m) { } virtual int Code() { return 1; } };
 class IoError : AppError { int fd; IoError(int fd) : base("io") { this.fd = fd; } };
 
 int fails = 0;
