@@ -8808,6 +8808,55 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
     }                                                     \
   } while (0)
 
+  /* Once per program: the closure-environment runtime (OOP 4b).  An
+     environment is one position-independent block whose first word is its
+     size, so cloning is calloc + copy, freeing is free, and equality is a
+     byte compare.  New environments are tracked by the String arena: they
+     live as long as a String built in the same place would. */
+  {
+    int have_rt = FALSE;
+    for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++)
+      if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, "__func_rt") == 0)
+        have_rt = TRUE;
+    if (!have_rt) {
+      generic_spec_t gs;
+      memset (&gs, 0, sizeof (gs));
+      gs.orig_name = "Func";
+      gs.spec_name = "__func_rt";
+      VARR_PUSH (generic_spec_t, generic_specs, gs);
+      SB_PUTS ("void *calloc (unsigned long __n, unsigned long __s);\n"
+               "void free (void *__p);\n"
+               /* String, so gen's scope release keeps the block it returns */
+               "static String __func_env_new (long __n) {\n"
+               "  return String.attach ((char *) calloc (1, __n)); }\n"
+               "static void __func_env_copy (char *__d, const char *__s, long __n) {\n"
+               "  for (long __i = 0; __i < __n; __i++) __d[__i] = __s[__i]; }\n"
+               "static long __func_env_size (void *__e) { return __e == 0 ? 0 : *(long *) __e; }\n"
+               "static void *__func_env_clone (void *__e) {\n"
+               "  void *__c; if (__e == 0) return 0;\n"
+               "  __c = calloc (1, *(long *) __e);\n"
+               "  __func_env_copy ((char *) __c, (const char *) __e, *(long *) __e); return __c; }\n"
+               "static void __func_env_free (void *__e) { if (__e != 0) free (__e); }\n"
+               "static int __func_env_eq (void *__a, void *__b) {\n"
+               "  long __n; if (__a == __b) return 1; if (__a == 0 || __b == 0) return 0;\n"
+               "  __n = *(long *) __a; if (__n != *(long *) __b) return 0;\n"
+               "  for (long __i = 0; __i < __n; __i++)\n"
+               "    if (((const char *) __a)[__i] != ((const char *) __b)[__i]) return 0;\n"
+               "  return 1; }\n"
+               "static void __func_str_put (char *__d, const char *__s) {\n"
+               "  long __i = 0; while ((__d[__i] = __s[__i]) != 0) __i++; }\n"
+               "static long __func_str_size (const char *__s) {\n"
+               "  long __n = 0; if (__s == 0) return 0; while (__s[__n] != 0) __n++;\n"
+               "  return (__n + 8) & ~7L; }\n"
+               "static void __func_adopt (void *__f) {\n"
+               "  void **__p = (void **) __f;\n"
+               "  if (__p[2] != 0) { __p[2] = __func_env_clone (__p[2]); __p[1] = __p[2]; } }\n"
+               "static void __func_drop (void *__f) {\n"
+               "  void **__p = (void **) __f;\n"
+               "  __func_env_free (__p[2]); __p[0] = 0; __p[1] = 0; __p[2] = 0; }\n");
+    }
+  }
+
   /* class __Func_<sig> */
   SB_PUTS ("class ");
   SB_PUTS (cname);
@@ -8851,6 +8900,26 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
   SB_PUTS (" __f; __f.__fn = __p != 0 ? __fthunk_fp_");
   SB_PUTS (mangled);
   SB_PUTS (" : 0; __f.__target = __p; return __f; }\n");
+  /* Store into an owner (field, global): it takes a private clone of the
+     environment and frees the one it held. */
+  SB_PUTS ("static void __func_store_");
+  SB_PUTS (mangled);
+  SB_PUTS (" (");
+  SB_PUTS (cname);
+  SB_PUTS (" *__d, ");
+  SB_PUTS (cname);
+  SB_PUTS (" __v) { void *__old = __d->__env; __d->__fn = __v.__fn;\n"
+           "  if (__v.__env != 0) { __d->__env = __func_env_clone (__v.__env); __d->__target = __d->__env; }\n"
+           "  else { __d->__env = 0; __d->__target = __v.__target; }\n"
+           "  __func_env_free (__old); }\n");
+  /* A private clone, for a field initialized in place. */
+  SB_PUTS ("static ");
+  SB_PUTS (cname);
+  SB_PUTS (" __func_own_");
+  SB_PUTS (mangled);
+  SB_PUTS (" (");
+  SB_PUTS (cname);
+  SB_PUTS (" __v) { __func_adopt (&__v); return __v; }\n");
   SB_PUTS (";\n"); /* spare lookahead */
   VARR_PUSH (char, sb, '\0');
 #undef SB_ARGS

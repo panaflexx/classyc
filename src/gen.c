@@ -4400,6 +4400,20 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
              MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) md->offset, base.mir_op.u.reg, 0, 1));
       darg = fld.mir_op;
       gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+    } else if (func_class_type_p (mt)) {
+      /* Func field (OOP 4b): it owns a private environment clone (or NULL);
+         c2m_str_drop is a NULL-safe free. */
+      node_t em = find_class_field_member (c2m_ctx, mt->u.tag_type, "__env");
+      if (em != NULL && em->attr != NULL) {
+        op_t env = get_new_temp (c2m_ctx, MIR_T_I64);
+        MIR_op_t darg;
+        emit2 (c2m_ctx, MIR_MOV, env.mir_op,
+               MIR_new_mem_op (ctx, MIR_T_I64,
+                               (MIR_disp_t) (md->offset + ((decl_t) em->attr)->offset),
+                               base.mir_op.u.reg, 0, 1));
+        darg = env.mir_op;
+        gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+      }
     } else if (mt->mode == TM_CLASS) {
       /* Nested by-value class field: recurse with its address (base+offset). */
       op_t nested = get_new_temp (c2m_ctx, MIR_T_I64);
@@ -4463,6 +4477,21 @@ static void gen_str_release_to (c2m_ctx_t c2m_ctx, MIR_op_t mark) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   string_ensure_imports (c2m_ctx);
   gen_rt_call_void (c2m_ctx, str_release_to_proto, str_release_to_item, 1, &mark);
+}
+
+/* Load the closure environment (__env) of the Func value in memory at
+   FVAL into a register (OOP 4b).  FALSE when FVAL is not in memory. */
+static int gen_func_env_of (c2m_ctx_t c2m_ctx, struct type *ft, op_t fval, op_t *res) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  node_t mem = find_class_field_member (c2m_ctx, ft->u.tag_type, "__env");
+  op_t addr;
+  if (mem == NULL || mem->attr == NULL || fval.mir_op.mode != MIR_OP_MEM) return FALSE;
+  addr = mem_to_address (c2m_ctx, fval, TRUE);
+  *res = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit2 (c2m_ctx, MIR_MOV, res->mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) mem->attr)->offset,
+                         addr.mir_op.u.reg, 0, 1));
+  return TRUE;
 }
 
 /* c2m_str_release_keeping(mark, keep) : free everything since the mark except
@@ -4562,6 +4591,13 @@ static int subtree_allocates_string_p (node_t n) {
     struct expr *ce = (struct expr *) n->attr;
     if (ce != NULL && builtin_string_type_p (ce->type)) return TRUE;
     node_t f = NL_HEAD (n->u.ops);
+    /* A Func result may carry a fresh closure environment, tracked by the
+       same arena (OOP 4b); conversions and method binders never do. */
+    if (ce != NULL && func_class_type_p (ce->type)
+        && !(f != NULL && f->code == N_ID
+             && (strncmp (f->u.s.s, "__func_from_fp_", 15) == 0
+                 || strncmp (f->u.s.s, "__func_bind_", 12) == 0)))
+      return TRUE;
     if (f != NULL && (f->code == N_FIELD || f->code == N_DEREF_FIELD)) {
       node_t obj = NL_HEAD (f->u.ops);
       node_t m = obj == NULL ? NULL : NL_NEXT (obj);
@@ -4639,6 +4675,7 @@ static int subtree_assigns_tracked_id_p (node_t n) {
     if (lhs != NULL && lhs->code == N_ID) {
       struct expr *le = (struct expr *) lhs->attr;
       if (le != NULL && builtin_string_type_p (le->type)) return TRUE;
+      if (le != NULL && func_class_type_p (le->type)) return TRUE; /* OOP 4b */
     }
   }
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
@@ -10926,8 +10963,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     /* Reclaim this scope's Strings before returning; protect a returned String
        so it survives into the caller's scope (no use-after-free). */
     if (str_scope_active) {
+      op_t fenv;
       if (builtin_string_type_p (ret_type))
         gen_str_release_keeping (c2m_ctx, str_scope_mark.mir_op, val.mir_op);
+      else if (func_class_type_p (ret_type)
+               && gen_func_env_of (c2m_ctx, ret_type,
+                                   val.mir_op.mode == MIR_OP_MEM ? val : var, &fenv))
+        /* A returned Func keeps its closure environment (OOP 4b). */
+        gen_str_release_keeping (c2m_ctx, str_scope_mark.mir_op, fenv.mir_op);
       else
         gen_str_release_to (c2m_ctx, str_scope_mark.mir_op);
     }

@@ -148,6 +148,7 @@ class List<T> {
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
         this->_owns_ptrs = 0;
         *(this->data + 0) = move firstItem;
+        __adopt(*(this->data + 0));
         this->length   = 1;
     }
 
@@ -166,6 +167,7 @@ class List<T> {
         this->_owns_ptrs = 0;
         for (int i = 0; i < n; i++) {
             *(this->data + i) = move *(items + i);
+            __adopt(*(this->data + i));
             this->length++;
         }
     }
@@ -337,6 +339,7 @@ class List<T> {
         if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
         *(this->data + index) = move item;
+        __adopt(*(this->data + index));
     }
 
     /* Append to end. Grows capacity as needed.
@@ -347,6 +350,7 @@ class List<T> {
         if (this->length >= this->capacity)
             this->EnsureCapacity(this->length + 1);
         *(this->data + this->length) = move item;
+        __adopt(*(this->data + this->length));
         this->length++;
     }
 
@@ -360,6 +364,7 @@ class List<T> {
     }
     void UnsafeAdd(T item) {
         *(this->data + this->length) = move item;
+        __adopt(*(this->data + this->length));
         this->length++;
     }
 #endif
@@ -375,6 +380,7 @@ class List<T> {
             memset((void*)(this->data + index), 0, sizeof(T));
         }
         *(this->data + index) = move item;
+        __adopt(*(this->data + index));
         this->length++;
     }
 

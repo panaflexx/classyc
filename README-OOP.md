@@ -229,12 +229,18 @@ equal to 0, and calling it throws `NullException`.
 Captures are by value, taken when the lambda is created (assigning to a
 captured variable inside it is an error). Strings are copied, Funcs are
 cloned, class pointers are copied but not owned, and capturing a by-value
-object whose class has a destructor is an error. Methods capture `this`,
-which must outlive the closure. The environment is a compiler-generated
-class derived from a prelude `Closure` (virtual `Clone` and destructor);
-it follows String lifetime rules: a local Func is freed when its function
-returns, a returned one passes to the caller, and storing one in a field,
-collection or Event clones it, the owner freeing the clone.
+object whose class has a destructor is an error. Methods capture `this`
+(also when a lambda names a member bare), which must outlive the closure.
+
+The environment is one position-independent block: its size, then the
+captured values, with captured Strings and captured Funcs' environments
+copied in after the slots and referred to by offset. So cloning is
+`calloc` + copy, freeing is one `free`, and `-=` compares bytes. It
+follows String lifetime rules: a new environment is tracked by the
+String arena, so a local Func is freed when its function (or loop
+iteration) ends and a returned one passes to the caller; storing one in a
+class field, global, `List` / `Map` element (or Event) stores a private
+clone, freed by the owner (destructor, `__destroy`, reassignment).
 
 `Event<void(...)>`: `+=` adds a handler, `-=` removes the most recent
 handler with the same function and the same captured values, `Clear ()`,
@@ -464,7 +470,17 @@ Each stage stands on its own and leaves existing programs working.
         empty call throws `NullException`. Errors: signature mismatch
         (function, method, lambda arity), non-function values, Funcs of
         another signature. Tests: `sketch/oop-4a-func*.cy`.
-  - [ ] **4b. Capturing lambdas.** Environments, clone on store, frees.
+  - [x] **4b. Capturing lambdas.** A capturing lambda stored in a Func
+        becomes a closure: per lambda an environment struct, a function
+        reading the captures as locals, and a creator. Scalars, pointers,
+        Strings, Funcs and `this` (explicit, or implied by a bare member
+        name in a method) are captured; errors for assigning a capture and
+        for capturing a destructor-bearing value, an array or a function
+        pointer. Lifetimes as above: the arena keeps a returned Func's
+        environment; class fields and globals store through
+        `__func_store_<sig>`; collections call `__adopt` / `__destroy`.
+        Lambdas in method bodies now work (they were rejected before).
+        Tests: `sketch/oop-4b-closures*.cy`, `cy-validate/val-064-closures.cy`.
   - [ ] **4c. Events.** `Event<void(...)>`.
 - [ ] **5. Polish.** Devirtualization, properties, generic constraints
       (`where T : I`), `[[reflect]]` method tables and `Invoke`.

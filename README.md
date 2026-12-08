@@ -39,7 +39,8 @@ sketch.
 - **`List<T>` / `Map<K,V>` / `Set<T>`** as stack values. Pipelines
   return values. Prefer that over `new` / `delete` for locals.
 - **Lambdas** that stay C-shaped: a non-capturing `=>` is a function
-  pointer; a capturing one is inlined only as a collection callback.
+  pointer; a capturing one is inlined as a collection callback, or
+  becomes a closure when stored in a `Func<R(A...)>`.
 - **Exceptions and safety traps on by default** (null, divide-by-zero,
   OOB). Opt out with `-fno-exceptions`.
 - **JIT and AOT** on the same front end. An LSP (`bin/classyc-lsp`)
@@ -336,7 +337,8 @@ Going the other way: `ToArray`, `CopyTo`, `ToJsonArray` / `ToJson`,
 | Form | What it becomes | Where |
 |------|-----------------|--------|
 | Non-capturing | a `static` function, thin `T(*)(…)` | anywhere a function pointer is legal |
-| Capturing | open-coded at the **call site** | **direct** argument of a listed HOF only |
+| Capturing | open-coded at the **call site** | **direct** argument of a listed HOF |
+| Capturing | a closure (function + environment) | stored in a `Func<R(A...)>` |
 
 ```c
 int is_even (int x) { return (x & 1) == 0; }
@@ -349,7 +351,8 @@ auto big = nums.Where ((int x) => x > thr);      // captures thr
 int flip = -1;
 nums.Sort ((int a, int b) => flip * (a - b));
 
-auto pred = (int x) => x > thr;   // error — not a HOF argument
+auto pred = (int x) => x > thr;   // error — not a HOF argument or a Func
+Func<int(int)> above = x => x > thr; // a closure: thr is copied in
 ```
 
 HOFs that accept a capturing literal today:
@@ -359,9 +362,36 @@ HOFs that accept a capturing literal today:
 - `Map`: `Where` / `ForEach` / `Any` / `All`
 - `Set`: `Filter` / `ForEach` / `Any` / `All`
 
-No `[=]` / `[&]`, no stored capturing callbacks. That last one needs
-fat closures; collection pipelines do not. Design:
-[`DOC/LAMBDA-CAPTURE.md`](DOC/LAMBDA-CAPTURE.md).
+No `[=]` / `[&]`: captures are always by value.
+
+### Func values
+
+`Func<R(A...)>` holds any function of that signature: a named function, a
+function pointer, a lambda (untyped parameters take the Func's types), a
+bound method (`obj.M`; virtual methods dispatch), or a capturing lambda.
+
+```c
+typedef Func<int(int)> IntOp;
+IntOp adder (int k) { return x => x + k; }   // a closure, returned
+
+IntOp f = add1;              // named function
+IntOp g = adder (3);         // g (1) == 4
+IntOp m = counter.Add;       // bound method
+Func<void(String)> log;      // empty: log == 0; calling it throws NullException
+f (2); f.Invoke (2);
+```
+
+Captures are copies made when the lambda is created; assigning to one
+inside the lambda is an error. Strings are copied into the closure, a
+captured Func is copied with its own captures, a class pointer is copied
+(the object is shared), and a by-value object whose class has a destructor
+can't be captured (capture a pointer). Inside a method, naming a member
+(`x => Total += x`) captures `this`.
+
+Lifetime follows Strings: a closure is freed when the function (or loop
+iteration) that made it ends, unless it is returned. Storing a Func in a
+class field, a global, or a `List` / `Map` element stores a private copy
+that the owner frees. Design: [`README-OOP.md`](README-OOP.md#storable-closures).
 
 ### When you actually want pointers
 
@@ -715,7 +745,8 @@ monomorphizes.
 ## Honest limits
 
 - No `extends` / `super` / `virtual`. Use `interface` + `Any<I>`.
-- Capturing lambdas cannot be stored or returned.
+- A global `String` assigned a String built inside a function dangles
+  (fields and Funcs copy; globals of type `String` do not yet).
 - Generic functions infer type arguments (`Max(3, 5)`).
   `Max<int>(3, 5)` and signatures like `List<T> Sort<T>(List<T>)` are
   not there yet.

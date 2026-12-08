@@ -3964,6 +3964,27 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
              && strncmp (n, "__Func_", 7) == 0;
     }
 
+    /* Is LV an lvalue whose Func owns its environment: a class field
+       (obj.F, p->F, or F inside a method) or a global? (OOP 4b) */
+    static int func_owner_lvalue_p (c2m_ctx_t c2m_ctx, node_t lv) {
+      struct expr *le = lv->attr;
+      (void) c2m_ctx;
+      if (lv->code == N_FIELD || lv->code == N_DEREF_FIELD) {
+        node_t obj = NL_HEAD (lv->u.ops);
+        struct expr *oe = obj->attr;
+        struct type *ot = oe != NULL ? oe->type : NULL;
+        if (ot != NULL && ot->mode == TM_PTR) ot = ot->u.ptr_type;
+        return ot != NULL && ot->mode == TM_CLASS;
+      }
+      if (lv->code == N_ID && le != NULL && le->def_node != NULL) {
+        node_t d = le->def_node;
+        if (d->code == N_MEMBER) return TRUE;
+        if (d->code == N_SPEC_DECL && d->attr != NULL)
+          return ((decl_t) d->attr)->scope == top_scope;
+      }
+      return FALSE;
+    }
+
     /* "__Func_int_lint_r" -> "int(int)" (inverse of func_sig_encode); an
        inner __Func_X in the signature prints as Func<...> too. */
     static void func_sig_decode (const char *enc, char *out, size_t outsz) {
@@ -5043,6 +5064,24 @@ static int build_type_spec_nodes (c2m_ctx_t c2m_ctx, struct type *t, pos_t pos, 
 
 static int lambda_typed_p (node_t params);
 
+/* Lambdas placed where a Func is expected, and that Func type: a capturing
+   one becomes a closure of it (OOP 4b). */
+static VARR (node_t) * func_lam_targets = NULL; /* pairs: lambda, (node_t) type */
+
+static void func_lam_target_set (c2m_ctx_t c2m_ctx, node_t lam, struct type *t) {
+  if (func_lam_targets == NULL) VARR_CREATE (node_t, func_lam_targets, c2m_alloc (c2m_ctx), 16);
+  VARR_PUSH (node_t, func_lam_targets, lam);
+  VARR_PUSH (node_t, func_lam_targets, (node_t) t);
+}
+
+static struct type *func_lam_target (node_t lam) {
+  if (func_lam_targets == NULL) return NULL;
+  for (size_t i = VARR_LENGTH (node_t, func_lam_targets); i >= 2; i -= 2)
+    if (VARR_GET (node_t, func_lam_targets, i - 2) == lam)
+      return (struct type *) VARR_GET (node_t, func_lam_targets, i - 1);
+  return NULL;
+}
+
 /* An untyped lambda  x => ...  placed where Func<R(A...)> is expected takes
    its parameter types from the signature: rewrite its N_ID params into typed
    ones before it is checked (OOP 4). */
@@ -5053,6 +5092,7 @@ static void func_prime_lambda (c2m_ctx_t c2m_ctx, node_t lam, struct type *targe
   if (lam == NULL || lam->code != N_LAMBDA || lam->attr != NULL || !func_class_type_p (target))
     return;
   params = NL_HEAD (lam->u.ops);
+  func_lam_target_set (c2m_ctx, lam, target);
   if (lambda_typed_p (params) || (ft = func_class_fn_type (c2m_ctx, target)) == NULL) return;
   pos = POS (lam);
   wp = NL_NEXT (NL_HEAD (ft->param_list->u.ops)); /* skip the void* target */
@@ -5494,6 +5534,350 @@ static void lambda_collect_free_vars (c2m_ctx_t c2m_ctx, node_t lam,
     }
   lambda_free_vars_walk (c2m_ctx, body, bound, free_names);
   VARR_DESTROY (cstr_t, bound);
+}
+
+/* ── Closures (OOP 4b) ─────────────────────────────────────────────────
+   A capturing lambda placed where Func<R(A...)> is expected becomes
+
+     typedef <T> __capT_N_k;                 per plain capture (spliced type)
+     struct __env_N { long __size; ...slots... };
+     static R __closure_fn_N (void *__t, A a...) { <captures as locals> BODY }
+     static Func __closure_new_N (<captures>) { build the environment }
+
+   and the lambda itself the call __closure_new_N (captured names...).  The
+   environment is one position-independent block (see the parser's
+   __func_env_* runtime): Strings are copied in after the struct, a captured
+   Func's environment is nested the same way, and slots hold offsets. */
+
+/* Report an assignment to a captured name in BODY (captures are copies). */
+static void closure_check_no_assign (c2m_ctx_t c2m_ctx, node_t n, VARR (cstr_t) * names) {
+  node_t lhs = NULL;
+  if (n == NULL || n->code == N_ID || generic_node_has_scalar_data (n->code)) return;
+  switch (n->code) {
+  case N_ASSIGN: case N_ADD_ASSIGN: case N_SUB_ASSIGN: case N_MUL_ASSIGN:
+  case N_DIV_ASSIGN: case N_MOD_ASSIGN: case N_LSH_ASSIGN: case N_RSH_ASSIGN:
+  case N_AND_ASSIGN: case N_OR_ASSIGN: case N_XOR_ASSIGN:
+  case N_INC: case N_DEC: case N_POST_INC: case N_POST_DEC:
+    lhs = NL_HEAD (n->u.ops);
+    break;
+  case N_LAMBDA: return; /* a nested lambda's captures are its own copies */
+  default: break;
+  }
+  if (lhs != NULL && lhs->code == N_ID && name_in_varr (names, lhs->u.s.s))
+    error (c2m_ctx, POS (lhs),
+           "cannot assign to captured variable '%s': a lambda captures a copy, made when it is "
+           "created", lhs->u.s.s);
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    closure_check_no_assign (c2m_ctx, c, names);
+}
+
+/* Replace the int in `typedef int NAME;` (an item of ITEMS) by type T. */
+static int closure_splice_typedef (c2m_ctx_t c2m_ctx, node_t items, const char *name,
+                                   struct type *t, pos_t pos) {
+  for (node_t it = NL_HEAD (items->u.ops); it != NULL; it = NL_NEXT (it)) {
+    node_t specs, declr, id, dops, sp, next;
+    if (it->code != N_SPEC_DECL) continue;
+    specs = NL_HEAD (it->u.ops);
+    declr = NL_NEXT (specs);
+    if (declr == NULL || declr->code != N_DECL) continue;
+    if (specs->code == N_SHARE) specs = NL_HEAD (specs->u.ops); /* N_SHARE (specs list) */
+    id = NL_HEAD (declr->u.ops);
+    if (id == NULL || id->code != N_ID || strcmp (id->u.s.s, name) != 0) continue;
+    dops = NL_NEXT (id);
+    for (sp = NL_HEAD (specs->u.ops); sp != NULL; sp = next) {
+      next = NL_NEXT (sp);
+      if (sp->code == N_INT) NL_REMOVE (specs->u.ops, sp);
+    }
+    if (!build_type_spec_nodes (c2m_ctx, t, pos, specs, dops)) return FALSE;
+    /* A class is named the way user code names it, as a type name: an
+       elaborated `class C` here would not resolve to the class. */
+    for (sp = NL_HEAD (specs->u.ops); sp != NULL; sp = next) {
+      next = NL_NEXT (sp);
+      if (sp->code == N_CLASS && NL_EL (sp->u.ops, 1) != NULL
+          && NL_EL (sp->u.ops, 1)->code == N_IGNORE) {
+        node_t cid = copy_node (c2m_ctx, NL_HEAD (sp->u.ops));
+        DLIST_INSERT_BEFORE (node_t, specs->u.ops, sp, cid);
+        NL_REMOVE (specs->u.ops, sp);
+      }
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* Find the statement `NAME;` in the block list of FUNC_DEF and replace it
+   by NEW_STMT. */
+static int closure_splice_body (node_t func_def, const char *name, node_t new_stmt) {
+  node_t block = FUNC_DEF_BLOCK (func_def), stmts;
+  if (block == NULL || block->code != N_BLOCK) return FALSE;
+  stmts = NL_EL (block->u.ops, 1);
+  for (node_t st = NL_HEAD (stmts->u.ops); st != NULL; st = NL_NEXT (st)) {
+    node_t x = st;
+    /* an expression statement: the id itself, or wrapped after a label list */
+    if (x->code != N_ID && !generic_node_has_scalar_data (x->code)) {
+      node_t h = NL_HEAD (x->u.ops);
+      x = h != NULL && h->code == N_ID ? h : NL_EL (x->u.ops, 1);
+    }
+    if (x != NULL && x->code == N_ID && strcmp (x->u.s.s, name) == 0) {
+      DLIST_INSERT_BEFORE (node_t, stmts->u.ops, st, new_stmt);
+      NL_REMOVE (stmts->u.ops, st);
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static node_t lambda_single_return_expr (node_t body);
+static unsigned closure_uid = 0;
+
+/* Names declared anywhere in N (parameters / locals of a lambda body). */
+static void lambda_declared_names (node_t n, VARR (cstr_t) * names) {
+  if (n == NULL || n->code == N_ID || generic_node_has_scalar_data (n->code)) return;
+  if (n->code == N_DECL) {
+    node_t id = NL_HEAD (n->u.ops);
+    if (id != NULL && id->code == N_ID && !name_in_varr (names, id->u.s.s))
+      VARR_PUSH (cstr_t, names, id->u.s.s);
+  }
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) lambda_declared_names (c, names);
+}
+
+/* In a method, a lambda naming a member of its class without `this`
+   (Total += x, Next ()) means this->Total / this->Next: qualify it, so the
+   lambda captures `this` (OOP 4b). */
+static void lambda_qualify_members (c2m_ctx_t c2m_ctx, node_t n, VARR (cstr_t) * bound) {
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  if (n == NULL || generic_node_has_scalar_data (n->code)) return;
+  if (n->code == N_ID) {
+    node_t def;
+    int member_p = FALSE;
+    if (name_in_varr (bound, n->u.s.s) || strcmp (n->u.s.s, "this") == 0) return;
+    def = find_def (c2m_ctx, S_REGULARS, n, curr_scope, NULL);
+    if (def == NULL) return;
+    if (def->code == N_MEMBER) {
+      member_p = def->attr == NULL || !((decl_t) def->attr)->decl_spec.static_p;
+    } else if (def->code == N_FUNC_DEF && def->attr != NULL) {
+      decl_t d = def->attr;
+      member_p = !d->decl_spec.static_p && d->decl_spec.type != NULL
+                 && d->decl_spec.type->mode == TM_FUNC
+                 && d->decl_spec.type->u.func_type->class_scope != NULL;
+    }
+    if (member_p) {
+      DLIST_LINK (node_t) saved_link = n->op_link;
+      node_t q = new_pos_node2 (c2m_ctx, N_DEREF_FIELD, POS (n), build_id (c2m_ctx, "this", POS (n)),
+                                copy_node (c2m_ctx, n));
+      *n = *q;
+      n->op_link = saved_link;
+    }
+    return;
+  }
+  if (n->code == N_FIELD || n->code == N_DEREF_FIELD) { /* not the member name */
+    lambda_qualify_members (c2m_ctx, NL_HEAD (n->u.ops), bound);
+    return;
+  }
+  if (n->code == N_DECL) return; /* declared names */
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    lambda_qualify_members (c2m_ctx, c, bound);
+}
+
+/* The item of the module list ROOT that is or (shallowly) contains N. */
+static int node_contains_p (node_t t, node_t n, int depth) {
+  if (t == n) return TRUE;
+  if (t == NULL || depth == 0 || t->code == N_ID || generic_node_has_scalar_data (t->code))
+    return FALSE;
+  for (node_t c = NL_HEAD (t->u.ops); c != NULL; c = NL_NEXT (c))
+    if (node_contains_p (c, n, depth - 1)) return TRUE;
+  return FALSE;
+}
+
+static node_t module_item_containing (node_t root, node_t n) {
+  if (root == NULL || n == NULL) return NULL;
+  for (node_t it = NL_HEAD (root->u.ops); it != NULL; it = NL_NEXT (it))
+    if (node_contains_p (it, n, 4)) return it;
+  return NULL;
+}
+
+/* LAM captures FREE_NAMES and is placed where Func class FC is expected:
+   generate its closure and return the creating call (unchecked), or NULL
+   after reporting an error. */
+static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
+                             VARR (cstr_t) * free_names) {
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  pos_t pos = POS (lam);
+  node_t params = NL_HEAD (lam->u.ops), body = NL_NEXT (params), items, insert_before, args, call;
+  const char *ret, *ptxt[32], *cname = class_type_name (fc), *mangled = cname + 7;
+  char sigbuf[512], b[640], body_id[64], fn_name[64], new_name[64];
+  int np, ncap = (int) VARR_LENGTH (cstr_t, free_names), void_p, ok = TRUE;
+  struct type *ctypes[64];
+  enum { CAP_PLAIN, CAP_STRING, CAP_FUNC } kinds[64];
+  VARR (char) * sb;
+  unsigned n = closure_uid++;
+
+  if ((insert_before = curr_lambda_def != NULL ? curr_lambda_def : curr_module_item) == NULL
+      || module_item_list == NULL) {
+    error (c2m_ctx, pos, "a capturing lambda is only supported inside a function body");
+    return NULL;
+  }
+  if (ncap > 64) {
+    error (c2m_ctx, pos, "lambda captures too many variables (at most 64)");
+    return NULL;
+  }
+  if (!func_sig_split (c2m_ctx, fc, sigbuf, sizeof (sigbuf), &ret, ptxt, 32, &np)) return NULL;
+  if ((int) NL_LENGTH (params->u.ops) != np) {
+    error (c2m_ctx, pos, "lambda takes %u parameter%s but %s takes %d",
+           (unsigned) NL_LENGTH (params->u.ops), NL_LENGTH (params->u.ops) == 1 ? "" : "s",
+           func_type_display (c2m_ctx, fc), np);
+    return NULL;
+  }
+  void_p = strcmp (ret, "void") == 0;
+  /* What each captured name is, and whether it can be captured. */
+  for (int k = 0; k < ncap; k++) {
+    const char *nm = VARR_GET (cstr_t, free_names, k);
+    node_t id = build_id (c2m_ctx, nm, pos), def = find_def (c2m_ctx, S_REGULARS, id, curr_scope, NULL);
+    struct type *t = def != NULL && def->attr != NULL && (def->code == N_SPEC_DECL)
+                       ? ((decl_t) def->attr)->decl_spec.type
+                       : NULL;
+    ctypes[k] = t;
+    kinds[k] = CAP_PLAIN;
+    if (t == NULL) {
+      error (c2m_ctx, pos, "lambda captures '%s', which cannot be captured", nm);
+      ok = FALSE;
+    } else if (builtin_string_type_p (t)) {
+      kinds[k] = CAP_STRING;
+    } else if (func_class_type_p (t)) {
+      kinds[k] = CAP_FUNC;
+    } else if (t->mode == TM_ARR) {
+      error (c2m_ctx, pos, "lambda captures array '%s': capture a pointer to it instead", nm);
+      ok = FALSE;
+    } else if (t->mode == TM_CLASS && class_has_dtor_p (c2m_ctx, t)) {
+      error (c2m_ctx, pos,
+             "lambda captures '%s' by value, but class %s has a destructor: capture a pointer "
+             "instead",
+             nm, type_reflection_name (c2m_ctx, t, FALSE));
+      ok = FALSE;
+    } else if (t->mode == TM_FUNC || (t->mode == TM_PTR && t->u.ptr_type->mode == TM_FUNC)) {
+      error (c2m_ctx, pos, "lambda captures function pointer '%s': use a Func instead", nm);
+      ok = FALSE;
+    }
+  }
+  closure_check_no_assign (c2m_ctx, body, free_names);
+  if (!ok) return NULL;
+
+  snprintf (body_id, sizeof (body_id), "__closure_body_%u", n);
+  snprintf (fn_name, sizeof (fn_name), "__closure_fn_%u", n);
+  snprintf (new_name, sizeof (new_name), "__closure_new_%u", n);
+  VARR_CREATE (char, sb, c2m_alloc (c2m_ctx), 1024);
+#define CB(...) (snprintf (b, sizeof (b), __VA_ARGS__), varr_str_push (sb, b))
+  for (int k = 0; k < ncap; k++)
+    if (kinds[k] == CAP_PLAIN) CB ("typedef int __capT_%u_%d;\n", n, k);
+  CB ("struct __env_%u { long __size;", n);
+  for (int k = 0; k < ncap; k++)
+    if (kinds[k] == CAP_PLAIN) CB (" __capT_%u_%d __s%d;", n, k, k);
+    else if (kinds[k] == CAP_STRING) CB (" long __s%d;", k);
+    else CB (" %s __s%d;", class_type_name (ctypes[k]), k);
+  CB (" };\n");
+  /* the function */
+  CB ("static %s %s (void *__t", ret, fn_name);
+  for (int k = 0; k < np; k++) {
+    const char *pn = lambda_param_name (NL_EL (params->u.ops, k));
+    CB (", %s %s", ptxt[k], pn != NULL ? pn : "__unnamed");
+  }
+  CB (") {\n  struct __env_%u *__e = (struct __env_%u *) __t;\n", n, n);
+  for (int k = 0; k < ncap; k++) {
+    const char *nm = VARR_GET (cstr_t, free_names, k);
+    if (kinds[k] == CAP_PLAIN)
+      CB ("  __capT_%u_%d %s = __e->__s%d;\n", n, k, nm, k);
+    else if (kinds[k] == CAP_STRING)
+      CB ("  String %s = __e->__s%d < 0 ? (String) 0 : (String) ((char *) __e + __e->__s%d);\n",
+          nm, k, k);
+    else
+      CB ("  %s %s = __e->__s%d;\n  if (%s.__env != 0) { %s.__env = (void *) ((char *) __e + "
+          "(long) %s.__env); %s.__target = %s.__env; }\n",
+          class_type_name (ctypes[k]), nm, k, nm, nm, nm, nm, nm);
+  }
+  CB ("  %s;\n}\n", body_id);
+  /* the creator */
+  CB ("static %s %s (", cname, new_name);
+  for (int k = 0; k < ncap; k++) {
+    if (k > 0) CB (", ");
+    if (kinds[k] == CAP_PLAIN) CB ("__capT_%u_%d __c%d", n, k, k);
+    else if (kinds[k] == CAP_STRING) CB ("String __c%d", k);
+    else CB ("%s __c%d", class_type_name (ctypes[k]), k);
+  }
+  CB (") {\n  long __o = (sizeof (struct __env_%u) + 7) & ~7L;\n  long __n = __o;\n"
+      "  struct __env_%u *__e;\n  %s __f;\n", n, n, cname);
+  for (int k = 0; k < ncap; k++)
+    if (kinds[k] == CAP_STRING) CB ("  __n += __func_str_size (__c%d);\n", k);
+    else if (kinds[k] == CAP_FUNC) CB ("  __n += __func_env_size (__c%d.__env);\n", k);
+  CB ("  __e = (struct __env_%u *) __func_env_new (__n);\n  __e->__size = __n;\n", n);
+  for (int k = 0; k < ncap; k++)
+    if (kinds[k] == CAP_PLAIN) {
+      CB ("  __e->__s%d = __c%d;\n", k, k);
+    } else if (kinds[k] == CAP_STRING) {
+      CB ("  if (__c%d == 0) __e->__s%d = -1;\n  else { __e->__s%d = __o; "
+          "__func_str_put ((char *) __e + __o, (const char *) __c%d); "
+          "__o += __func_str_size (__c%d); }\n", k, k, k, k, k);
+    } else {
+      CB ("  __e->__s%d = __c%d;\n  if (__c%d.__env != 0) { "
+          "__func_env_copy ((char *) __e + __o, (const char *) __c%d.__env, "
+          "__func_env_size (__c%d.__env)); __e->__s%d.__env = (void *) __o; "
+          "__e->__s%d.__target = 0; __o += __func_env_size (__c%d.__env); }\n",
+          k, k, k, k, k, k, k, k);
+    }
+  CB ("  __f.__fn = %s; __f.__target = (void *) __e; __f.__env = (void *) __e;\n"
+      "  return __f;\n}\n;\n", fn_name);
+#undef CB
+  VARR_PUSH (char, sb, '\0');
+  if (c2m_options->debug_p) fprintf (stderr, "=== closure %u ===\n%s\n", n, VARR_ADDR (char, sb));
+  items = parse_synth_items (c2m_ctx, VARR_ADDR (char, sb));
+  VARR_DESTROY (char, sb);
+  if (items == NULL) {
+    error (c2m_ctx, pos, "internal: closure synthesis failed");
+    return NULL;
+  }
+  /* real capture types and the body */
+  for (int k = 0; k < ncap; k++)
+    if (kinds[k] == CAP_PLAIN) {
+      char tn[64];
+      snprintf (tn, sizeof (tn), "__capT_%u_%d", n, k);
+      if (!closure_splice_typedef (c2m_ctx, items, tn, ctypes[k], pos)) {
+        error (c2m_ctx, pos, "lambda captures '%s', whose type cannot be captured",
+               VARR_GET (cstr_t, free_names, k));
+        return NULL;
+      }
+    }
+  {
+    node_t fd = NULL, new_stmt = body;
+    for (node_t it = NL_HEAD (items->u.ops); it != NULL; it = NL_NEXT (it))
+      if (it->code == N_FUNC_DEF) { fd = it; break; }
+    if (void_p) {
+      /* x => f (x) for a void Func: the wrapped `return f (x);` is a statement */
+      node_t e1 = lambda_single_return_expr (body);
+      if (e1 != NULL) {
+        node_t stmts = NL_EL (body->u.ops, 1), only = NL_HEAD (stmts->u.ops);
+        NL_REMOVE (only->u.ops, e1);
+        DLIST_INSERT_BEFORE (node_t, stmts->u.ops, only, e1);
+        NL_REMOVE (stmts->u.ops, only);
+      }
+    }
+    NL_REMOVE (lam->u.ops, body);
+    if (fd == NULL || !closure_splice_body (fd, body_id, new_stmt)) {
+      error (c2m_ctx, pos, "internal: closure body splice failed");
+      return NULL;
+    }
+  }
+  /* into the module before the user, then check */
+  for (node_t it = NL_HEAD (items->u.ops), next; it != NULL; it = next) {
+    next = NL_NEXT (it);
+    NL_REMOVE (items->u.ops, it);
+    DLIST_INSERT_BEFORE (node_t, module_item_list->u.ops, insert_before, it);
+    check_lambda_func_def (c2m_ctx, it);
+  }
+  args = new_pos_node (c2m_ctx, N_LIST, pos);
+  for (int k = 0; k < ncap; k++)
+    op_append (c2m_ctx, args, build_id (c2m_ctx, VARR_GET (cstr_t, free_names, k), pos));
+  call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, new_name, pos), args);
+  (void) mangled;
+  return call;
 }
 
 /* Instantiate a typed N_LAMBDA (params already N_SPEC_DECL list) as a static
@@ -8643,17 +9027,46 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         }
         alloc = c2m_alloc (c2m_ctx);
         VARR_CREATE (cstr_t, free_names, alloc, 4);
+        if (curr_class != NULL && func_lam_target (r) != NULL) {
+          VARR (cstr_t) * bound;
+          VARR_CREATE (cstr_t, bound, alloc, 8);
+          lambda_declared_names (r, bound);
+          for (node_t p = NL_HEAD (params->u.ops); p != NULL; p = NL_NEXT (p))
+            if (lambda_param_name (p) != NULL) VARR_PUSH (cstr_t, bound, lambda_param_name (p));
+          lambda_qualify_members (c2m_ctx, NL_NEXT (params), bound);
+          VARR_DESTROY (cstr_t, bound);
+        }
         lambda_collect_free_vars (c2m_ctx, r, free_names);
         nfree = (int) VARR_LENGTH (cstr_t, free_names);
+        if (nfree > 0 && func_lam_target (r) != NULL) {
+          /* A closure (OOP 4b): replace the lambda by its creating call. */
+          node_t call = build_closure (c2m_ctx, r, func_lam_target (r), free_names);
+          VARR_DESTROY (cstr_t, free_names);
+          if (call == NULL) call = new_i_node (c2m_ctx, 0, POS (r)); /* reported; no follow-ons */
+          {
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            check (c2m_ctx, call, context);
+            *r = *call;
+            r->op_link = saved_link;
+            e = r->attr;
+          }
+          break;
+        }
         if (nfree > 0) {
           const char *fn = VARR_GET (cstr_t, free_names, 0);
           error (c2m_ctx, POS (r),
-                 "lambda captures local '%s' but is not a direct argument to "
-                 "Where/Filter/Map/ForEach/Any/All/Find/Sort/Select/CountWhere",
+                 "lambda captures local '%s', so it must be stored in a Func<...> or passed "
+                 "directly to Where/Filter/Map/ForEach/Any/All/Find/Sort/Select/CountWhere",
                  fn != NULL ? fn : "?");
-          error (c2m_ctx, POS (r),
-                 "hint: use xs.Where((T x) => …) inline, or pass a non-capturing function");
           VARR_DESTROY (cstr_t, free_names);
+          {
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            node_t z = new_i_node (c2m_ctx, 0, POS (r)); /* reported; no follow-ons */
+            check (c2m_ctx, z, context);
+            *r = *z;
+            r->op_link = saved_link;
+            e = r->attr;
+          }
           break;
         }
         VARR_DESTROY (cstr_t, free_names);
@@ -9205,6 +9618,25 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           if (coerced != NULL) { op2 = coerced; e2 = op2->attr; t2 = e2->type; }
         }
         check_assignment_types (c2m_ctx, t1, t2, e2, r);
+        /* A Func stored into an owner (class field, global) takes a private
+           clone of its environment and frees the old one (OOP 4b). */
+        if (r->code == N_ASSIGN && func_class_type_p (t1) && func_owner_lvalue_p (c2m_ctx, op1)) {
+          char nm[600];
+          node_t call, args;
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          snprintf (nm, sizeof (nm), "__func_store_%s", class_type_name (t1) + 7);
+          NL_REMOVE (r->u.ops, op1);
+          NL_REMOVE (r->u.ops, op2);
+          args = new_pos_node2 (c2m_ctx, N_LIST, POS (r), new_pos_node1 (c2m_ctx, N_ADDR, POS (op1), op1),
+                                op2);
+          call = new_pos_node2 (c2m_ctx, N_CALL, POS (r),
+                                build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, POS (r)), args);
+          check (c2m_ctx, call, context);
+          *r = *call;
+          r->op_link = saved_link;
+          e = r->attr;
+          break;
+        }
         /* String arena scope: gen emits c2m_str_release_to at every return,
            and only a *returned* String is protected via release_keeping.
            Class fields go through c2m_str_own (private heap copy).  A plain
@@ -9806,9 +10238,23 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
                 func_prime_lambda (c2m_ctx, fval, ((decl_t) mem->attr)->decl_spec.type);
               check (c2m_ctx, fval, el);
               if (mem != NULL && mem->attr != NULL) {
-                node_t co = try_coerce_to_any (c2m_ctx, el, fval,
-                                               ((decl_t) mem->attr)->decl_spec.type);
+                struct type *mt = ((decl_t) mem->attr)->decl_spec.type;
+                node_t co = try_coerce_to_any (c2m_ctx, el, fval, mt);
                 if (co != NULL) fval = co;
+                if (func_class_type_p (mt)) {
+                  /* the new object owns a private clone (OOP 4b) */
+                  char nm[600];
+                  node_t own;
+                  snprintf (nm, sizeof (nm), "__func_own_%s", class_type_name (mt) + 7);
+                  own = new_pos_node2 (c2m_ctx, N_CALL, POS (fval),
+                                       build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, POS (fval)),
+                                       new_node (c2m_ctx, N_LIST));
+                  DLIST_INSERT_BEFORE (node_t, el->u.ops, fval, own);
+                  NL_REMOVE (el->u.ops, fval);
+                  op_append (c2m_ctx, NL_EL (own->u.ops, 1), fval);
+                  check (c2m_ctx, own, el);
+                  fval = own;
+                }
               }
               if (mem == NULL) {
                 error (c2m_ctx, POS (el),
@@ -11288,11 +11734,47 @@ if (base != NULL && base->code == N_ID) {
                List<int>, List<String>, List<char*>, etc.
            Keeping this knowledge in the template (which knows its buffer/length
            fields) avoids hard-coding collection internals into the compiler. */
+        /* __adopt(x) / __destroy(x) on a Func (OOP 4b): a collection storing
+           x takes a private clone of its closure environment, and frees it.
+           __adopt of anything else is a no-op. */
+        if (op1->code == N_ID
+            && (strcmp (op1->u.s.s, "__destroy") == 0 || strcmp (op1->u.s.s, "__adopt") == 0)
+            && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL
+            && NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops)) == NULL) {
+          node_t fargs = NL_NEXT (op1), farg = NL_HEAD (fargs->u.ops);
+          struct expr *fe;
+          check (c2m_ctx, farg, r);
+          fe = farg->attr;
+          if (fe != NULL && func_class_type_p (fe->type)) {
+            int adopt_p = strcmp (op1->u.s.s, "__adopt") == 0;
+            node_t call;
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            NL_REMOVE (fargs->u.ops, farg);
+            call = new_pos_node2 (c2m_ctx, N_CALL, POS (r),
+                                  build_id (c2m_ctx, adopt_p ? "__func_adopt" : "__func_drop", POS (r)),
+                                  new_pos_node1 (c2m_ctx, N_LIST, POS (r),
+                                                 new_pos_node1 (c2m_ctx, N_ADDR, POS (r), farg)));
+            check (c2m_ctx, call, context);
+            *r = *call;
+            r->op_link = saved_link;
+            e = r->attr;
+            break;
+          }
+          if (strcmp (op1->u.s.s, "__adopt") == 0) {
+            op1->u.s = uniq_cstr (c2m_ctx, "__destroy"); /* gen: a builtin with nothing to run */
+            e = create_expr (c2m_ctx, r);
+            e->type->mode = TM_BASIC;
+            e->type->u.basic_type = TP_VOID;
+            e->builtin_call_p = TRUE;
+            e->def_node = NULL;
+            break;
+          }
+        }
         if (op1->code == N_ID && strcmp (op1->u.s.s, "__destroy") == 0
             && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL
             && NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops)) == NULL) {
           node_t darg = NL_HEAD (NL_NEXT (op1)->u.ops);
-          check (c2m_ctx, darg, r);
+          if (darg->attr == NULL) check (c2m_ctx, darg, r);
           struct expr *de = darg->attr;
           struct type *dt = de != NULL ? de->type : NULL;
           node_t dtor_def = NULL;
@@ -13868,6 +14350,11 @@ if (base != NULL && base->code == N_ID) {
         node_t saved_class = curr_class;
         struct node_scope *ns;
 
+        node_t saved_module_item = curr_module_item, saved_item_list = module_item_list;
+        /* Lambdas in a method body are synthesized before the class's
+           module item (OOP 4b). */
+        module_item_list = module_items_root;
+        curr_module_item = module_item_containing (module_items_root, pend.class_node);
         /* Re-enter function block scope (its parent chain is still set). */
         curr_class = pend.class_node;
         curr_scope = block;
@@ -13928,6 +14415,8 @@ if (base != NULL && base->code == N_ID) {
 
         /* Restore outer state.  curr_scope is now at the class scope (block's
            parent) thanks to N_BLOCK's finish_scope; pop directly to module. */
+        curr_module_item = saved_module_item;
+        module_item_list = saved_item_list;
         curr_class = saved_class;
         curr_scope = module_scope;
         func_block_scope = module_scope;

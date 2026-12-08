@@ -99,6 +99,7 @@ int main() {
     b.OnClick = record;
     b.Click();
     check(strcmp(last, "OK") == 0, "Func field");
+    delete b;
 
     global_op = x => x + 100;
     check(global_op(1) == 101, "global Func");

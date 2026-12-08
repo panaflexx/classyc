@@ -419,6 +419,7 @@ class Map<K, V> {
             *(this->keys + n) = key;
         }
         *(this->vals + n) = move val;
+        __adopt(*(this->vals + n));
         this->count++;
 
         /* idx is -1 (empty) or -2 (tombstone).  `used` counts live+tomb:
@@ -439,6 +440,7 @@ class Map<K, V> {
         if (idx >= 0) {                 /* existing key: overwrite value */
             this->destroy_val_at(idx);
             *(this->vals + idx) = move val;
+            __adopt(*(this->vals + idx));
             return 0;
         }
         return this->insert_new_at(slot, key, move val);
@@ -536,6 +538,7 @@ class Map<K, V> {
             V updated = updater(cur);
             this->destroy_val_at(idx);
             *(this->vals + (idx)) = move updated;
+            __adopt(*(this->vals + (idx)));
             return 0;
         }
         this->Set(key, val);
