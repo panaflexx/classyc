@@ -3277,12 +3277,126 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
        sequence-lambda instantiation uses.  *FACTORY_NAME_OUT gets the Any
        factory name (NULL on failure). */
 static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
+    /* ── Direct itable slots ─────────────────────────────────────────────
+       A class method `R m(C* this, P...)` has the same ABI as the slot type
+       `R (*)(void*, P...)` whenever R and every P match exactly, so the itable
+       can point straight at the method instead of at a forwarding thunk.
+       Structural conformance only matches name + arity, so the exact type
+       check decides per slot; anything else keeps its thunk (which converts).
+       The synthesized itable names a direct method through a placeholder
+       `__mref_<I>_<C>_<m>` that check's N_ID lookup resolves to the method's
+       N_FUNC_DEF via this registry (the generic-spec name set, args[0]). */
+    static void mref_register (c2m_ctx_t c2m_ctx, const char *name, node_t method_def) {
+      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+      generic_spec_t gs;
+      gs.orig_name = "__mref";
+      gs.spec_name = name;
+      gs.n_args = 1;
+      for (int i = 0; i < 4; i++) gs.args[i] = NULL;
+      gs.args[0] = method_def;
+      VARR_PUSH (generic_spec_t, generic_specs, gs);
+    }
+
+    static node_t mref_lookup (c2m_ctx_t c2m_ctx, const char *name) {
+      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+      if (name == NULL || strncmp (name, "__mref_", 7) != 0) return NULL;
+      for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++) {
+        generic_spec_t *gs = &VARR_ADDR (generic_spec_t, generic_specs)[i];
+        if (gs->orig_name != NULL && strcmp (gs->orig_name, "__mref") == 0
+            && strcmp (gs->spec_name, name) == 0)
+          return gs->args[0];
+      }
+      return NULL;
+    }
+
+    /* TRUE if METHOD_DEF (R m(C*, P...)) is ABI-identical to slot type
+       SLOT (pointer to R (void*, P...)). */
+    static int method_fits_slot_p (struct type *slot, node_t method_def) {
+      struct func_type *sf, *mf;
+      decl_t d;
+      node_t sp, mp;
+
+      if (slot == NULL || slot->mode != TM_PTR || slot->u.ptr_type == NULL
+          || slot->u.ptr_type->mode != TM_FUNC || method_def == NULL
+          || method_def->code != N_FUNC_DEF || (d = method_def->attr) == NULL
+          || d->decl_spec.type == NULL || d->decl_spec.type->mode != TM_FUNC)
+        return FALSE;
+      sf = slot->u.ptr_type->u.func_type;
+      mf = d->decl_spec.type->u.func_type;
+      if (sf->dots_p || mf->dots_p) return FALSE;
+      if (!compatible_types_p (sf->ret_type, mf->ret_type, FALSE)) return FALSE;
+      sp = NL_HEAD (sf->param_list->u.ops);
+      mp = NL_HEAD (mf->param_list->u.ops);
+      if (sp == NULL || mp == NULL) return FALSE;
+      if (get_param_decl_spec (sp)->type->mode != TM_PTR
+          || get_param_decl_spec (mp)->type->mode != TM_PTR)
+        return FALSE; /* void* receiver vs C* this */
+      for (sp = NL_NEXT (sp), mp = NL_NEXT (mp); sp != NULL && mp != NULL;
+           sp = NL_NEXT (sp), mp = NL_NEXT (mp)) {
+        if ((sp->code != N_SPEC_DECL && sp->code != N_TYPE)
+            || (mp->code != N_SPEC_DECL && mp->code != N_TYPE))
+          return FALSE;
+        if (!compatible_types_p (get_param_decl_spec (sp)->type,
+                                 get_param_decl_spec (mp)->type, FALSE))
+          return FALSE;
+      }
+      return sp == NULL && mp == NULL; /* also rejects hidden companion params */
+    }
+
+    /* Fill DIRECT[k] (k = index among I's methods, max N) with a registered
+       placeholder for every slot class CLASS_TAG can fill directly, else NULL. */
+    static void any_direct_slots (c2m_ctx_t c2m_ctx, const char *iface_name, node_t class_tag,
+                                  const char *cname, const char **direct, int n) {
+      node_t iface = find_interface (c2m_ctx, iface_name), itab_tag, members, mlist;
+      char nm[512];
+      int k = -1;
+
+      for (int i = 0; i < n; i++) direct[i] = NULL;
+      if (iface == NULL || class_tag == NULL) return;
+      snprintf (nm, sizeof (nm), "__ITab_%s", iface_name);
+      itab_tag = find_def (c2m_ctx, S_TAG, build_id (c2m_ctx, nm, no_pos), top_scope, NULL);
+      if (itab_tag == NULL || itab_tag->code != N_STRUCT) return;
+      mlist = TAG_MEMBER_LIST (itab_tag);
+      if (mlist == NULL || mlist->code == N_IGNORE) return;
+      members = TAG_MEMBER_LIST (iface);
+      for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+        node_t spec, mid, plist, def;
+        int ret_ptr, nparams = 0;
+        struct type *slot = NULL;
+        if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+        if (++k >= n) break;
+        if (!any_plist_empty_p (plist))
+          for (node_t pn = NL_HEAD (plist->u.ops); pn != NULL; pn = NL_NEXT (pn))
+            if (pn->code == N_SPEC_DECL || pn->code == N_TYPE) nparams++;
+        def = find_class_protocol_method (c2m_ctx, class_tag, mid->u.s.s, nparams, POS (mid));
+        snprintf (nm, sizeof (nm), "%s_fn", mid->u.s.s);
+        for (node_t f = NL_HEAD (mlist->u.ops); f != NULL; f = NL_NEXT (f)) {
+          node_t fd;
+          if (f->code != N_MEMBER || f->attr == NULL) continue;
+          fd = NL_EL (f->u.ops, 1);
+          if (fd != NULL && fd->code == N_DECL && NL_HEAD (fd->u.ops) != NULL
+              && NL_HEAD (fd->u.ops)->code == N_ID
+              && strcmp (NL_HEAD (fd->u.ops)->u.s.s, nm) == 0) {
+            slot = ((decl_t) f->attr)->decl_spec.type;
+            break;
+          }
+        }
+        if (def == NULL || !method_fits_slot_p (slot, def)) continue;
+        snprintf (nm, sizeof (nm), "__mref_%s_%s_%s", iface_name, cname, mid->u.s.s);
+        direct[k] = uniq_cstr (c2m_ctx, nm).s;
+        if (mref_lookup (c2m_ctx, direct[k]) == NULL) mref_register (c2m_ctx, direct[k], def);
+      }
+    }
+
     static void inject_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
-                                   const char *any_struct_name, const char *cname,
-                                   const char **factory_name_out) {
+                                   const char *any_struct_name, node_t class_tag,
+                                   const char *cname, const char **factory_name_out) {
       check_ctx_t check_ctx = c2m_ctx->check_ctx;
-      node_t items = synthesize_any_thunks (c2m_ctx, iface_name, any_struct_name, cname,
-                                            factory_name_out);
+      const char *direct[64];
+      node_t items;
+      any_direct_slots (c2m_ctx, iface_name, class_tag, cname, direct, 64);
+      items = synthesize_any_thunks (c2m_ctx, iface_name, any_struct_name, cname, direct,
+                                     factory_name_out);
       if (items != NULL && module_item_list != NULL && curr_module_item != NULL) {
         node_t arr[64];
         int n = 0;
@@ -7698,6 +7812,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         decl_t decl;
 
         op1 = find_def (c2m_ctx, S_REGULARS, r, curr_scope, &aux_node);
+        /* Direct itable slot placeholder -> the class method it stands for. */
+        if (op1 == NULL) op1 = mref_lookup (c2m_ctx, r->u.s.s);
         /* Inside a class method, an unqualified identifier that names a data
            member (resolved here as an N_MEMBER) or is otherwise unresolved but
            names a method (op1 == NULL — methods are registered under the class
@@ -8352,7 +8468,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
            check_lambda_func_def, which saves/restores the enclosing function's
            check context (curr_func_def, func_decls_for_allocation, ...) — the same
            machinery sequence-lambda instantiation uses. */
-        inject_any_thunks (c2m_ctx, iface_id->u.s.s, struct_id->u.s.s, cname, &factory_name);
+        inject_any_thunks (c2m_ctx, iface_id->u.s.s, struct_id->u.s.s, c_tag, cname,
+                           &factory_name);
         if (factory_name == NULL) break;
         /* Lower to the factory call: factory_name(arg).  Move arg out of r into
            the call's arg list (a node lives in exactly one op list). */
@@ -8430,7 +8547,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
                    cname, iname, missing ? missing : "method");
             break;
           }
-          inject_any_thunks (c2m_ctx, iname, any_name, cname, &factory_name);
+          inject_any_thunks (c2m_ctx, iname, any_name, at->u.ptr_type->u.tag_type, cname,
+                             &factory_name);
           if (factory_name == NULL) break;
           snprintf (buf, sizeof (buf), "__ref_make_%s_%s", iname, cname);
           fn_name = uniq_cstr (c2m_ctx, buf).s;

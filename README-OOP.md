@@ -284,7 +284,7 @@ function-pointer fields are `ref_data` relocations, which `b2obj` /
 | `ownership.c` | treat polymorphic pointers like other class pointers; virtual dtor on delete |
 | `midopt.c` | devirtualization; don't prune `[[reflect]]` methods or vtable-reachable overrides |
 | `gen.c` | header store in ctors, TypeInfo / vtable / itable emission, indirect calls |
-| `Any<I>` / `Ref<I>` | shared itables (done), `Ref<I>` view (done); generate itables in gen, not by reparsing source text |
+| `Any<I>` / `Ref<I>` | shared itables, `Ref<I>` view, direct method slots (done); generate tables in gen, not by reparsing source text (with Stage 3) |
 | dict binding / `json (obj)` | move onto field descriptors |
 | exceptions | class hierarchy; ids kept as a compatibility layer |
 | LSP | completion and hover from the same class model |
@@ -307,13 +307,26 @@ Each stage stands on its own and leaves existing programs working.
       implicit conversion for arguments, initializers, assignment,
       `return` and brace-init. By-value `Any<I>` is now a compile error.
       Tests: `sketch/oop-1b-*.cy`, `sketch/oop-anytests.sh`.
-- [ ] **1c. Itables in gen.** Emit itables and thunks from the class
-      model instead of synthesizing source text and reparsing it, which
-      is the base Stage 3's vtables will build on.
+- [x] **1c. Direct itable slots.** An itable slot now points straight
+      at the class method when its return and parameter types match the
+      interface exactly (`R m(C* this, P...)` has the slot's ABI), so a
+      call through `Ref<I>` / `Any<I>*` is one indirect call with no
+      forwarding thunk (~10% faster dispatch in
+      `sketch/oop-1c-dispatch-bench.cy`). Mismatched types (`int area()`
+      for `double area()`, `float` for a `double` parameter) keep a
+      converting thunk. midopt treats file-scope initializers as
+      liveness roots, so a method reachable only through a table is
+      kept; vtables will rely on this. Also fixes `any<I>` / `ref<I>`
+      over generic classes (`Ref<Counted> c = &list;` used to crash).
+      Tables are still produced by the synthesize-and-reparse path;
+      moving emission into gen is deferred to Stage 3, where vtables
+      need the class model anyway.
+      Tests: `sketch/oop-1c-direct-slots.cy`.
 - [ ] **2. TypeInfo and exceptions as classes.** `typeof (T)`,
       `GetType ()`, `is` / `as`, catch by type, field descriptors, dict
       binding moved onto them.
 - [ ] **3. Inheritance and virtuals.** Object header, `: Base`, `base`,
+      TypeInfo / vtable / itable emission in gen,
       `virtual` / `override` / `abstract` / `sealed`, virtual
       destructors, slicing gate.
 - [ ] **4. Storable closures.** `Func<>`, `Event<>`, environments as

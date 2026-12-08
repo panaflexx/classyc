@@ -7760,27 +7760,22 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
 
   VARR_CREATE (char, sb, alloc, 1024);
 
-  /* Shared interface table (itable) for I: one static instance per concrete
-     class C (emitted by synthesize_any_thunks as __itab_<I>_<C>), so a handle
-     carries a single pointer instead of a per-object copy of every slot.
-        struct __ITab_<I> { void (*dtor)(void*); <ret> (*<m>_fn)(void*, ...); ... }; */
-  SB_PUTS ("struct __ITab_");
-  SB_PUTS (iface_name);
-  SB_PUTS (" {\n");
-  SB_PUTS ("void (*dtor)(void*);\n");
-
-  /* One function-pointer slot per interface method:
-        <ret> (*<name>_fn)(void* [, <ptype>...]); */
+  /* One named slot type per interface method (also used by
+     synthesize_any_thunks to cast a class method directly into its slot):
+        typedef <ret> (*__ITabT_<I>_<m>)(void* [, <ptype>...]); */
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
     node_t spec, mid, plist;
     int ret_ptr, idx = 0;
     if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+    SB_PUTS ("typedef ");
     any_append_specs (c2m_ctx, sb, spec);
     VARR_PUSH (char, sb, ' ');
     for (int p = 0; p < ret_ptr; p++) VARR_PUSH (char, sb, '*');
-    SB_PUTS ("(*");
+    SB_PUTS ("(*__ITabT_");
+    SB_PUTS (iface_name);
+    VARR_PUSH (char, sb, '_');
     SB_PUTS (mid->u.s.s);
-    SB_PUTS ("_fn)(void*");
+    SB_PUTS (")(void*");
     if (!any_plist_empty_p (plist))
       for (node_t pn = NL_HEAD (plist->u.ops); pn != NULL; pn = NL_NEXT (pn)) {
         if (pn->code != N_SPEC_DECL && pn->code != N_TYPE) continue;
@@ -7788,6 +7783,27 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
         any_append_param (c2m_ctx, sb, pn, idx++, FALSE);
       }
     SB_PUTS (");\n");
+  }
+
+  /* Shared interface table (itable) for I: one static instance per concrete
+     class C (emitted by synthesize_any_thunks as __itab_<I>_<C>), so a handle
+     carries a single pointer instead of a per-object copy of every slot.
+        struct __ITab_<I> { void (*dtor)(void*); __ITabT_<I>_<m> <m>_fn; ... }; */
+  SB_PUTS ("struct __ITab_");
+  SB_PUTS (iface_name);
+  SB_PUTS (" {\n");
+  SB_PUTS ("void (*dtor)(void*);\n");
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    node_t spec, mid, plist;
+    int ret_ptr;
+    if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+    SB_PUTS ("__ITabT_");
+    SB_PUTS (iface_name);
+    VARR_PUSH (char, sb, '_');
+    SB_PUTS (mid->u.s.s);
+    VARR_PUSH (char, sb, ' ');
+    SB_PUTS (mid->u.s.s);
+    SB_PUTS ("_fn;\n");
   }
   SB_PUTS ("};\n");
 
@@ -8033,6 +8049,7 @@ static int any_thunk_register_p (c2m_ctx_t c2m_ctx, const char *thunk_name) {
    both cases.  No closures: each thunk captures only the concrete TYPE. */
 static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
                                      const char *struct_name, const char *concrete_name,
+                                     const char *const *direct_names,
                                      const char **factory_name_out) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
@@ -8057,6 +8074,16 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
   if (iface == NULL || iface->code != N_INTERFACE) return NULL;
   members = TAG_MEMBER_LIST (iface);
 
+  /* The thunks/factories name C in casts and parameter types.  When C is a
+     generic specialization (__generic_List_int, ...) its parser typename was
+     registered in whatever scope instantiated it, not the NULL scope this
+     reparse runs in, so seed it there (same fix as synthesize_defer_thunk_items;
+     without it `any<I>(&list)` failed to parse and crashed). */
+  {
+    node_t cid = build_id (c2m_ctx, concrete_name, no_pos);
+    if (!tpname_find (c2m_ctx, cid, NULL, NULL)) tpname_add (c2m_ctx, cid, NULL, TRUE);
+  }
+
 #define SB_PUTS(s) varr_str_push (sb, (s))
 
   VARR_CREATE (char, sb, alloc, 1024);
@@ -8074,12 +8101,17 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
 #define THUNK_FIRST_TIME(thunk_name)                                          \
   any_thunk_register_p (c2m_ctx, (thunk_name))
 
-  /* One forwarding thunk per interface method. */
+  /* One forwarding thunk per interface method, except where the class method
+     itself fits the slot exactly (DIRECT_NAMES[k] != NULL, k = index among the
+     interface's methods): then the itable points straight at the method. */
+  int slot_k = -1;
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
     node_t spec, mid, plist;
     int ret_ptr, idx, nparams, is_void, define_p;
     char thunk_name[512];
     if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+    slot_k++;
+    if (direct_names != NULL && direct_names[slot_k] != NULL) continue;
     is_void = (ret_ptr == 0 && any_specs_are_void (spec));
     snprintf (thunk_name, sizeof (thunk_name), "__thunk_%s_%s", mid->u.s.s,
               concrete_name);
@@ -8150,10 +8182,22 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
   SB_PUTS (concrete_name);
   SB_PUTS (" = { __thunk_dtor_");
   SB_PUTS (concrete_name);
+  slot_k = -1;
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
     node_t spec, mid, plist;
     int ret_ptr;
     if (!any_extract_method (m, &spec, &mid, &ret_ptr, &plist)) continue;
+    slot_k++;
+    if (direct_names != NULL && direct_names[slot_k] != NULL) {
+      /* (__ITabT_<I>_<m>) <placeholder resolved by check to C's method> */
+      SB_PUTS (", (__ITabT_");
+      SB_PUTS (iface_name);
+      VARR_PUSH (char, sb, '_');
+      SB_PUTS (mid->u.s.s);
+      SB_PUTS (") ");
+      SB_PUTS (direct_names[slot_k]);
+      continue;
+    }
     SB_PUTS (", __thunk_");
     SB_PUTS (mid->u.s.s);
     VARR_PUSH (char, sb, '_');

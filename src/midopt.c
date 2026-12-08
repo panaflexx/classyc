@@ -3524,6 +3524,45 @@ static void midopt_seed_from_free_funcs (c2m_ctx_t c2m_ctx, node_t n) {
     midopt_seed_from_free_funcs (c2m_ctx, c);
 }
 
+/* A function named in a static initializer has its address stored, so it
+   must exist as a MIR item even when gen would open-code direct calls to it
+   (midopt_mark_from_expr_node skips those accessors unless under N_ADDR). */
+static void midopt_keep_funcs_in_init (node_t n) {
+  if (n == NULL) return;
+  if (n->code == N_ID && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
+    struct expr *e = (struct expr *) n->attr;
+    if (e->type != NULL && e->def_node != NULL && e->def_node != (node_t) (intptr_t) 1
+        && e->def_node != (node_t) (intptr_t) 2 && e->def_node->code == N_FUNC_DEF)
+      midopt_mark_keep (e->def_node);
+  }
+  if (!midopt_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) midopt_keep_funcs_in_init (c);
+}
+
+/* File-scope initializers are live roots too: a static table of function
+   pointers (Any/Ref itables today, vtables later) may be the only reference
+   to a class method, e.g. `static const struct __ITab_I t = { ..., m };`.
+   Only top-level items are visited, so initializers of locals inside a
+   (possibly dead) method do not keep anything alive. */
+static void midopt_seed_from_file_scope_inits (c2m_ctx_t c2m_ctx, node_t module) {
+  node_t items;
+  if (module == NULL || !midopt_node_has_ops (module->code)) return;
+  items = NL_HEAD (module->u.ops);
+  if (items == NULL || !midopt_node_has_ops (items->code)) return;
+  for (node_t it = NL_HEAD (items->u.ops); it != NULL; it = NL_NEXT (it)) {
+    /* A declaration with several declarators is an N_LIST of N_SPEC_DECLs. */
+    node_t first = it->code == N_LIST ? NL_HEAD (it->u.ops) : it;
+    for (node_t d = first; d != NULL; d = it->code == N_LIST ? NL_NEXT (d) : NULL) {
+      node_t init;
+      if (d->code != N_SPEC_DECL) continue;
+      init = SPEC_DECL_INIT (d);
+      if (init == NULL || init->code == N_IGNORE) continue;
+      midopt_keep_funcs_in_init (init);
+      midopt_collect_uses (c2m_ctx, init, NULL);
+    }
+  }
+}
+
 /* ── MIR stats (Phase A instrumentation) ─────────────────────────────────── */
 
 static void midopt_dump_mir_stats (c2m_ctx_t c2m_ctx, MIR_module_t m) {
@@ -4134,6 +4173,7 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
   /* 1) Seed ONLY from free functions (and nested decls/ctors in them). */
   midopt_log ("phase 1: seed from free funcs");
   midopt_seed_from_free_funcs (c2m_ctx, module);
+  midopt_seed_from_file_scope_inits (c2m_ctx, module);
 
   /* 2) Method-level fixpoint (same-class name resolution for this->Foo). */
   midopt_log ("phase 2: method worklist (seeded %lu)",
