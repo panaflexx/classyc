@@ -3519,11 +3519,22 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
           if (ti_defines_typeinfo_p (it, 0)) { ti_anchor = it; break; }
       if (ti_anchor == NULL) return;
       for (it = NL_HEAD (items->u.ops); it != NULL; it = next) {
+        node_t before = ti_anchor;
         next = NL_NEXT (it);
         NL_REMOVE (items->u.ops, it);
         DLIST_INSERT_AFTER (node_t, root->u.ops, ti_anchor, it);
+        /* Items injected while IT is checked (the TypeInfo of a class it
+           creates, say) go before it: gen emits items in order. */
+        ti_anchor = before;
+        {
+          /* Thunks other helpers insert "before the current item" must
+             precede IT, not the user function that triggered injection. */
+          node_t saved_item = curr_module_item;
+          curr_module_item = it;
+          check_lambda_func_def (c2m_ctx, it);
+          curr_module_item = saved_item;
+        }
         ti_anchor = it;
-        check_lambda_func_def (c2m_ctx, it);
       }
     }
 
@@ -3942,6 +3953,287 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       return t;
     }
 
+    /* ── Func<R(A...)> (OOP Stage 4) ───────────────────────────────────────
+       The parser synthesizes class __Func_<sig> per signature (see
+       parse_func_instantiation).  Here: recognize it, print it back as
+       Func<...>, and convert functions / lambdas / function pointers / bound
+       methods to it. */
+    static int func_class_type_p (struct type *t) {
+      const char *n;
+      return t != NULL && t->mode == TM_CLASS && (n = class_type_name (t)) != NULL
+             && strncmp (n, "__Func_", 7) == 0;
+    }
+
+    /* "__Func_int_lint_r" -> "int(int)" (inverse of func_sig_encode); an
+       inner __Func_X in the signature prints as Func<...> too. */
+    static void func_sig_decode (const char *enc, char *out, size_t outsz) {
+      char raw[512];
+      size_t k = 0, o = 0;
+      for (const char *p = enc; *p != '\0' && k + 2 < sizeof (raw); p++) {
+        if (*p == '_' && p[1] != '\0') {
+          char c = p[1];
+          raw[k++] = c == 'u' ? '_' : c == 'p' ? '*' : c == 'l' ? '(' : c == 'r' ? ')'
+                     : c == 'c' ? ',' : ' ';
+          p++;
+        } else {
+          raw[k++] = *p;
+        }
+      }
+      raw[k] = '\0';
+      for (const char *p = raw; *p != '\0' && o + 1 < outsz;) {
+        if (strncmp (p, "__Func_", 7) == 0) {
+          char inner[512], dec[512];
+          size_t n = 0;
+          p += 7;
+          while ((isalnum ((unsigned char) *p) || *p == '_') && n + 1 < sizeof (inner))
+            inner[n++] = *p++;
+          inner[n] = '\0';
+          func_sig_decode (inner, dec, sizeof (dec));
+          o += snprintf (out + o, outsz - o, "Func<%s>", dec);
+          if (o >= outsz) o = outsz - 1;
+        } else {
+          out[o++] = *p++;
+        }
+      }
+      out[o] = '\0';
+    }
+
+    static const char *func_sig_text (c2m_ctx_t c2m_ctx, const char *cname) {
+      static char buf[512];
+      (void) c2m_ctx;
+      func_sig_decode (cname + 7, buf, sizeof (buf));
+      return buf;
+    }
+
+    /* "Func<int(int)>" for diagnostics; nested Funcs print as Func<...> too. */
+    static const char *func_type_display (c2m_ctx_t c2m_ctx, struct type *t) {
+      static char out[2][600]; /* two may appear in one message */
+      static int which = 0;
+      which ^= 1;
+      snprintf (out[which], sizeof (out[which]), "Func<%s>",
+                func_sig_text (c2m_ctx, class_type_name (t)));
+      return out[which];
+    }
+
+    /* The `__fn` member's function type: R (void*, A...). */
+    static struct func_type *func_class_fn_type (c2m_ctx_t c2m_ctx, struct type *t) {
+      struct type *ft = NULL;
+      if (class_field_offset (c2m_ctx, t->u.tag_type, "__fn", &ft) < 0 || ft == NULL
+          || ft->mode != TM_PTR || ft->u.ptr_type->mode != TM_FUNC)
+        return NULL;
+      return ft->u.ptr_type->u.func_type;
+    }
+
+    static int func_param_void_p (node_t p) {
+      struct decl_spec *ds = get_param_decl_spec (p);
+      return ds != NULL && ds->type != NULL && void_type_p (ds->type);
+    }
+
+    static int func_sig_type_ok_p (struct type *want, struct type *got) {
+      if (compatible_types_p (want, got, TRUE)) return TRUE;
+      /* String and char* are the same value. */
+      if ((builtin_string_type_p (want) || (want->mode == TM_PTR && char_type_p (want->u.ptr_type)))
+          && (builtin_string_type_p (got) || (got->mode == TM_PTR && char_type_p (got->u.ptr_type))))
+        return TRUE;
+      return FALSE;
+    }
+
+    /* Does a function of type FT fit Func class FC?  SKIP_THIS: FT is a
+       method type, whose first parameter is `this`. */
+    static int func_sig_match_p (c2m_ctx_t c2m_ctx, struct type *fc, struct func_type *ft,
+                                 int skip_this) {
+      struct func_type *want = func_class_fn_type (c2m_ctx, fc);
+      node_t wp, gp;
+      if (want == NULL || ft == NULL || ft->dots_p) return FALSE;
+      if (!void_type_p (want->ret_type) && !func_sig_type_ok_p (want->ret_type, ft->ret_type))
+        return FALSE;
+      wp = NL_NEXT (NL_HEAD (want->param_list->u.ops)); /* skip the void* target */
+      gp = NL_HEAD (ft->param_list->u.ops);
+      if (skip_this && gp != NULL) gp = NL_NEXT (gp);
+      if (gp != NULL && NL_NEXT (gp) == NULL && func_param_void_p (gp)) gp = NULL; /* f(void) */
+      for (; wp != NULL && gp != NULL; wp = NL_NEXT (wp), gp = NL_NEXT (gp))
+        if (!func_sig_type_ok_p (get_param_decl_spec (wp)->type, get_param_decl_spec (gp)->type))
+          return FALSE;
+      return wp == NULL && gp == NULL;
+    }
+
+    /* Replace ARG in PARENT_LIST by NEW_NODE and check it. */
+    static node_t func_replace_arg (c2m_ctx_t c2m_ctx, node_t parent_list, node_t arg,
+                                    node_t new_node) {
+      DLIST_INSERT_BEFORE (node_t, parent_list->u.ops, arg, new_node);
+      NL_REMOVE (parent_list->u.ops, arg);
+      check (c2m_ctx, new_node, parent_list);
+      return new_node;
+    }
+
+    /* Split the signature text "R(A,B)" of FC into its return type and
+       parameter type texts (pointers into BUF). */
+    static int func_sig_split (c2m_ctx_t c2m_ctx, struct type *fc, char *buf, size_t bufsz,
+                               const char **ret, const char **params, int max, int *n) {
+      char *lp, *rp, *p;
+      snprintf (buf, bufsz, "%s", func_sig_text (c2m_ctx, class_type_name (fc)));
+      if ((lp = strchr (buf, '(')) == NULL || (rp = strrchr (buf, ')')) == NULL) return FALSE;
+      *lp = '\0';
+      *rp = '\0';
+      *ret = buf;
+      *n = 0;
+      p = lp + 1;
+      if (*p == '\0') return TRUE;
+      while (*n < max) {
+        char *c = strchr (p, ',');
+        params[(*n)++] = p;
+        if (c == NULL) break;
+        *c = '\0';
+        p = c + 1;
+      }
+      return TRUE;
+    }
+
+    /* obj.M as a Func: per (class, method, signature) a thunk calling
+       ((C*) t).M (...) and a binder; returns the binder's name. */
+    static const char *ensure_func_binder (c2m_ctx_t c2m_ctx, struct type *fc, const char *cls,
+                                           const char *meth) {
+      char key[600], name[600], sigbuf[512];
+      const char *ret, *params[32], *mangled = class_type_name (fc) + 7;
+      int n, void_p;
+      VARR (char) * sb;
+      snprintf (name, sizeof (name), "__func_bind_%s_%s_%s", cls, meth, mangled);
+      if (ti_registered_p (c2m_ctx, name)) return uniq_cstr (c2m_ctx, name).s;
+      snprintf (key, sizeof (key), "%s", name);
+      ti_register (c2m_ctx, uniq_cstr (c2m_ctx, key).s);
+      func_sig_split (c2m_ctx, fc, sigbuf, sizeof (sigbuf), &ret, params, 32, &n);
+      void_p = strcmp (ret, "void") == 0;
+      VARR_CREATE (char, sb, c2m_alloc (c2m_ctx), 512);
+#define FB_PUTS(s) varr_str_push (sb, (s))
+#define FB_PARAMS(lead)                                     \
+      for (int k = 0; k < n; k++) {                         \
+        char b[24];                                         \
+        if (k > 0 || (lead)) FB_PUTS (", ");                \
+        FB_PUTS (params[k]);                                \
+        snprintf (b, sizeof (b), " __a%d", k);              \
+        FB_PUTS (b);                                        \
+      }
+#define FB_ARGS()                                           \
+      for (int k = 0; k < n; k++) {                         \
+        char b[24];                                         \
+        snprintf (b, sizeof (b), "%s__a%d", k > 0 ? ", " : "", k); \
+        FB_PUTS (b);                                        \
+      }
+      FB_PUTS ("static ");
+      FB_PUTS (ret);
+      FB_PUTS (" __fthunk_m_");
+      FB_PUTS (name + 12);
+      FB_PUTS (" (void* __t");
+      FB_PARAMS (TRUE);
+      FB_PUTS (") { ");
+      if (!void_p) FB_PUTS ("return ");
+      FB_PUTS ("((");
+      FB_PUTS (cls);
+      FB_PUTS (" *) __t).");
+      FB_PUTS (meth);
+      FB_PUTS (" (");
+      FB_ARGS ();
+      FB_PUTS ("); }\nstatic ");
+      FB_PUTS (class_type_name (fc));
+      FB_PUTS (" ");
+      FB_PUTS (name);
+      FB_PUTS (" (");
+      FB_PUTS (cls);
+      FB_PUTS (" *__o) { if (__o == 0) throw new NullException (\"method ");
+      FB_PUTS (meth);
+      FB_PUTS (" bound to a null object\"); ");
+      FB_PUTS (class_type_name (fc));
+      FB_PUTS (" __f; __f.__fn = __fthunk_m_");
+      FB_PUTS (name + 12);
+      FB_PUTS ("; __f.__target = (void *) __o; return __f; }\n;\n");
+#undef FB_ARGS
+#undef FB_PARAMS
+#undef FB_PUTS
+      VARR_PUSH (char, sb, '\0');
+      inject_typeinfo_items (c2m_ctx, parse_synth_items (c2m_ctx, VARR_ADDR (char, sb)));
+      VARR_DESTROY (char, sb);
+      return uniq_cstr (c2m_ctx, name).s;
+    }
+
+    /* ARG placed where Func class FC is expected: functions, non-capturing
+       lambdas, function pointers, 0, and bound methods (obj.M) convert.  On a
+       mismatch: one error, and ARG becomes the empty Func (no follow-ons). */
+    static node_t try_coerce_to_func (c2m_ctx_t c2m_ctx, node_t parent_list, node_t arg,
+                                      struct type *fc) {
+      struct expr *ae = arg->attr;
+      struct type *at;
+      pos_t pos = POS (arg);
+      char nm[600];
+      node_t call, cast, val = arg;
+
+      if (ae == NULL || (at = ae->type) == NULL) return NULL;
+      if (at->mode == TM_CLASS && at->u.tag_type == fc->u.tag_type) return NULL; /* same Func */
+      struct type *aft = at->mode == TM_FUNC ? at
+                         : at->mode == TM_PTR && at->u.ptr_type->mode == TM_FUNC ? at->u.ptr_type
+                                                                                  : NULL;
+      if ((arg->code == N_FIELD || arg->code == N_DEREF_FIELD) && aft != NULL
+          && aft->u.func_type->class_scope != NULL) {
+        /* obj.M / p->M naming a method: bind it. */
+        node_t obj = NL_HEAD (arg->u.ops), mid = NL_NEXT (obj);
+        struct expr *oe = obj->attr;
+        struct type *ot = oe != NULL ? oe->type : NULL, *ct;
+        const char *cls = NULL, *binder;
+        node_t args;
+        ct = ot == NULL ? NULL : ot->mode == TM_PTR ? ot->u.ptr_type : ot;
+        if (mid != NULL && mid->code == N_ID && ct != NULL && ct->mode == TM_CLASS)
+          cls = class_type_name (ct);
+        if (cls == NULL) {
+          error (c2m_ctx, pos, "cannot convert this method to %s", func_type_display (c2m_ctx, fc));
+          val = NULL;
+        } else if (!func_sig_match_p (c2m_ctx, fc, aft->u.func_type, TRUE)) {
+          error (c2m_ctx, pos, "method %s.%s does not match %s", cls, mid->u.s.s,
+                 func_type_display (c2m_ctx, fc));
+          val = NULL;
+        } else {
+          binder = ensure_func_binder (c2m_ctx, fc, cls, mid->u.s.s);
+          NL_REMOVE (arg->u.ops, obj);
+          if (ot->mode != TM_PTR) obj = new_pos_node1 (c2m_ctx, N_ADDR, pos, obj);
+          args = new_pos_node1 (c2m_ctx, N_LIST, pos, obj);
+          call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, binder, pos), args);
+          return func_replace_arg (c2m_ctx, parent_list, arg, call);
+        }
+      } else if (null_const_p (ae, at)) {
+        /* 0 / NULL: the empty Func. */
+      } else if (aft != NULL) {
+        /* functions, lambdas and function pointers */
+        if (!func_sig_match_p (c2m_ctx, fc, aft->u.func_type, FALSE)) {
+          error (c2m_ctx, pos, "function does not match %s", func_type_display (c2m_ctx, fc));
+          val = NULL;
+        }
+      } else {
+        error (c2m_ctx, pos, "cannot convert %s to %s",
+               func_class_type_p (at) ? func_type_display (c2m_ctx, at)
+                                      : type_reflection_name (c2m_ctx, at, FALSE),
+               func_type_display (c2m_ctx, fc));
+        val = NULL;
+      }
+      /* __func_from_fp_<sig> ((void *) val), or the empty Func on error. */
+      snprintf (nm, sizeof (nm), "__func_from_fp_%s", class_type_name (fc) + 7);
+      call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, pos),
+                            new_node (c2m_ctx, N_LIST));
+      DLIST_INSERT_BEFORE (node_t, parent_list->u.ops, arg, call);
+      NL_REMOVE (parent_list->u.ops, arg); /* before it joins the cast */
+      if (val == NULL) val = new_i_node (c2m_ctx, 0, pos);
+      cast = new_pos_node2 (c2m_ctx, N_CAST, pos,
+                            new_pos_node2 (c2m_ctx, N_TYPE, pos,
+                                           new_pos_node1 (c2m_ctx, N_LIST, pos,
+                                                          new_pos_node (c2m_ctx, N_VOID, pos)),
+                                           new_pos_node2 (c2m_ctx, N_DECL, pos,
+                                                          new_node (c2m_ctx, N_IGNORE),
+                                                          new_pos_node1 (c2m_ctx, N_LIST, pos,
+                                                                         new_pos_node1 (c2m_ctx, N_POINTER, pos,
+                                                                                        new_node (c2m_ctx, N_LIST))))),
+                            val);
+      op_append (c2m_ctx, NL_EL (call->u.ops, 1), cast);
+      check (c2m_ctx, call, parent_list);
+      return call;
+    }
+
     /* Implicit erasure: when ARG (currently a concrete C*) is being placed where
        an erased handle __Any_I* is expected, and C structurally satisfies I,
        transparently rewrite ARG in PARENT_LIST as `any<I>(arg)` and check it.
@@ -3959,6 +4251,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       pos_t pos;
 
       if (parent_list == NULL || arg == NULL || target == NULL) return NULL;
+      if (func_class_type_p (target)) return try_coerce_to_func (c2m_ctx, parent_list, arg, target);
       /* Ref<I> target (by value): a C* satisfying I, an Any<I>* handle, or an
          Any<I> handle value becomes ref<I>(arg). */
       if (target->mode == TM_CLASS && (sname = class_type_name (target)) != NULL
@@ -4745,6 +5038,49 @@ static int build_type_spec_nodes (c2m_ctx_t c2m_ctx, struct type *t, pos_t pos, 
   }
   case TM_DICT: add_type_spec (c2m_ctx, specs, N_DICT, pos); return TRUE;
   default: return FALSE;
+  }
+}
+
+static int lambda_typed_p (node_t params);
+
+/* An untyped lambda  x => ...  placed where Func<R(A...)> is expected takes
+   its parameter types from the signature: rewrite its N_ID params into typed
+   ones before it is checked (OOP 4). */
+static void func_prime_lambda (c2m_ctx_t c2m_ctx, node_t lam, struct type *target) {
+  struct func_type *ft;
+  node_t params, wp, np;
+  pos_t pos;
+  if (lam == NULL || lam->code != N_LAMBDA || lam->attr != NULL || !func_class_type_p (target))
+    return;
+  params = NL_HEAD (lam->u.ops);
+  if (lambda_typed_p (params) || (ft = func_class_fn_type (c2m_ctx, target)) == NULL) return;
+  pos = POS (lam);
+  wp = NL_NEXT (NL_HEAD (ft->param_list->u.ops)); /* skip the void* target */
+  if ((int) NL_LENGTH (params->u.ops) != (int) NL_LENGTH (ft->param_list->u.ops) - 1) {
+    error (c2m_ctx, pos, "lambda takes %u parameter%s but %s takes %u",
+           (unsigned) NL_LENGTH (params->u.ops), NL_LENGTH (params->u.ops) == 1 ? "" : "s",
+           func_type_display (c2m_ctx, target), (unsigned) NL_LENGTH (ft->param_list->u.ops) - 1);
+    {
+      /* Reported: let it become the empty Func, without follow-on errors. */
+      DLIST_LINK (node_t) saved_link = lam->op_link;
+      *lam = *new_i_node (c2m_ctx, 0, pos);
+      lam->op_link = saved_link;
+    }
+    return;
+  }
+  for (node_t p = NL_HEAD (params->u.ops); p != NULL; p = np, wp = NL_NEXT (wp)) {
+    node_t specs = new_node (c2m_ctx, N_LIST), decl_ops = new_node (c2m_ctx, N_LIST), sd;
+    np = NL_NEXT (p);
+    if (p->code != N_ID) continue;
+    if (!build_type_spec_nodes (c2m_ctx, get_param_decl_spec (wp)->type, pos, specs, decl_ops)) {
+      error (c2m_ctx, pos, "cannot express the type of lambda parameter '%s'", p->u.s.s);
+      return;
+    }
+    sd = build_spec_decl (c2m_ctx, pos, specs,
+                          new_pos_node2 (c2m_ctx, N_DECL, pos, copy_node (c2m_ctx, p), decl_ops),
+                          NULL, NULL, NULL);
+    DLIST_INSERT_BEFORE (node_t, params->u.ops, p, sd);
+    NL_REMOVE (params->u.ops, p);
   }
 }
 
@@ -7238,6 +7574,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           }
         }
       }
+      func_prime_lambda (c2m_ctx, initializer, decl->decl_spec.type);
       check (c2m_ctx, initializer, decl_node);
       if (initializer->code != N_LIST) {
         /* `Ref<I> v = &obj;` (or = h / = *h). */
@@ -7297,6 +7634,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       *op1 = NL_HEAD (r->u.ops);
       *op2 = NL_NEXT (*op1);
       check (c2m_ctx, *op1, context);
+      if (r->code == N_ASSIGN && (*op1)->attr != NULL)
+        func_prime_lambda (c2m_ctx, *op2, ((struct expr *) (*op1)->attr)->type);
       check (c2m_ctx, *op2, context);
       *e1 = (*op1)->attr;
       *e2 = (*op2)->attr;
@@ -7309,6 +7648,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       *op1 = NL_HEAD (r->u.ops);
       *op2 = NL_NEXT (*op1);
       check (c2m_ctx, *op1, context);
+      if (r->code == N_CAST && (*op1)->attr != NULL)
+        func_prime_lambda (c2m_ctx, *op2, ((struct decl_spec *) (*op1)->attr)->type);
       check (c2m_ctx, *op2, context);
       *e2 = (*op2)->attr;
       *t2 = (*e2)->type;
@@ -8499,6 +8840,24 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       case N_GT:
       case N_GE:
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, r);
+        /* f == 0 / f != 0 on a Func: test its function slot (OOP 4). */
+        if ((r->code == N_EQ || r->code == N_NE)
+            && ((func_class_type_p (t1) && null_const_p (e2, t2))
+                || (func_class_type_p (t2) && null_const_p (e1, t1)))) {
+          node_t fop = func_class_type_p (t1) ? op1 : op2, other = fop == op1 ? op2 : op1, repl;
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          NL_REMOVE (r->u.ops, op1);
+          NL_REMOVE (r->u.ops, op2);
+          repl = new_pos_node2 (c2m_ctx, r->code, POS (r),
+                                new_pos_node2 (c2m_ctx, N_FIELD, POS (fop), fop,
+                                               build_id (c2m_ctx, "__fn", POS (fop))),
+                                other);
+          check (c2m_ctx, repl, context);
+          *r = *repl;
+          r->op_link = saved_link;
+          e = r->attr;
+          break;
+        }
         e = create_expr (c2m_ctx, r);
         e->type->mode = TM_BASIC;
         e->type->u.basic_type = TP_INT;
@@ -10221,6 +10580,9 @@ if (base != NULL && base->code == N_ID) {
                    && (t3->mode == TM_STRUCT || t3->mode == TM_UNION)
                    && t2->u.tag_type == t3->u.tag_type) {
           *e->type = *t2;
+        } else if (func_class_type_p (t2) && func_class_type_p (t3)
+                   && t2->u.tag_type == t3->u.tag_type) {
+          *e->type = *t2; /* Func<...> values (OOP 4) */
         } else if ((t2->mode == TM_PTR && null_const_p (e3, t3))
                    || (t3->mode == TM_PTR && null_const_p (e2, t2))) {
           e->type = null_const_p (e2, t2) ? t3 : t2;
@@ -10380,6 +10742,26 @@ if (base != NULL && base->code == N_ID) {
         int cast_lenient_p = (r->attr == (void *) (intptr_t) 1);
 
         process_type_bin_ops (c2m_ctx, r, &op1, &op2, &e2, &t2, r);
+        /* (Func<R(A)>) f: the Func conversion, spelled out (OOP 4). */
+        if (op1->attr != NULL && func_class_type_p (((struct decl_spec *) op1->attr)->type)) {
+          struct type *fct = ((struct decl_spec *) op1->attr)->type;
+          node_t conv = try_coerce_to_func (c2m_ctx, r, op2, fct);
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          if (conv == NULL) {
+            if (t2 == NULL || t2->mode != TM_CLASS || t2->u.tag_type != fct->u.tag_type) {
+              error (c2m_ctx, POS (r), "cannot convert to %s", func_type_display (c2m_ctx, fct));
+              e = create_expr (c2m_ctx, r);
+              *e->type = *fct;
+              break;
+            }
+            conv = op2;
+          }
+          NL_REMOVE (r->u.ops, conv);
+          *r = *conv;
+          r->op_link = saved_link;
+          e = r->attr;
+          break;
+        }
         e = create_expr (c2m_ctx, r);
         assert (op1->code == N_TYPE);
         decl_spec = op1->attr;
@@ -11521,6 +11903,23 @@ if (base != NULL && base->code == N_ID) {
           check(c2m_ctx, op1, r);
           e1 = op1->attr;
           t1 = e1->type;
+          /* f (args) on a Func value or pointer: f.Invoke (args) (OOP 4). */
+          if (t1 != NULL
+              && (func_class_type_p (t1)
+                  || (t1->mode == TM_PTR && func_class_type_p (t1->u.ptr_type)))) {
+            node_t fld, repl;
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            NL_REMOVE (r->u.ops, op1);
+            NL_REMOVE (r->u.ops, arg_list);
+            fld = new_pos_node2 (c2m_ctx, t1->mode == TM_PTR ? N_DEREF_FIELD : N_FIELD, POS (op1),
+                                 op1, build_id (c2m_ctx, "Invoke", POS (op1)));
+            repl = new_pos_node2 (c2m_ctx, N_CALL, POS (r), fld, arg_list);
+            check (c2m_ctx, repl, context);
+            *r = *repl;
+            r->op_link = saved_link;
+            e = r->attr;
+            break;
+          }
 	          // Check if this is a method call (N_FIELD: obj.method, N_DEREF_FIELD: ptr->method)
 	          if ((op1->code == N_FIELD || op1->code == N_DEREF_FIELD)) {
 	            node_t obj = NL_HEAD(op1->u.ops);        // Object (obj or ptr)
@@ -11624,6 +12023,7 @@ if (base != NULL && base->code == N_ID) {
 	                param = NL_HEAD(param_list->u.ops);
 	                for (arg = NL_HEAD(arg_list->u.ops); arg != NULL;) {
 	                  node_t arg_next = NL_NEXT(arg);
+	                  if (param != NULL) func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
 	                  if (!arg->attr) check(c2m_ctx, arg, r);
 	                  e2 = arg->attr;
 	                  if (param == NULL) {
@@ -11850,6 +12250,7 @@ if (base != NULL && base->code == N_ID) {
 		                        param = NL_HEAD (param_list->u.ops);
 		                        for (arg = NL_HEAD (arg_list->u.ops); arg != NULL;) {
 		                          node_t arg_next = NL_NEXT (arg);
+		                          if (param != NULL) func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
 		                          if (!arg->attr) check (c2m_ctx, arg, r);
 		                          e2 = arg->attr;
 		                          if (param == NULL) {
@@ -11901,8 +12302,28 @@ if (base != NULL && base->code == N_ID) {
 		                // Pre-check the user arguments so their types are known for
 	                // overload resolution (this runs before the implicit 'this' is
 	                // prepended below).
-	                for (node_t ua = NL_HEAD(arg_list->u.ops); ua != NULL; ua = NL_NEXT(ua))
-	                  if (!ua->attr) check(c2m_ctx, ua, r);
+	                {
+	                  /* x => ... passed for a Func<...> parameter (OOP 4). */
+	                  node_t fd0 = NULL;
+	                  int ai = 0, nargs0 = (int) NL_LENGTH(arg_list->u.ops);
+	                  for (node_t ua = NL_HEAD(arg_list->u.ops); ua != NULL; ua = NL_NEXT(ua), ai++) {
+	                    if (ua->code == N_LAMBDA && !ua->attr) {
+	                      if (fd0 == NULL) {
+	                        node_t mo = class_member_owner(c2m_ctx, obj_type->u.tag_type, method_id);
+	                        fd0 = find_def(c2m_ctx, S_REGULARS, method_id, mo, NULL);
+	                      }
+	                      if (fd0 != NULL && fd0->code == N_FUNC_DEF && fd0->attr != NULL
+	                          && ((decl_t) fd0->attr)->decl_spec.type->mode == TM_FUNC) {
+	                        node_t pl = ((decl_t) fd0->attr)->decl_spec.type->u.func_type->param_list;
+	                        int np = (int) NL_LENGTH(pl->u.ops);
+	                        node_t pp = NL_EL(pl->u.ops, ai + (np == nargs0 + 1 ? 1 : 0));
+	                        if (pp != NULL && (pp->code == N_SPEC_DECL || pp->code == N_TYPE))
+	                          func_prime_lambda(c2m_ctx, ua, get_param_decl_spec(pp)->type);
+	                      }
+	                    }
+	                    if (!ua->attr) check(c2m_ctx, ua, r);
+	                  }
+	                }
 
 	                // Find the method in the class scope.  When several overloads
 	                // share the name, pick the best match for the argument types.
@@ -12067,6 +12488,7 @@ if (base != NULL && base->code == N_ID) {
 	                param = NL_HEAD(param_list->u.ops);
 	                for (arg = NL_HEAD(arg_list->u.ops); arg != NULL;) {
 	                  node_t arg_next = NL_NEXT(arg);
+	                  if (param != NULL) func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
 	                  if (!arg->attr) check(c2m_ctx, arg, r);
 	                  e2 = arg->attr;
 	                  if (param == NULL) {
@@ -12331,6 +12753,8 @@ if (base != NULL && base->code == N_ID) {
         saved_call_arg_area_offset_before_args = curr_call_arg_area_offset;
         for (arg = first_arg; arg != NULL;) {
           node_t arg_next = NL_NEXT(arg);
+          if (param != NULL && start_param != NULL && start_param->code != N_ID)
+            func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
           check(c2m_ctx, arg, r);
           e2 = arg->attr;
           if (start_param == NULL || start_param->code == N_ID) { arg = arg_next; continue; } /* no params or ident list */
@@ -13686,6 +14110,7 @@ if (base != NULL && base->code == N_ID) {
 
     assert (type->mode == TM_FUNC);
     check_labels (c2m_ctx, labels, r);
+    func_prime_lambda (c2m_ctx, expr, type->u.func_type->ret_type);
     check (c2m_ctx, expr, r);
     ret_type = type->u.func_type->ret_type;
 

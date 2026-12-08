@@ -2498,6 +2498,8 @@ static int generic_template_incomplete_p (generic_tmpl_t *t) {
 static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, pos_t pos);
 static node_t parse_any_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
 static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
+static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
+static int func_type_start_p (c2m_ctx_t c2m_ctx, const char *name);
 static int ref_view_start_p (c2m_ctx_t c2m_ctx);
 static int any_close_angle_p (c2m_ctx_t c2m_ctx);
 static void any_consume_close_angle (c2m_ctx_t c2m_ctx);
@@ -3542,6 +3544,8 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
       base = parse_any_instantiation (c2m_ctx, POS (r));
     } else if (strcmp (r->u.s.s, "Ref") == 0 && ref_view_start_p (c2m_ctx)) {
       base = parse_ref_instantiation (c2m_ctx, POS (r));
+    } else if (func_type_start_p (c2m_ctx, r->u.s.s)) {
+      base = parse_func_instantiation (c2m_ctx, POS (r));
     } else if (C (T_CMP) && curr_token->node_code == N_LT && is_generic_class_p(c2m_ctx, r->u.s.s)) {
       base = parse_generic_instantiation(c2m_ctx, r->u.s.s, POS(r));
     } else {
@@ -6945,6 +6949,10 @@ DA (type_spec) {
         record_stop (c2m_ctx, any_mark, FALSE); /* commit: Ref<Interface> view */
         return parse_ref_instantiation (c2m_ctx, POS (any_id));
       }
+      if (any_id != NULL && any_id != err_node && func_type_start_p (c2m_ctx, any_id->u.s.s)) {
+        record_stop (c2m_ctx, any_mark, FALSE); /* commit: Func<R(A...)> */
+        return parse_func_instantiation (c2m_ctx, POS (any_id));
+      }
       record_stop (c2m_ctx, any_mark, TRUE); /* not Any<...>/Ref<...>: rewind */
     }
     P (typedef_name);
@@ -8229,6 +8237,7 @@ static const char *any_basic_type_kw (node_code_t c) {
   case N_BOOL:     return "bool";
   case N_STRING:   return "String";
   case N_DICT:     return "dict";
+  case N_CONST:    return "const";
   default:         return NULL;
   }
 }
@@ -8654,6 +8663,241 @@ static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
   synthesize_any_class (c2m_ctx, iface_id->u.s.s, pos);
   snprintf (nm, sizeof (nm), "__Ref_%s", iface_id->u.s.s);
   return build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, pos);
+}
+
+/* ── Func<R(A...)>: storable function values (OOP Stage 4) ──────────────────
+
+   `Func<int(String, int)>` names a compiler-synthesized value class, one per
+   signature:
+
+     class __Func_<sig> {
+       R (*__fn)(void*, A...);   // thunk: called with __target first
+       void* __target;           // function address, bound object, or env
+       void* __env;              // owned capture environment (Stage 4b), or 0
+       __Func_<sig> ();          // empty
+       R Invoke (A...);          // calls __fn; NullException when empty
+     };
+     static R __fthunk_fp_<sig> (void* t, A...)   // calls t as a C function
+     static __Func_<sig> __func_from_fp_<sig> (void* p)
+
+   The check phase converts functions, non-capturing lambdas, function
+   pointers and bound methods (obj.M) to it, and rewrites f (args) to
+   f.Invoke (args).  <sig> encodes the signature text reversibly (see
+   func_sig_encode), so diagnostics can print Func<...> again. */
+
+/* `Func <` where Func is the built-in (no user generic class named Func). */
+static int func_type_start_p (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  return strcmp (name, "Func") == 0 && C (T_CMP) && curr_token->node_code == N_LT
+         && !is_generic_class_p (c2m_ctx, "Func");
+}
+
+/* Signature text -> identifier suffix: [A-Za-z0-9] kept, '_' -> "_u",
+   '*' -> "_p", '(' -> "_l", ')' -> "_r", ',' -> "_c", ' ' -> "_s". */
+static void func_sig_encode (const char *sig, VARR (char) * out) {
+  for (const char *p = sig; *p != '\0'; p++) {
+    const char *e = NULL;
+    switch (*p) {
+    case '_': e = "_u"; break;
+    case '*': e = "_p"; break;
+    case '(': e = "_l"; break;
+    case ')': e = "_r"; break;
+    case ',': e = "_c"; break;
+    case ' ': e = "_s"; break;
+    default: VARR_PUSH (char, out, *p); continue;
+    }
+    for (; *e != '\0'; e++) VARR_PUSH (char, out, *e);
+  }
+}
+
+static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
+  node_t tn, spec, declr, decl_list, func = NULL, plist = NULL, cls;
+  int ret_ptr = 0, nparams = 0, void_p;
+  VARR (char) * sig, *sb;
+  const char *cname, *mangled;
+  size_t tstart, saved_idx;
+  token_t saved_tok;
+  node_t saved_scope, saved_class;
+
+  M (T_CMP); /* '<' */
+  tn = type_name (c2m_ctx, FALSE);
+  if (tn == err_node || tn == NULL) {
+    error (c2m_ctx, pos, "expected a function type in Func<...>, e.g. Func<int(int)>");
+    return build_id (c2m_ctx, "Func", pos);
+  }
+  if (any_close_angle_p (c2m_ctx))
+    any_consume_close_angle (c2m_ctx);
+  else
+    error (c2m_ctx, pos, "expected '>' to close Func<...>");
+  spec = NL_HEAD (tn->u.ops);
+  declr = NL_EL (tn->u.ops, 1);
+  decl_list = (declr != NULL && declr->code == N_DECL) ? NL_EL (declr->u.ops, 1) : NULL;
+  if (decl_list != NULL && decl_list->code == N_LIST)
+    for (node_t d = NL_HEAD (decl_list->u.ops); d != NULL; d = NL_NEXT (d)) {
+      if (d->code == N_POINTER && func == NULL) ret_ptr++;
+      else if (d->code == N_FUNC && func == NULL) func = d;
+      else func = err_node; /* anything else: not a plain R(A...) */
+    }
+  if (func == NULL || func == err_node) {
+    error (c2m_ctx, pos, "Func<...> takes a function type: Func<int(int)>, Func<void(String)>");
+    return build_id (c2m_ctx, "Func", pos);
+  }
+  plist = NL_HEAD (func->u.ops);
+
+  /* Canonical signature text: "R(A,B)" -- also the dedup key. */
+  VARR_CREATE (char, sig, alloc, 64);
+  any_append_specs (c2m_ctx, sig, spec);
+  for (int i = 0; i < ret_ptr; i++) VARR_PUSH (char, sig, '*');
+  void_p = ret_ptr == 0 && any_specs_are_void (spec);
+  VARR_PUSH (char, sig, '(');
+  if (!any_plist_empty_p (plist))
+    for (node_t pn = NL_HEAD (plist->u.ops); pn != NULL; pn = NL_NEXT (pn)) {
+      if (pn->code != N_SPEC_DECL && pn->code != N_TYPE) {
+        error (c2m_ctx, pos, "Func<...>: variadic and old-style parameters are not supported");
+        continue;
+      }
+      if (nparams++ > 0) VARR_PUSH (char, sig, ',');
+      any_append_param (c2m_ctx, sig, pn, 0, FALSE);
+    }
+  VARR_PUSH (char, sig, ')');
+  VARR_PUSH (char, sig, '\0');
+
+  VARR_CREATE (char, sb, alloc, 1024);
+  {
+    VARR (char) * nm;
+    VARR_CREATE (char, nm, alloc, 64);
+    varr_str_push (nm, "__Func_");
+    func_sig_encode (VARR_ADDR (char, sig), nm);
+    VARR_PUSH (char, nm, '\0');
+    cname = uniq_cstr (c2m_ctx, VARR_ADDR (char, nm)).s;
+    mangled = cname + 7;
+    VARR_DESTROY (char, nm);
+  }
+  for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++)
+    if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, cname) == 0) {
+      VARR_DESTROY (char, sig);
+      VARR_DESTROY (char, sb);
+      return build_id (c2m_ctx, cname, pos);
+    }
+
+#define SB_PUTS(s) varr_str_push (sb, (s))
+#define SB_RET()                                                   \
+  do {                                                             \
+    any_append_specs (c2m_ctx, sb, spec);                          \
+    for (int _i = 0; _i < ret_ptr; _i++) VARR_PUSH (char, sb, '*'); \
+  } while (0)
+#define SB_PARAMS(names, lead)                                                  \
+  do {                                                                          \
+    int _k = 0;                                                                 \
+    if (!any_plist_empty_p (plist))                                             \
+      for (node_t _pn = NL_HEAD (plist->u.ops); _pn != NULL; _pn = NL_NEXT (_pn)) { \
+        if (_pn->code != N_SPEC_DECL && _pn->code != N_TYPE) continue;          \
+        if (_k > 0 || (lead)) SB_PUTS (", ");                                   \
+        any_append_param (c2m_ctx, sb, _pn, _k++, (names));                     \
+      }                                                                         \
+  } while (0)
+#define SB_ARGS(lead)                                     \
+  do {                                                    \
+    char _b[32];                                          \
+    for (int _k = 0; _k < nparams; _k++) {                \
+      if (_k > 0 || (lead)) SB_PUTS (", ");               \
+      snprintf (_b, sizeof (_b), "__a%d", _k);            \
+      SB_PUTS (_b);                                       \
+    }                                                     \
+  } while (0)
+
+  /* class __Func_<sig> */
+  SB_PUTS ("class ");
+  SB_PUTS (cname);
+  SB_PUTS (" {\n");
+  SB_RET ();
+  SB_PUTS (" (*__fn)(void*");
+  SB_PARAMS (FALSE, TRUE);
+  SB_PUTS (");\nvoid* __target;\nvoid* __env;\n");
+  SB_PUTS (cname);
+  SB_PUTS (" () { __fn = 0; __target = 0; __env = 0; }\n");
+  SB_RET ();
+  SB_PUTS (" Invoke (");
+  SB_PARAMS (TRUE, FALSE);
+  SB_PUTS (") { if (__fn == 0) throw new NullException (\"call of an empty Func\"); ");
+  if (!void_p) SB_PUTS ("return ");
+  SB_PUTS ("__fn (__target");
+  SB_ARGS (TRUE);
+  SB_PUTS ("); }\n};\n");
+  /* Plain functions and non-capturing lambdas: __target is the function. */
+  SB_PUTS ("static ");
+  SB_RET ();
+  SB_PUTS (" __fthunk_fp_");
+  SB_PUTS (mangled);
+  SB_PUTS (" (void* __t");
+  SB_PARAMS (TRUE, TRUE);
+  SB_PUTS (") { ");
+  if (!void_p) SB_PUTS ("return ");
+  SB_PUTS ("((");
+  SB_RET ();
+  SB_PUTS (" (*)(");
+  SB_PARAMS (FALSE, FALSE);
+  SB_PUTS (")) __t)(");
+  SB_ARGS (FALSE);
+  SB_PUTS ("); }\n");
+  SB_PUTS ("static ");
+  SB_PUTS (cname);
+  SB_PUTS (" __func_from_fp_");
+  SB_PUTS (mangled);
+  SB_PUTS (" (void* __p) { ");
+  SB_PUTS (cname);
+  SB_PUTS (" __f; __f.__fn = __p != 0 ? __fthunk_fp_");
+  SB_PUTS (mangled);
+  SB_PUTS (" : 0; __f.__target = __p; return __f; }\n");
+  SB_PUTS (";\n"); /* spare lookahead */
+  VARR_PUSH (char, sb, '\0');
+#undef SB_ARGS
+#undef SB_PARAMS
+#undef SB_RET
+#undef SB_PUTS
+
+  if (c2m_options->debug_p)
+    fprintf (stderr, "=== synthesized Func<%s> ===\n%s\n", VARR_ADDR (char, sig), VARR_ADDR (char, sb));
+  VARR_DESTROY (char, sig);
+
+  tstart = lex_source_into_tokens (c2m_ctx, VARR_ADDR (char, sb), pos);
+  VARR_DESTROY (char, sb);
+  saved_idx = next_token_index;
+  saved_tok = curr_token;
+  saved_scope = curr_scope;
+  saved_class = parse_ctx->curr_class;
+  curr_scope = NULL;
+  parse_ctx->curr_class = NULL;
+  next_token_index = tstart;
+  read_token (c2m_ctx);
+  cls = new_node (c2m_ctx, N_LIST);
+  while (!C (';') && !C (T_EOFILE)) {
+    node_t item = TRY (declaration);
+    if (item == err_node) item = parse_synth_func_def (c2m_ctx);
+    if (item == NULL || item == err_node) break;
+    op_flat_append (c2m_ctx, cls, item);
+  }
+  curr_scope = saved_scope;
+  parse_ctx->curr_class = saved_class;
+  next_token_index = saved_idx;
+  curr_token = saved_tok;
+  {
+    generic_spec_t gs;
+    gs.orig_name = "Func";
+    gs.spec_name = cname;
+    gs.n_args = 0;
+    for (int _ai = 0; _ai < 4; _ai++) gs.args[_ai] = NULL;
+    VARR_PUSH (generic_spec_t, generic_specs, gs);
+  }
+  for (node_t it = NL_HEAD (cls->u.ops); it != NULL;) {
+    node_t nxt = NL_NEXT (it);
+    NL_REMOVE (cls->u.ops, it);
+    VARR_PUSH (node_t, pending_lambdas, it);
+    it = nxt;
+  }
+  return build_id (c2m_ctx, cname, pos);
 }
 
 /* Parse one synthesized top-level function definition from the current token

@@ -206,20 +206,41 @@ midopt would otherwise prune.
 
 ```c
 class Counter {
-    int n;
-    Event<int> Changed;
-    void Inc () { n++; Changed.Fire (n); }
+    int N;
+    Event<void(int)> Changed;
+    void Inc () { N++; Changed (N); }
 };
 
 Counter c = Counter ();
 String label = "count";
 c.Changed += (int v) => printf ("%s=%d\n", label, v);   // capture is stored
-Func<int, int> twice = (int x) => x * 2;
+Func<int(int)> twice = x => x * 2;                      // types from the Func
+Func<void(String)> log = Log;                           // a named function
+Func<int()> next = counter.Next;                        // a bound method
 ```
 
-A capturing lambda becomes `{ fn, env* }`. The environment is a
-compiler-generated polymorphic class, so its destructor and its type
-both come from the normal machinery.
+`Func<R(A...)>` is a small value `{ fn, target, env }`, one class per
+signature (void returns are `Func<void(...)>`; there is no separate
+`Action`). Named functions, non-capturing lambdas, function pointers and
+bound methods (`obj.M`, virtual ones dispatch) allocate nothing. Call with
+`f (x)` or `f.Invoke (x)`; an empty Func (the default, or `= 0`) compares
+equal to 0, and calling it throws `NullException`.
+
+Captures are by value, taken when the lambda is created (assigning to a
+captured variable inside it is an error). Strings are copied, Funcs are
+cloned, class pointers are copied but not owned, and capturing a by-value
+object whose class has a destructor is an error. Methods capture `this`,
+which must outlive the closure. The environment is a compiler-generated
+class derived from a prelude `Closure` (virtual `Clone` and destructor);
+it follows String lifetime rules: a local Func is freed when its function
+returns, a returned one passes to the caller, and storing one in a field,
+collection or Event clones it, the owner freeing the clone.
+
+`Event<void(...)>`: `+=` adds a handler, `-=` removes the most recent
+handler with the same function and the same captured values, `Clear ()`,
+`Count`, and `Changed (n)` / `Changed.Fire (n)` run the handlers in order
+(a throw propagates). Lambdas passed straight to `Where` / `Map` and the
+other built-in higher-order functions stay open-coded.
 
 ### Properties
 
@@ -431,8 +452,20 @@ Each stage stands on its own and leaves existing programs working.
       local assigned in a handler just before a throw can be lost when
       read in an outer handler of the same function.
       Tests: `sketch/oop-3d-exceptions*.cy`, `sketch/oop-2b-exceptions*.cy`.
-- [ ] **4. Storable closures.** `Func<>`, `Event<>`, environments as
-      polymorphic classes.
+- [ ] **4. Storable closures.** `Func<R(A...)>`, `Event<void(...)>`,
+      environments as polymorphic classes.
+  - [x] **4a. Func values.** `Func<R(A...)>` (a parser-synthesized class
+        per signature), from named functions, function pointers,
+        non-capturing lambdas (untyped ones take their parameter types
+        from the Func), bound methods (`obj.M` / `p->M`, a per-method
+        thunk; virtuals dispatch) and `0`; in initializers, assignments,
+        arguments, returns, casts and `?:`; as fields, globals and
+        `List` / `Map` elements. `f (x)`, `f.Invoke (x)`, `f == 0`; an
+        empty call throws `NullException`. Errors: signature mismatch
+        (function, method, lambda arity), non-function values, Funcs of
+        another signature. Tests: `sketch/oop-4a-func*.cy`.
+  - [ ] **4b. Capturing lambdas.** Environments, clone on store, frees.
+  - [ ] **4c. Events.** `Event<void(...)>`.
 - [ ] **5. Polish.** Devirtualization, properties, generic constraints
       (`where T : I`), `[[reflect]]` method tables and `Invoke`.
 
