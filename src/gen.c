@@ -11410,12 +11410,24 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           op_t obj = gen_rt_call (c2m_ctx, cy_exc_handler_enter_proto, cy_exc_handler_enter_item,
                                   0, NULL);
           obj = force_reg (c2m_ctx, obj, MIR_T_I64);
-          if (evar != NULL) evar->exc_var_p = TRUE;
-          if (evar != NULL && !evar->reg_p)
-            emit2 (c2m_ctx, MIR_MOV,
-                   MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) evar->offset,
-                                   MIR_reg (ctx, FP_NAME, curr_func->u.func), 0, 1),
-                   obj.mir_op);
+          if (evar != NULL) {
+            /* Store through the variable's own operand: a register or a
+               frame slot, whichever the allocator chose. */
+            node_t declr = NL_EL (decl_node->u.ops, 1);
+            node_t vid = declr != NULL && declr->code == N_DECL ? NL_HEAD (declr->u.ops) : NULL;
+            evar->exc_var_p = TRUE;
+            if (vid != NULL && vid->code == N_ID) {
+              op_t var;
+              if (vid->attr == NULL) {
+                node_t saved_scope = curr_scope;
+                curr_scope = evar->scope;
+                check (c2m_ctx, vid, NULL);
+                curr_scope = saved_scope;
+              }
+              var = gen (c2m_ctx, vid, NULL, NULL, FALSE, NULL, NULL);
+              emit2 (c2m_ctx, MIR_MOV, var.mir_op, obj.mir_op);
+            }
+          }
         } else {
           if (evar != NULL && !evar->reg_p) {
             op_t src = gen_rt_call (c2m_ctx, cy_exc_current_proto, cy_exc_current_item, 0, NULL);

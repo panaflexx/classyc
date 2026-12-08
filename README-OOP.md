@@ -373,7 +373,16 @@ Each stage stands on its own and leaves existing programs working.
       lenient modes and collections, and a TypeInfo-driven rewrite would
       add risk without changing behaviour.
       Tests: `sketch/oop-2c-json.cy`.
-- [ ] **3. Inheritance and virtuals.** Object header, `GetType ()`,
+- [x] **3a. Single inheritance (no virtuals).** `class C : B`, base
+      data members as a layout prefix, inherited fields and methods,
+      implicit `C*` -> `B*` upcast, `: base (...)` constructor chaining
+      (or the implicit zero-argument base constructor), base-first
+      constructors / derived-first destructors, `base.M ()`,
+      `TypeInfo.Base`, so `catch (B e)` catches a thrown `C`. Errors for
+      slicing, implicit downcasts, and missing base constructors.
+      Methods dispatch statically by declared type until 3b.
+      Tests: `sketch/oop-3a-inherit*.cy`.
+- [ ] **3. Inheritance and virtuals (rest).** Object header, `GetType ()`,
       `is` / `as`, `: Base`, `base`,
       TypeInfo / vtable / itable emission in gen,
       `virtual` / `override` / `abstract` / `sealed`, virtual

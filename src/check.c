@@ -3047,6 +3047,23 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       }
     }
 
+    /* ── Single inheritance (OOP 3a) ── */
+    /* Is class node D the same as, or derived from, class node B? */
+    static int class_derives_from_p (c2m_ctx_t c2m_ctx, node_t d, node_t b) {
+      for (; d != NULL; d = class_base_of (c2m_ctx, d))
+        if (d == b) return TRUE;
+      return FALSE;
+    }
+
+    /* The nearest class in TAG's base chain (TAG itself first) whose own scope
+       declares ID; TAG when none does (so callers report "not found" as before). */
+    static node_t class_member_owner (c2m_ctx_t c2m_ctx, node_t tag, node_t id) {
+      symbol_t sym;
+      for (node_t c = tag; c != NULL; c = class_base_of (c2m_ctx, c))
+        if (symbol_find (c2m_ctx, S_REGULARS, id, c, &sym)) return c;
+      return tag;
+    }
+
     /* Like find_def, but returns the whole symbol (with its `defs` overload set)
        found by walking up from `scope`. */
     static int find_overload_sym (c2m_ctx_t c2m_ctx, node_t id, node_t scope, symbol_t *out) {
@@ -3622,6 +3639,19 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
         elem = t->u.arr_type->el_type;
       }
       if (elem != NULL) ti_emit (c2m_ctx, elem, fwd, defs);
+      /* Base class (OOP 3a): its record, for TypeInfo.Base / catch matching. */
+      struct type *base_t = NULL;
+      if (t->mode == TM_CLASS && t->u.tag_type != NULL) {
+        node_t b = class_base_of (c2m_ctx, t->u.tag_type);
+        if (b != NULL) {
+          base_t = create_type (c2m_ctx, NULL);
+          base_t->mode = TM_CLASS;
+          base_t->u.tag_type = b;
+          base_t->pos_node = b;
+          set_class_layout (c2m_ctx, b, base_t);
+          ti_emit (c2m_ctx, base_t, fwd, defs);
+        }
+      }
 
       if (ti_aggregate_p (c2m_ctx, t)) {
         node_t mlist = TAG_MEMBER_LIST (t->u.tag_type);
@@ -3660,10 +3690,17 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
         varr_str_push (defs, "0");
       }
       if (nfields > 0)
-        snprintf (buf, sizeof (buf), ", __tif_%s, %d, 0 };\n", sym + 5, nfields);
+        snprintf (buf, sizeof (buf), ", __tif_%s, %d, ", sym + 5, nfields);
       else
-        snprintf (buf, sizeof (buf), ", 0, 0, 0 };\n");
+        snprintf (buf, sizeof (buf), ", 0, 0, ");
       varr_str_push (defs, buf);
+      if (base_t != NULL) {
+        varr_str_push (defs, "&");
+        varr_str_push (defs, ti_sym (c2m_ctx, base_t));
+        varr_str_push (defs, " };\n");
+      } else {
+        varr_str_push (defs, "0 };\n");
+      }
     }
 
     /* Make __ti_<key> for T (and its reachable types) exist; return its name. */
@@ -3872,7 +3909,14 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
           error (c2m_ctx, POS (assign_node), "%s", msg);
         }
       } else if (left->mode == TM_CLASS ) {
-        if ((right->mode != TM_CLASS )
+        if (right->mode == TM_CLASS && left->u.tag_type != right->u.tag_type
+            && class_derives_from_p (c2m_ctx, right->u.tag_type, left->u.tag_type)) {
+          /* OOP 3a: copying a derived value into its base drops the derived
+             part (slicing). */
+          error (c2m_ctx, POS (assign_node),
+                 "cannot copy a %s into a %s value (slicing); use a %s* pointer",
+                 class_type_name (right), class_type_name (left), class_type_name (left));
+        } else if ((right->mode != TM_CLASS )
             || !compatible_types_p (left, right, TRUE)) {
           const char *cname;
           /* Very common mistake: assigning a `ClassName *` -- typically the
@@ -3925,9 +3969,24 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
                      ? "cannot return a by-value class for a pointer result"
                      : "cannot assign a by-value class to a pointer (use `auto x = f.Copy()`)");
             error (c2m_ctx, POS (assign_node), "%s", msg);
+        } else if (right->mode == TM_PTR && left->u.ptr_type->mode == TM_CLASS
+                   && right->u.ptr_type->mode == TM_CLASS
+                   && left->u.ptr_type->u.tag_type != right->u.ptr_type->u.tag_type
+                   && class_derives_from_p (c2m_ctx, left->u.ptr_type->u.tag_type,
+                                            right->u.ptr_type->u.tag_type)) {
+          /* OOP 3a: Base* -> Derived* needs an explicit cast. */
+          error (c2m_ctx, POS (assign_node),
+                 "implicit downcast from %s* to %s*; write (%s*) explicitly",
+                 class_type_name (right->u.ptr_type), class_type_name (left->u.ptr_type),
+                 class_type_name (left->u.ptr_type));
         } else if (right->mode != TM_PTR
                    || !(compatible_types_p (left->u.ptr_type, right->u.ptr_type, TRUE)
                         || (void_ptr_p (left) || void_ptr_p (right))
+                        /* Upcast (OOP 3a): Derived* -> Base*, same address. */
+                        || (left->u.ptr_type->mode == TM_CLASS
+                            && right->u.ptr_type->mode == TM_CLASS
+                            && class_derives_from_p (c2m_ctx, right->u.ptr_type->u.tag_type,
+                                                     left->u.ptr_type->u.tag_type))
                         || (left->u.ptr_type->mode == TM_ARR
                             && compatible_types_p (left->u.ptr_type->u.arr_type->el_type,
                                                    right->u.ptr_type, TRUE)))) {
@@ -7740,6 +7799,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
       if (class_tag == NULL || class_tag->code != N_CLASS) return FALSE;
       /* `m` must be a data member or method registered in the class scope. */
+      class_tag = class_member_owner (c2m_ctx, class_tag, r); /* inherited (OOP 3a) */
       if (!symbol_find (c2m_ctx, S_REGULARS, r, class_tag, &sym) || sym.def_node == NULL
           || (sym.def_node->code != N_MEMBER && sym.def_node->code != N_FUNC_DEF))
         return FALSE;
@@ -8152,6 +8212,30 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           check (c2m_ctx, r, context);
           e = r->attr;
           break;
+        }
+        /* `base` inside a method of a derived class (OOP 3a): `this` with the
+           base class's static type, so base.M () calls B's M statically. */
+        if (op1 == NULL && r->u.s.s != NULL && strcmp (r->u.s.s, "base") == 0
+            && curr_class != NULL) {
+          node_t ctag = curr_class->code == N_CLASS ? curr_class : NULL, b;
+          if (ctag == NULL && NL_HEAD (curr_class->u.ops) != NULL
+              && NL_HEAD (curr_class->u.ops)->code == N_ID)
+            ctag = find_def (c2m_ctx, S_REGULARS, NL_HEAD (curr_class->u.ops), curr_scope, NULL);
+          b = ctag != NULL && ctag->code == N_CLASS ? class_base_of (c2m_ctx, ctag) : NULL;
+          if (b != NULL
+              && find_def (c2m_ctx, S_REGULARS, build_id (c2m_ctx, "this", POS (r)), curr_scope,
+                           NULL) != NULL) {
+            struct type *bt = create_type (c2m_ctx, NULL);
+            r->u.s = uniq_cstr (c2m_ctx, "this");
+            check (c2m_ctx, r, context);
+            e = r->attr;
+            bt->mode = TM_CLASS;
+            bt->u.tag_type = b;
+            bt->pos_node = b;
+            set_class_layout (c2m_ctx, b, bt);
+            e->type = create_ptr_type (c2m_ctx, bt);
+            break;
+          }
         }
         e = create_expr (c2m_ctx, r);
         e->def_node = op1;
@@ -9682,6 +9766,20 @@ if (base != NULL && base->code == N_ID) {
             e->type->u.basic_type = TP_VOID;
             e->u.lvalue_node = NULL;
             break;
+          }
+        }
+        /* Inherited member (OOP 3a): look it up in the base class that declares
+           it.  B is a layout prefix of the receiver's class, so the receiver's
+           address is a valid B* as is. */
+        if (t1->mode == TM_CLASS && t1->u.tag_type != NULL && op2 != NULL && op2->code == N_ID) {
+          node_t owner = class_member_owner (c2m_ctx, t1->u.tag_type, op2);
+          if (owner != t1->u.tag_type) {
+            struct type *bt = create_type (c2m_ctx, NULL);
+            bt->mode = TM_CLASS;
+            bt->u.tag_type = owner;
+            bt->pos_node = owner;
+            set_class_layout (c2m_ctx, owner, bt);
+            t1 = bt;
           }
         }
         if (t1->mode != TM_STRUCT && t1->mode != TM_UNION && t1->mode != TM_CLASS && t1->mode != TM_DICT) {
@@ -11453,11 +11551,13 @@ if (base != NULL && base->code == N_ID) {
 	                // share the name, pick the best match for the argument types.
 	                symbol_t msym;
 	                node_t func_def = NULL;
-	                int have_msym = find_overload_sym(c2m_ctx, method_id, obj_type->u.tag_type, &msym);
+	                /* Inherited method (OOP 3a): resolve in the declaring base. */
+	                node_t mowner = class_member_owner(c2m_ctx, obj_type->u.tag_type, method_id);
+	                int have_msym = find_overload_sym(c2m_ctx, method_id, mowner, &msym);
 	                if (have_msym)
-	                  func_def = select_method_overload(c2m_ctx, &msym, obj_type->u.tag_type, arg_list);
+	                  func_def = select_method_overload(c2m_ctx, &msym, mowner, arg_list);
 	                if (!func_def)
-	                  func_def = find_def(c2m_ctx, S_REGULARS, method_id, obj_type->u.tag_type, NULL);
+	                  func_def = find_def(c2m_ctx, S_REGULARS, method_id, mowner, NULL);
 	                /* Collection convenience: list->AddRange(arr) fills the count of a
 	                   (T* items, int count) method, just like the constructor case. */
 	                if (have_msym) {

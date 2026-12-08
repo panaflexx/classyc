@@ -2025,6 +2025,12 @@ struct parse_ctx {
   token_t curr_token;
   node_t curr_scope;
   node_t curr_class;
+  /* Single inheritance (OOP 3a).  class_defs: every complete non-generic
+     N_CLASS, in definition order.  class_bases: (derived, base) N_CLASS pairs.
+     curr_class_base: base N_CLASS of the class whose body is being parsed. */
+  VARR (node_t) * class_defs;
+  VARR (node_t) * class_bases;
+  node_t curr_class_base;
   HTAB (tpname_t) * tpname_tab;
   VARR (node_t) * pending_lambdas; /* lambda N_FUNC_DEFs waiting for module injection */
   unsigned lambda_uid;             /* counter for unique lambda names */
@@ -5777,6 +5783,199 @@ static node_t build_ctor_dtor_def (c2m_ctx_t c2m_ctx, const char *mangled, node_
   return build_func_def (c2m_ctx, cpos, spec, declr, new_node (c2m_ctx, N_LIST), block);
 }
 
+
+/* ── Single inheritance (OOP 3a) ─────────────────────────────────────────
+   `class C : B { ... }`: B's data members are copied to the front of C's
+   member list, so B is a layout prefix of C and a C* is a valid B* with no
+   adjustment.  Methods are not copied: check's member lookup falls back to
+   the base chain (class_base_of) and passes the same `this`.  Constructors
+   chain base-first (`: base (args)` or an implicit zero-argument base
+   constructor), destructors derived-first (a `defer` of the base dtor). */
+static node_t find_class_def_by_name (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  for (size_t i = VARR_LENGTH (node_t, parse_ctx->class_defs); i > 0; i--) {
+    node_t c = VARR_GET (node_t, parse_ctx->class_defs, i - 1);
+    node_t id = TAG_ID (c);
+    if (id != NULL && id->code == N_ID && strcmp (id->u.s.s, name) == 0) return c;
+  }
+  return NULL;
+}
+
+/* Base N_CLASS of class node C, or NULL. */
+static node_t class_base_of (c2m_ctx_t c2m_ctx, node_t c) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (c == NULL || parse_ctx == NULL || parse_ctx->class_bases == NULL) return NULL;
+  for (size_t i = 0; i + 1 < VARR_LENGTH (node_t, parse_ctx->class_bases); i += 2)
+    if (VARR_GET (node_t, parse_ctx->class_bases, i) == c)
+      return VARR_GET (node_t, parse_ctx->class_bases, i + 1);
+  return NULL;
+}
+
+static const char *class_func_def_name (node_t fd) {
+  node_t declr, id;
+  if (fd == NULL || fd->code != N_FUNC_DEF) return NULL;
+  declr = NL_EL (fd->u.ops, 1);
+  if (declr == NULL || declr->code != N_DECL) return NULL;
+  id = NL_HEAD (declr->u.ops);
+  return id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+}
+
+/* Number of user parameters of ctor/dtor def FD (0 for `()` / `(void)`). */
+static int class_func_def_nparams (node_t fd) {
+  node_t declr = NL_EL (fd->u.ops, 1), dl, fn, plist;
+  int n = 0;
+  if (declr == NULL || (dl = NL_EL (declr->u.ops, 1)) == NULL) return -1;
+  fn = NL_HEAD (dl->u.ops);
+  if (fn == NULL || fn->code != N_FUNC || (plist = NL_HEAD (fn->u.ops)) == NULL) return -1;
+  for (node_t p = NL_HEAD (plist->u.ops); p != NULL; p = NL_NEXT (p)) {
+    if (p->code == N_SPEC_DECL || p->code == N_TYPE) {
+      node_t sp = NL_HEAD (p->u.ops);
+      if (sp != NULL && sp->code == N_SHARE) sp = NL_HEAD (sp->u.ops);
+      /* (void) */
+      if (n == 0 && NL_NEXT (p) == NULL && sp != NULL && sp->code == N_LIST
+          && NL_HEAD (sp->u.ops) != NULL && NL_HEAD (sp->u.ops)->code == N_VOID
+          && NL_NEXT (NL_HEAD (sp->u.ops)) == NULL)
+        return 0;
+    }
+    n++;
+  }
+  return n;
+}
+
+/* Does class CLS define a member function named PREFIX<ClassName>?  With
+   ZERO_ARG, only a zero-parameter one counts.  *ANY_OUT: any such function. */
+static int class_has_special (node_t cls, const char *prefix, int zero_arg, int *any_out) {
+  node_t id = TAG_ID (cls), ml = TAG_MEMBER_LIST (cls);
+  char nm[320];
+  int found = FALSE;
+  if (any_out != NULL) *any_out = FALSE;
+  if (id == NULL || id->code != N_ID || ml == NULL || ml->code != N_LIST) return FALSE;
+  snprintf (nm, sizeof (nm), "%s%s", prefix, id->u.s.s);
+  for (node_t m = NL_HEAD (ml->u.ops); m != NULL; m = NL_NEXT (m)) {
+    const char *fn = class_func_def_name (m);
+    if (fn == NULL || strcmp (fn, nm) != 0) continue;
+    if (any_out != NULL) *any_out = TRUE;
+    if (!zero_arg || class_func_def_nparams (m) == 0) found = TRUE;
+  }
+  return found;
+}
+
+/* N_EXPR statement `this.<method>(ARGS)` (ARGS: N_LIST or NULL). */
+static node_t build_this_call_stmt (c2m_ctx_t c2m_ctx, const char *method, node_t args, pos_t pos) {
+  node_t fld = new_pos_node1 (c2m_ctx, N_FIELD, pos, build_id (c2m_ctx, "this", pos));
+  op_append (c2m_ctx, fld, build_id (c2m_ctx, method, pos));
+  if (args == NULL) args = new_node (c2m_ctx, N_LIST);
+  return new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST),
+                        new_pos_node2 (c2m_ctx, N_CALL, pos, fld, args));
+}
+
+/* Insert STMT as the first item of compound statement BLOCK. */
+static void block_prepend_stmt (c2m_ctx_t c2m_ctx, node_t block, node_t stmt) {
+  node_t items = NL_EL (block->u.ops, 1);
+  (void) c2m_ctx;
+  if (items != NULL) NL_PREPEND (items->u.ops, stmt);
+}
+
+/* Chain the base constructor into ctor body BLOCK of the class being parsed:
+   explicit `: base (args)` (BASE_ARGS != NULL) or the base's zero-arg ctor. */
+static void chain_base_ctor (c2m_ctx_t c2m_ctx, node_t block, node_t base_args, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t base = parse_ctx->curr_class_base;
+  char nm[320];
+  int any;
+  if (base == NULL) {
+    if (base_args != NULL) error (c2m_ctx, pos, "base (...) in a class without a base class");
+    return;
+  }
+  snprintf (nm, sizeof (nm), "__ctor_%s", TAG_ID (base)->u.s.s);
+  if (base_args != NULL) {
+    if (!class_has_special (base, "__ctor_", FALSE, &any) && !any) {
+      error (c2m_ctx, pos, "base class %s has no constructor", TAG_ID (base)->u.s.s);
+      return;
+    }
+    block_prepend_stmt (c2m_ctx, block, build_this_call_stmt (c2m_ctx, nm, base_args, pos));
+  } else if (class_has_special (base, "__ctor_", TRUE, &any)) {
+    block_prepend_stmt (c2m_ctx, block, build_this_call_stmt (c2m_ctx, nm, NULL, pos));
+  } else if (any) {
+    error (c2m_ctx, pos, "base class %s has no zero-argument constructor; call base (...)",
+           TAG_ID (base)->u.s.s);
+  }
+}
+
+/* Destructor body BLOCK of the class being parsed: `defer this.__dtor_B ();`
+   first, so the base destructor runs after the derived body. */
+static void chain_base_dtor (c2m_ctx_t c2m_ctx, node_t block, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t base = parse_ctx->curr_class_base;
+  char nm[320];
+  if (base == NULL || !class_has_special (base, "__dtor_", FALSE, NULL)) return;
+  snprintf (nm, sizeof (nm), "__dtor_%s", TAG_ID (base)->u.s.s);
+  block_prepend_stmt (c2m_ctx, block,
+                      new_pos_node2 (c2m_ctx, N_DEFER, pos, new_node (c2m_ctx, N_LIST),
+                                     build_this_call_stmt (c2m_ctx, nm, NULL, pos)));
+}
+
+/* After the body of `class C : B` is parsed (member list MEMBERS): copy B's
+   instance data members to the front, and synthesize C() / ~C() when B needs
+   them and C did not write them. */
+static void inherit_from_base (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_t members,
+                               pos_t pos) {
+  node_t bml = TAG_MEMBER_LIST (base), first = NL_HEAD (members->u.ops);
+  char nm[320];
+  int any;
+  if (bml != NULL && bml->code == N_LIST)
+    for (node_t m = NL_HEAD (bml->u.ops); m != NULL; m = NL_NEXT (m)) {
+      node_t specs, cp;
+      int static_p = FALSE;
+      if (m->code != N_MEMBER) continue;
+      specs = NL_HEAD (m->u.ops);
+      if (specs != NULL && specs->code == N_SHARE) specs = NL_HEAD (specs->u.ops);
+      if (specs != NULL && specs->code == N_LIST)
+        for (node_t sp = NL_HEAD (specs->u.ops); sp != NULL; sp = NL_NEXT (sp))
+          if (sp->code == N_STATIC) static_p = TRUE;
+      if (static_p) continue;
+      cp = copy_node (c2m_ctx, m);
+      if (first != NULL) DLIST_INSERT_BEFORE (node_t, members->u.ops, first, cp);
+      else op_append (c2m_ctx, members, cp);
+    }
+  snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+  {
+    int has_ctor = FALSE;
+    for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+      const char *fn = class_func_def_name (m);
+      if (fn != NULL && strcmp (fn, nm) == 0) has_ctor = TRUE;
+    }
+    if (!has_ctor) {
+      if (class_has_special (base, "__ctor_", TRUE, &any)) {
+        node_t blk = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST),
+                                    new_node (c2m_ctx, N_LIST));
+        chain_base_ctor (c2m_ctx, blk, NULL, pos);
+        op_append (c2m_ctx, members,
+                   build_ctor_dtor_def (c2m_ctx, nm, new_node (c2m_ctx, N_LIST), blk, pos, pos));
+      } else if (any) {
+        error (c2m_ctx, pos,
+               "class %s needs a constructor: base class %s has no zero-argument constructor",
+               cid->u.s.s, TAG_ID (base)->u.s.s);
+      }
+    }
+  }
+  snprintf (nm, sizeof (nm), "__dtor_%s", cid->u.s.s);
+  {
+    int has_dtor = FALSE;
+    for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+      const char *fn = class_func_def_name (m);
+      if (fn != NULL && strcmp (fn, nm) == 0) has_dtor = TRUE;
+    }
+    if (!has_dtor && class_has_special (base, "__dtor_", FALSE, NULL)) {
+      node_t blk = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST),
+                                  new_node (c2m_ctx, N_LIST));
+      chain_base_dtor (c2m_ctx, blk, pos);
+      op_append (c2m_ctx, members,
+                 build_ctor_dtor_def (c2m_ctx, nm, new_node (c2m_ctx, N_LIST), blk, pos, pos));
+    }
+  }
+}
+
 D (class_member_declaration) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r, spec, decl;
@@ -5807,6 +6006,7 @@ D (class_member_declaration) {
         snprintf (dtor_name, sizeof (dtor_name), "__dtor_%s",
                   parse_ctx->curr_class->u.s.s);
         P (compound_stmt);
+        chain_base_dtor (c2m_ctx, r, cpos);
         return build_ctor_dtor_def (c2m_ctx, dtor_name, plist, r, cpos, ppos);
       }
     }
@@ -5837,7 +6037,30 @@ D (class_member_declaration) {
       PT (')');
       snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s",
                 parse_ctx->curr_class->u.s.s);
-      P (compound_stmt);
+      {
+        /* C#-style base initializer:  C (params) : base (args) { ... } */
+        node_t base_args = NULL;
+        pos_t bpos = curr_token->pos;
+        if (C (':')) {
+          M (':');
+          if (!C_SOFT ("base")) {
+            syntax_error (c2m_ctx, "expected 'base (...)' after ':' in a constructor");
+            return err_node;
+          }
+          M_SOFT ("base");
+          PT ('(');
+          base_args = new_node (c2m_ctx, N_LIST);
+          if (!C (')')) {
+            do {
+              P (assign_expr);
+              op_append (c2m_ctx, base_args, r);
+            } while (M (','));
+          }
+          PT (')');
+        }
+        P (compound_stmt);
+        chain_base_ctor (c2m_ctx, r, base_args, bpos);
+      }
       return build_ctor_dtor_def (c2m_ctx, ctor_name, plist, r, cpos, ppos);
     }
     record_stop (c2m_ctx, mark, TRUE); /* not a constructor: rewind */
@@ -6124,6 +6347,21 @@ DA (type_spec) {
       if (C (T_CMP) && curr_token->node_code == N_GT) M (T_CMP); /* consume '>' */
     }
 
+    /* `: Base` — single inheritance (OOP 3a), classes only. */
+    node_t base_class = NULL;
+    if (struct_p == 3 && id_p && C (':')) {
+      node_t bid;
+      M (':');
+      if (MN (T_ID, bid)) {
+        base_class = find_class_def_by_name (c2m_ctx, bid->u.s.s);
+        if (n_type_params > 0)
+          error (c2m_ctx, POS (bid), "generic classes cannot have a base class yet");
+        else if (base_class == NULL)
+          error (c2m_ctx, POS (bid), "base class %s is not a defined (non-generic) class",
+                 bid->u.s.s);
+      }
+    }
+
     /* `impl Iface1, Iface2` — optional, classes only.  `impl` is a soft keyword
        so it stays usable as an ordinary identifier elsewhere. */
     if (struct_p == 3 && C_SOFT ("impl")) {
@@ -6140,7 +6378,9 @@ DA (type_spec) {
       if (!C ('}') && !M (';')) {
         if (struct_p == 3) { // T_CLASS == 3
           node_t last_class = parse_ctx->curr_class;
+          node_t last_base = parse_ctx->curr_class_base;
           parse_ctx->curr_class = op1;
+          parse_ctx->curr_class_base = base_class;
           /* Register the class name as a typedef *before* parsing the body so a
              method/member can refer to the class's own type (e.g. a method that
              returns `ClassName *` for Go-style chaining, or a self-pointer). */
@@ -6188,7 +6428,10 @@ DA (type_spec) {
             generic_body_xref_mark = VARR_LENGTH (generic_crossref_t, generic_crossrefs);
           }
           P (class_member_list);
+          if (base_class != NULL && r != NULL && r->code == N_LIST)
+            inherit_from_base (c2m_ctx, op1, base_class, r, pos);
           parse_ctx->curr_class = last_class;
+          parse_ctx->curr_class_base = last_base;
         } else {
           P (struct_declaration_list);
         }
@@ -6239,6 +6482,13 @@ DA (type_spec) {
       r = new_pos_node2 (c2m_ctx, N_UNION, pos, op1, r);
     } else if (struct_p == 3) {
       r = new_pos_node2 (c2m_ctx, N_CLASS, pos, op1, r);
+      if (id_p && n_type_params == 0 && TAG_MEMBER_LIST (r)->code == N_LIST) {
+        VARR_PUSH (node_t, parse_ctx->class_defs, r);
+        if (base_class != NULL) {
+          VARR_PUSH (node_t, parse_ctx->class_bases, r);
+          VARR_PUSH (node_t, parse_ctx->class_bases, base_class);
+        }
+      }
       /* Attach the optional impl clause as the third child (id(0), members(1),
          impl_list(2)).  TAG_ID / TAG_MEMBER_LIST still address ops 0 and 1. */
       if (impl_list != NULL) op_append (c2m_ctx, r, impl_list);
@@ -8744,6 +8994,9 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (generic_tmpl_t, generic_templates, alloc, 4);
   VARR_CREATE (generic_deferred_spec_t, generic_deferred_specs, alloc, 4);
   VARR_CREATE (generic_spec_t, generic_specs, alloc, 8);
+  VARR_CREATE (node_t, parse_ctx->class_defs, alloc, 16);
+  VARR_CREATE (node_t, parse_ctx->class_bases, alloc, 16);
+  parse_ctx->curr_class_base = NULL;
   VARR_CREATE (generic_crossref_t, generic_crossrefs, alloc, 4);
   VARR_CREATE (local_type_hoist_t, local_type_hoists, alloc, 4);
   VARR_CREATE (iface_t, interfaces, alloc, 4);
@@ -8946,6 +9199,8 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
       VARR_DESTROY (generic_tmpl_t, generic_templates);
     if (generic_specs != NULL)
       VARR_DESTROY (generic_spec_t, generic_specs);
+    if (parse_ctx->class_defs != NULL) VARR_DESTROY (node_t, parse_ctx->class_defs);
+    if (parse_ctx->class_bases != NULL) VARR_DESTROY (node_t, parse_ctx->class_bases);
     if (generic_crossrefs != NULL)
       VARR_DESTROY (generic_crossref_t, generic_crossrefs);
     if (generic_deferred_specs != NULL)
