@@ -1616,7 +1616,9 @@ static op_t force_reg (c2m_ctx_t c2m_ctx, op_t op, MIR_type_t t) {
     return atomic_load_mem (c2m_ctx, op, at);
   }
   res = get_new_temp (c2m_ctx, promote_mir_int_type (t));
-  emit2 (c2m_ctx, MIR_MOV, res.mir_op, op.mir_op);
+  /* FMOV / DMOV / LDMOV for floating values (e.g. a double return value
+     read before `defer`s run). */
+  emit2 (c2m_ctx, tp_mov (t), res.mir_op, op.mir_op);
   return res;
 }
 
@@ -7246,6 +7248,19 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                 int found_class = FALSE;
                 int scope_level = 0;
 
+                /* A function referenced before its definition was generated
+                   and without a prototype: a lambda / closure synthesized
+                   before the function that contains it can call that
+                   function (recursion through a closure).  Use a forward
+                   item; MIR resolves it against the definition. */
+                if (func_decl != NULL && func_decl->u.item == NULL && curr_func != NULL) {
+                  node_t fdecl = NL_EL (e->def_node->u.ops, 1);
+                  node_t fid = fdecl != NULL ? NL_HEAD (fdecl->u.ops) : NULL;
+                  if (fid != NULL && fid->code == N_ID) {
+                    func_decl->u.item = MIR_new_forward (ctx, fid->u.s.s);
+                    move_item_forward (c2m_ctx, func_decl->u.item);
+                  }
+                }
                 // Check if this function is defined in a class scope
                 if( func_decl ) {
                     res = new_op (NULL, MIR_new_ref_op (ctx, func_decl->u.item));

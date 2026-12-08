@@ -11502,7 +11502,7 @@ if (base != NULL && base->code == N_ID) {
           struct type *xt;
           const char *opname = as_p ? "as" : "is";
           NL_REMOVE (cargs->u.ops, x);
-          probe = copy_node (c2m_ctx, x);
+          probe = parse_copy_expr (c2m_ctx, x); /* deep: checking a method call rewrites it */
           check (c2m_ctx, probe, r);
           xt = probe->attr != NULL ? ((struct expr *) probe->attr)->type : NULL;
           tdef = find_def (c2m_ctx, S_REGULARS, tid, curr_scope, NULL);

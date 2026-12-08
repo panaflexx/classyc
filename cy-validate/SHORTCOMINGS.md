@@ -266,6 +266,20 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`obj.Method (...) as C` reported "too many arguments"** — the type
+  test checked a shallow copy of its operand, which shares the call's
+  argument list, so the method call was rewritten twice. Now a deep copy.
+  `examples/classy-oop-events.cy`.
+- **False use-after-free in a loop that deletes what it takes from a
+  collection** — `while (...) { J *j = q.Pop (); ...; delete j; }`: the
+  next iteration's declaration did not clear last iteration's "released".
+  `examples/classy-oop-funcs.cy`.
+- **`defer` in a function returning `double` / `float`** — the return value
+  was saved with an integer move (MIR verifier error). `force_reg` now
+  moves by type. `examples/classy-oop-funcs.cy`.
+- **A closure calling the function that contains it** (no prototype) —
+  the closure is emitted first, and the call had no MIR item to refer to;
+  gen now creates a forward item. `examples/classy-oop-funcs.cy`.
 - **Stack overflow in long loops passing or returning class values** —
   every call returning a class by value (`P q = make(i);`, also each
   Func conversion) took a fresh `alloca` for its result, so a loop of a few

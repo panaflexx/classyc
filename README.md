@@ -713,6 +713,10 @@ Curated, all `.cy` unless noted:
 | `examples/classy-restful.cy` | SQLite REST (`-l sqlite3`) |
 | `examples/classy-querybuilder.cy` | `QueryBuilder<T>` |
 | `examples/classy-exceptions.cy` | try / catch / throw |
+| `examples/classy-oop-scene.cy` | inheritance, virtual / abstract / sealed, `is` / `as`, `GetType`, composite shapes |
+| `examples/classy-oop-events.cy` | widget toolkit: `Event<>`, bound methods, closures, undo with `Func<void()>` |
+| `examples/classy-oop-ledger.cy` | exception hierarchy, `Inner`, `finally`, rethrow, runtime guards as objects |
+| `examples/classy-oop-funcs.cy` | `Func<>`: operator table, compose, memoize, retry, event simulation |
 | `examples/classy-safety.cy` | default-on traps |
 
 The rest of `examples/` is fair game. From the repo root:
@@ -722,7 +726,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (64 programs):
+**[`cy-validate/`](cy-validate/)** (67 programs):
 
 ```bash
 sh cy-validate/run-validate.sh

@@ -2218,6 +2218,10 @@ static void analyze (flowctx_t *ctx, node_t n) {
            real write — the `has_init` gate keeps uninit from looking live. */
         if (has_init || c->managed_p)
           c->state = OS_OWNED;
+      } else if (has_init && (c->state == OS_RELEASED || c->state == OS_MOVED)) {
+        /* Reached again (a loop's next iteration): the declaration binds a
+           fresh value, so last iteration's delete / move no longer applies. */
+        c->state = OS_UNOWNED;
       }
       if (has_init) c->da_state = DA_INIT;
       /* else leave c->da_state as seeded at candidate creation (typically
