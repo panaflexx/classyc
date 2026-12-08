@@ -155,10 +155,12 @@ class User {
     String Greet (String who) { return f"hi {who}, I'm {name}"; }
 };
 
-Type *t = u.GetType ();                         // == typeof (User)
-for (auto f in t.Fields)
-    printf ("%s : %s @%zu\n", f.Name, f.Type.Name, f.Offset);
+TypeInfo *t = typeinfo<User> ();               // static, any type (done, 2a)
+for (int i = 0; i < t.NFields; i++)
+    printf ("%s : %s @%lu\n", t.Fields[i].Name, t.Fields[i].Type.Name, t.Fields[i].Offset);
+t.Field ("age").Offset;
 
+TypeInfo *d = u.GetType ();                     // dynamic, polymorphic classes (Stage 3)
 t.Field ("age").Set (u, 37);
 String s = (String) t.Method ("Greet").Invoke (u, { "Grace" });
 
@@ -166,7 +168,9 @@ String js = json (u);
 User  *u2 = (User *) Type.Bind (typeof (User), json (js));
 ```
 
-Field tables exist for every polymorphic class. Method tables (and
+`typeinfo<T> ()` follows the existing `nameof<T> ()` / `typeof<T> ()`
+intrinsics (`typeof<T> ()` already returns T's name as a string, so it
+is not reused). Field tables exist for every type that asks for one. Method tables (and
 `Invoke`) need `[[reflect]]`, because they keep methods alive that
 midopt would otherwise prune.
 
@@ -219,18 +223,21 @@ new Shape ("x");          // error: cannot instantiate abstract class 'Shape' (m
 
 One read-only record per polymorphic class, emitted as MIR data:
 
+As built in 2a (prelude classes, so `t.Name` works on the pointer):
+
 ```c
-struct TypeInfo {
-    const char       *name;
-    size_t            size;
-    const TypeInfo   *base;
-    void            (*dtor)(void *);
-    void            **vtable;
-    const ITableEnt  *itables;     /* (interface id, itable*) pairs */
-    const FieldInfo  *fields;  size_t n_fields;
-    const MethodInfo *methods; size_t n_methods;   /* [[reflect]] only */
+class FieldInfo { const char *Name; TypeInfo *Type; unsigned long Offset; };
+class TypeInfo {
+    const char *Name;  unsigned long Size;  int Kind;   /* TypeKind_* */
+    TypeInfo   *Elem;                        /* pointee / array element */
+    FieldInfo  *Fields;  int NFields;        /* layout order, data members only */
+    TypeInfo   *Base;                        /* NULL until Stage 3 */
+    FieldInfo  *Field (const char *name);
 };
 ```
+
+Stage 3 adds `dtor`, `vtable` and `itables` (interface, itable) pairs;
+`[[reflect]]` adds method tables.
 
 The object header points at it. Dispatch reads the vtable from it,
 `is` / `as` walk `base`, and reflection reads the field and method tables.
@@ -322,10 +329,20 @@ Each stage stands on its own and leaves existing programs working.
       moving emission into gen is deferred to Stage 3, where vtables
       need the class model anyway.
       Tests: `sketch/oop-1c-direct-slots.cy`.
-- [ ] **2. TypeInfo and exceptions as classes.** `typeof (T)`,
-      `GetType ()`, `is` / `as`, catch by type, field descriptors, dict
-      binding moved onto them.
-- [ ] **3. Inheritance and virtuals.** Object header, `: Base`, `base`,
+- [x] **2a. Static TypeInfo.** `typeinfo<T> ()` returns one static
+      `TypeInfo` record per type (classes, structs, unions, enums, basic
+      types, pointers, arrays, generic specializations, and `T` inside
+      generic bodies), with field descriptors in layout order and
+      `Field (name)`. Emitting T also emits every type reachable through
+      its fields, once; self-referential types work. Programs that don't
+      use it carry no code or data for it.
+      Tests: `sketch/oop-2a-typeinfo.cy`.
+- [ ] **2b. Exceptions as classes.** `throw new E (...)`, catch by
+      TypeInfo (exact type until Stage 3 adds `Base`), built-in
+      exceptions as classes, the id form kept as a compatibility layer.
+- [ ] **2c. Dict / JSON binding on field descriptors.**
+- [ ] **3. Inheritance and virtuals.** Object header, `GetType ()`,
+      `is` / `as`, `: Base`, `base`,
       TypeInfo / vtable / itable emission in gen,
       `virtual` / `override` / `abstract` / `sealed`, virtual
       destructors, slicing gate.

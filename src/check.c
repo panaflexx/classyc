@@ -92,6 +92,7 @@ struct check_ctx {
      restored to NULL) and still needs to append synthesized top-level
      functions (defer-cleanup thunks, ensure_defer_thunk). */
   node_t module_items_root;
+  node_t ti_anchor; /* last module item holding synthesized TypeInfo data */
   /* When non-zero (set across the module's first check pass), method bodies
      of class members are queued in `pending_method_bodies` instead of being
      checked immediately.  Restoring 0 around the drain prevents recursive
@@ -122,6 +123,7 @@ struct check_ctx {
 #define module_item_list check_ctx->module_item_list
 #define curr_module_item check_ctx->curr_module_item
 #define module_items_root check_ctx->module_items_root
+#define ti_anchor check_ctx->ti_anchor
 #define curr_lambda_def check_ctx->curr_lambda_def
 #define in_unowned_p check_ctx->in_unowned_p
 #define in_owned_p check_ctx->in_owned_p
@@ -3408,6 +3410,329 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
           check_lambda_func_def (c2m_ctx, arr[k]);
         }
       }
+    }
+
+    /* ── typeinfo<T>() (OOP Stage 2a) ──────────────────────────────────────
+       One static TypeInfo record per type, named __ti_<key>, synthesized as
+       source text on first use and injected before the current module item
+       (like the Any/Ref itables).  Emitting T also emits every type reachable
+       through its fields, pointers and arrays, each exactly once; a batch
+       forward-declares its records so self-referential classes work.
+       Registry: generic_specs entries with orig_name "__ti". */
+    /* Does N (searched a few levels deep) define the prelude's class TypeInfo? */
+    static int ti_defines_typeinfo_p (node_t n, int depth) {
+      if (n == NULL || depth > 4) return FALSE;
+      if (n->code == N_CLASS) {
+        node_t id = TAG_ID (n), ml = TAG_MEMBER_LIST (n);
+        return id != NULL && id->code == N_ID && strcmp (id->u.s.s, "TypeInfo") == 0
+               && ml != NULL && ml->code == N_LIST;
+      }
+      if (n->code != N_SPEC_DECL && n->code != N_SHARE && n->code != N_LIST) return FALSE;
+      for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+        if (ti_defines_typeinfo_p (c, depth + 1)) return TRUE;
+      return FALSE;
+    }
+
+    /* TypeInfo records reference only the prelude classes and each other, so
+       they go right after the prelude's TypeInfo definition, in emission order
+       (each batch after the previous one).  Unlike "before the current item",
+       this works from any check context, including generic method bodies
+       checked after the top-level walk. */
+    static void inject_typeinfo_items (c2m_ctx_t c2m_ctx, node_t items) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t root = module_items_root, it, next;
+      if (items == NULL || root == NULL) return;
+      if (ti_anchor == NULL)
+        for (it = NL_HEAD (root->u.ops); it != NULL; it = NL_NEXT (it))
+          if (ti_defines_typeinfo_p (it, 0)) { ti_anchor = it; break; }
+      if (ti_anchor == NULL) return;
+      for (it = NL_HEAD (items->u.ops); it != NULL; it = next) {
+        next = NL_NEXT (it);
+        NL_REMOVE (items->u.ops, it);
+        DLIST_INSERT_AFTER (node_t, root->u.ops, ti_anchor, it);
+        ti_anchor = it;
+        check_lambda_func_def (c2m_ctx, it);
+      }
+    }
+
+    static int ti_registered_p (c2m_ctx_t c2m_ctx, const char *sym) {
+      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+      for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++) {
+        generic_spec_t *gs = &VARR_ADDR (generic_spec_t, generic_specs)[i];
+        if (gs->orig_name != NULL && strcmp (gs->orig_name, "__ti") == 0
+            && strcmp (gs->spec_name, sym) == 0)
+          return TRUE;
+      }
+      return FALSE;
+    }
+
+    static void ti_register (c2m_ctx_t c2m_ctx, const char *sym) {
+      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+      generic_spec_t gs;
+      gs.orig_name = "__ti";
+      gs.spec_name = sym;
+      gs.n_args = 0;
+      for (int i = 0; i < 4; i++) gs.args[i] = NULL;
+      VARR_PUSH (generic_spec_t, generic_specs, gs);
+    }
+
+    static const char *ti_basic_name (enum basic_type bt) {
+      switch (bt) {
+      case TP_VOID: return "void";
+      case TP_BOOL: return "bool";
+      case TP_CHAR: return "char";
+      case TP_SCHAR: return "signed char";
+      case TP_UCHAR: return "unsigned char";
+      case TP_SHORT: return "short";
+      case TP_USHORT: return "unsigned short";
+      case TP_INT: return "int";
+      case TP_UINT: return "unsigned int";
+      case TP_LONG: return "long";
+      case TP_ULONG: return "unsigned long";
+      case TP_LLONG: return "long long";
+      case TP_ULLONG: return "unsigned long long";
+      case TP_FLOAT: return "float";
+      case TP_DOUBLE: return "double";
+      case TP_LDOUBLE: return "long double";
+      case TP_STRING: return "String";
+      default: return "?";
+      }
+    }
+
+    /* Identifier-safe key for T (unique per type within the compilation). */
+    static void ti_key (c2m_ctx_t c2m_ctx, struct type *t, VARR (char) * out) {
+      char buf[64];
+      node_t id;
+      if (t == NULL) { varr_str_push (out, "x"); return; }
+      switch (t->mode) {
+      case TM_BASIC: snprintf (buf, sizeof (buf), "b%d", (int) t->u.basic_type); break;
+      case TM_PTR: ti_key (c2m_ctx, t->u.ptr_type, out); varr_str_push (out, "_p"); return;
+      case TM_ARR:
+        ti_key (c2m_ctx, t->u.arr_type->el_type, out);
+        snprintf (buf, sizeof (buf), "_a%lu", (unsigned long) type_size (c2m_ctx, t));
+        break;
+      case TM_CLASS: case TM_STRUCT: case TM_UNION: case TM_ENUM:
+        id = t->u.tag_type != NULL ? TAG_ID (t->u.tag_type) : NULL;
+        varr_str_push (out, t->mode == TM_CLASS ? "c_" : t->mode == TM_STRUCT ? "s_"
+                                                   : t->mode == TM_UNION ? "u_" : "e_");
+        if (id != NULL && id->code == N_ID) { varr_str_push (out, id->u.s.s); return; }
+        snprintf (buf, sizeof (buf), "anon%lx", (unsigned long) (uintptr_t) t->u.tag_type);
+        break;
+      case TM_FUNC: snprintf (buf, sizeof (buf), "f"); break;
+      default: snprintf (buf, sizeof (buf), "o%d", (int) t->mode); break;
+      }
+      varr_str_push (out, buf);
+    }
+
+    static const char *ti_sym (c2m_ctx_t c2m_ctx, struct type *t) {
+      VARR (char) * k;
+      const char *res;
+      VARR_CREATE (char, k, c2m_alloc (c2m_ctx), 64);
+      varr_str_push (k, "__ti_");
+      ti_key (c2m_ctx, t, k);
+      VARR_PUSH (char, k, '\0');
+      res = uniq_cstr (c2m_ctx, VARR_ADDR (char, k)).s;
+      VARR_DESTROY (char, k);
+      return res;
+    }
+
+    /* Display name: `int`, `unsigned long`, `List<int>`, `Node*`, `char[16]`. */
+    static const char *ti_name (c2m_ctx_t c2m_ctx, struct type *t) {
+      char buf[512];
+      if (t == NULL) return "?";
+      switch (t->mode) {
+      case TM_BASIC: return ti_basic_name (t->u.basic_type);
+      case TM_PTR:
+        snprintf (buf, sizeof (buf), "%s*", ti_name (c2m_ctx, t->u.ptr_type));
+        return uniq_cstr (c2m_ctx, buf).s;
+      case TM_ARR: {
+        mir_size_t es = type_size (c2m_ctx, t->u.arr_type->el_type);
+        snprintf (buf, sizeof (buf), "%s[%lu]", ti_name (c2m_ctx, t->u.arr_type->el_type),
+                  es == 0 ? 0ul : (unsigned long) (type_size (c2m_ctx, t) / es));
+        return uniq_cstr (c2m_ctx, buf).s;
+      }
+      default: return type_reflection_name (c2m_ctx, t, TRUE);
+      }
+    }
+
+    static int ti_kind (struct type *t) {
+      switch (t->mode) {
+      case TM_BASIC: return 1;
+      case TM_PTR: return 2;
+      case TM_STRUCT: return 3;
+      case TM_CLASS: return 4;
+      case TM_ENUM: return 5;
+      case TM_ARR: return 6;
+      case TM_FUNC: return 7;
+      case TM_UNION: return 8;
+      default: return 9;
+      }
+    }
+
+    /* Data members of a complete class/struct/union, in layout order: named,
+       non-static, non-bitfield N_MEMBERs. */
+    static int ti_member_ok_p (node_t mem, const char **name_out) {
+      node_t md, mid;
+      decl_t d;
+      if (mem->code != N_MEMBER || mem->attr == NULL) return FALSE;
+      d = (decl_t) mem->attr;
+      if (d->decl_spec.static_p || d->decl_spec.typedef_p || d->bit_offset >= 0
+          || d->decl_spec.type == NULL || d->decl_spec.type->mode == TM_FUNC)
+        return FALSE;
+      md = MEMBER_DECL (mem);
+      if (md == NULL || md->code != N_DECL) return FALSE;
+      mid = NL_HEAD (md->u.ops);
+      if (mid == NULL || mid->code != N_ID || mid->u.s.s == NULL) return FALSE;
+      *name_out = mid->u.s.s;
+      return TRUE;
+    }
+
+    static int ti_aggregate_p (c2m_ctx_t c2m_ctx, struct type *t) {
+      return (t->mode == TM_CLASS || t->mode == TM_STRUCT || t->mode == TM_UNION)
+             && t->u.tag_type != NULL && !incomplete_type_p (c2m_ctx, t)
+             && TAG_MEMBER_LIST (t->u.tag_type) != NULL
+             && TAG_MEMBER_LIST (t->u.tag_type)->code == N_LIST;
+    }
+
+    static void ti_emit (c2m_ctx_t c2m_ctx, struct type *t, VARR (char) * fwd, VARR (char) * defs) {
+      const char *sym, *fname;
+      struct type *elem = NULL;
+      char buf[640];
+      int nfields = 0;
+
+      if (t == NULL) return;
+      if (t->mode != TM_PTR && t->mode != TM_ARR) set_type_layout (c2m_ctx, t);
+      sym = ti_sym (c2m_ctx, t);
+      if (ti_registered_p (c2m_ctx, sym)) return;
+      ti_register (c2m_ctx, sym);
+      snprintf (buf, sizeof (buf), "static TypeInfo %s;\n", sym);
+      varr_str_push (fwd, buf);
+
+      if (t->mode == TM_PTR) {
+        elem = t->u.ptr_type;
+        /* A pointer to a not-yet-complete class/struct gets no Elem rather
+           than a permanently field-less record. */
+        if ((elem->mode == TM_CLASS || elem->mode == TM_STRUCT || elem->mode == TM_UNION)
+            && incomplete_type_p (c2m_ctx, elem))
+          elem = NULL;
+      } else if (t->mode == TM_ARR) {
+        elem = t->u.arr_type->el_type;
+      }
+      if (elem != NULL) ti_emit (c2m_ctx, elem, fwd, defs);
+
+      if (ti_aggregate_p (c2m_ctx, t)) {
+        node_t mlist = TAG_MEMBER_LIST (t->u.tag_type);
+        VARR (char) * farr;
+        VARR_CREATE (char, farr, c2m_alloc (c2m_ctx), 256);
+        for (node_t mem = NL_HEAD (mlist->u.ops); mem != NULL; mem = NL_NEXT (mem)) {
+          const char *fnm;
+          decl_t d;
+          if (!ti_member_ok_p (mem, &fnm)) continue;
+          d = (decl_t) mem->attr;
+          ti_emit (c2m_ctx, d->decl_spec.type, fwd, defs);
+          snprintf (buf, sizeof (buf), "%s{ \"%s\", &%s, %lu }", nfields ? ", " : "", fnm,
+                    ti_sym (c2m_ctx, d->decl_spec.type), (unsigned long) d->offset);
+          varr_str_push (farr, buf);
+          nfields++;
+        }
+        if (nfields > 0) {
+          snprintf (buf, sizeof (buf), "static FieldInfo __tif_%s[] = { ", sym + 5);
+          varr_str_push (defs, buf);
+          VARR_PUSH (char, farr, '\0');
+          varr_str_push (defs, VARR_ADDR (char, farr));
+          varr_str_push (defs, " };\n");
+        }
+        VARR_DESTROY (char, farr);
+      }
+      fname = ti_name (c2m_ctx, t);
+      snprintf (buf, sizeof (buf), "static TypeInfo %s = { \"%s\", %lu, %d, ", sym, fname,
+                (unsigned long) (t->mode == TM_FUNC || incomplete_type_p (c2m_ctx, t)
+                                   ? 0 : type_size (c2m_ctx, t)),
+                ti_kind (t));
+      varr_str_push (defs, buf);
+      if (elem != NULL) {
+        varr_str_push (defs, "&");
+        varr_str_push (defs, ti_sym (c2m_ctx, elem));
+      } else {
+        varr_str_push (defs, "0");
+      }
+      if (nfields > 0)
+        snprintf (buf, sizeof (buf), ", __tif_%s, %d, 0 };\n", sym + 5, nfields);
+      else
+        snprintf (buf, sizeof (buf), ", 0, 0, 0 };\n");
+      varr_str_push (defs, buf);
+    }
+
+    /* Make __ti_<key> for T (and its reachable types) exist; return its name. */
+    static const char *inject_typeinfo (c2m_ctx_t c2m_ctx, struct type *t) {
+      VARR (char) * fwd, *defs;
+      const char *sym = ti_sym (c2m_ctx, t);
+      if (ti_registered_p (c2m_ctx, sym)) return sym;
+      VARR_CREATE (char, fwd, c2m_alloc (c2m_ctx), 512);
+      VARR_CREATE (char, defs, c2m_alloc (c2m_ctx), 1024);
+      ti_emit (c2m_ctx, t, fwd, defs);
+      VARR_PUSH (char, defs, '\0');
+      varr_str_push (fwd, VARR_ADDR (char, defs));
+      varr_str_push (fwd, ";\n"); /* sentinel */
+      VARR_PUSH (char, fwd, '\0');
+      if (c2m_options->debug_p)
+        fprintf (stderr, "=== synthesized typeinfo for %s ===\n%s\n", sym, VARR_ADDR (char, fwd));
+      inject_typeinfo_items (c2m_ctx, parse_synth_items (c2m_ctx, VARR_ADDR (char, fwd)));
+      VARR_DESTROY (char, fwd);
+      VARR_DESTROY (char, defs);
+      return sym;
+    }
+
+    /* Resolve a parsed generic type argument (N_POINTER / N_INT ... / N_ID) to a
+       type, or NULL. */
+    static struct type *ti_resolve_type_arg (c2m_ctx_t c2m_ctx, node_t a) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      struct type *t;
+      node_t def;
+      if (a == NULL) return NULL;
+      if (a->code == N_POINTER) {
+        struct type *p = ti_resolve_type_arg (c2m_ctx, NL_HEAD (a->u.ops));
+        return p == NULL ? NULL : create_ptr_type (c2m_ctx, p);
+      }
+      t = create_type (c2m_ctx, NULL);
+      t->mode = TM_BASIC;
+      switch (a->code) {
+      case N_INT: t->u.basic_type = TP_INT; return t;
+      case N_DOUBLE: t->u.basic_type = TP_DOUBLE; return t;
+      case N_FLOAT: t->u.basic_type = TP_FLOAT; return t;
+      case N_CHAR: t->u.basic_type = TP_CHAR; return t;
+      case N_LONG: t->u.basic_type = TP_LONG; return t;
+      case N_SHORT: t->u.basic_type = TP_SHORT; return t;
+      case N_UNSIGNED: t->u.basic_type = TP_UINT; return t;
+      case N_VOID: t->u.basic_type = TP_VOID; return t;
+      case N_BOOL: t->u.basic_type = TP_BOOL; return t;
+      case N_STRING: t->u.basic_type = TP_STRING; return t;
+      case N_ID: break;
+      case N_CLASS: case N_STRUCT: case N_UNION: case N_ENUM:
+        a = TAG_ID (a);
+        if (a == NULL || a->code != N_ID) return NULL;
+        break;
+      default: return NULL;
+      }
+      def = find_def (c2m_ctx, S_REGULARS, a, curr_scope, NULL);
+      if (def != NULL && def->code == N_SPEC_DECL && def->attr != NULL
+          && ((decl_t) def->attr)->decl_spec.typedef_p)
+        return ((decl_t) def->attr)->decl_spec.type;
+      if (def == NULL || (def->code != N_CLASS && def->code != N_STRUCT && def->code != N_UNION
+                          && def->code != N_ENUM))
+        def = find_def (c2m_ctx, S_TAG, a, curr_scope, NULL);
+      if (def == NULL) return NULL;
+      switch (def->code) {
+      case N_CLASS: t->mode = TM_CLASS; break;
+      case N_STRUCT: t->mode = TM_STRUCT; break;
+      case N_UNION: t->mode = TM_UNION; break;
+      case N_ENUM: t->mode = TM_ENUM; break;
+      default: return NULL;
+      }
+      t->u.tag_type = def;
+      t->pos_node = def;
+      if (def->code == N_CLASS) set_class_layout (c2m_ctx, def, t);
+      return t;
     }
 
     /* Implicit erasure: when ARG (currently a concrete C*) is being placed where
@@ -9935,6 +10260,30 @@ if (base != NULL && base->code == N_ID) {
             }
           }
           /* Malformed is_pointer<...>(...); fall through to error */
+        }
+        /* typeinfo<T>() -> &__ti_<key> (synthesized on first use). */
+        if (op1->code == N_ID && strcmp (op1->u.s.s, "typeinfo") == 0) {
+          node_t type_args = NL_NEXT (op1);
+          node_t type_arg = type_args != NULL && type_args->code == N_LIST
+                              ? NL_HEAD (type_args->u.ops) : NULL;
+          node_t call_args = type_arg != NULL ? NL_NEXT (type_args) : NULL;
+          if (type_arg != NULL && NL_NEXT (type_arg) == NULL && call_args != NULL
+              && NL_HEAD (call_args->u.ops) == NULL) {
+            struct type *tt = ti_resolve_type_arg (c2m_ctx, type_arg);
+            if (tt == NULL) {
+              error (c2m_ctx, POS (r), "typeinfo<%s>(): unknown type",
+                     type_arg_reflection_name (c2m_ctx, type_arg, TRUE));
+            } else {
+              const char *sym = inject_typeinfo (c2m_ctx, tt);
+              node_t addr = new_pos_node1 (c2m_ctx, N_ADDR, POS (r), build_id (c2m_ctx, sym, POS (r)));
+              DLIST_LINK (node_t) saved_link = r->op_link;
+              check (c2m_ctx, addr, NULL);
+              *r = *addr;
+              r->op_link = saved_link;
+              e = r->attr;
+              break;
+            }
+          }
         }
         /* nameof<T>() / typeof<T>(): type-level reflection to a string literal.
            nameof strips pointers (nameof<int*>() == "int"); typeof keeps them

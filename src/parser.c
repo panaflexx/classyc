@@ -3391,7 +3391,8 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
     node_t callee = NL_HEAD (n->u.ops);
     if (callee != NULL && callee->code == N_ID && callee->u.s.s != NULL
         && (strcmp (callee->u.s.s, "is_pointer") == 0
-            || strcmp (callee->u.s.s, "is_move_only") == 0)) {
+            || strcmp (callee->u.s.s, "is_move_only") == 0
+            || strcmp (callee->u.s.s, "typeinfo") == 0)) {
       node_t tlist = NL_NEXT (callee);
       node_t targ = (tlist != NULL) ? NL_HEAD (tlist->u.ops) : NULL;
       if (targ != NULL && targ->code == N_ID) {
@@ -4488,6 +4489,37 @@ D (primary_expr) {
       }
     }
     record_stop (c2m_ctx, im_mark, TRUE); /* not is_move_only<T>(): rewind */
+  }
+
+  /* typeinfo<T>(): pointer to T's static TypeInfo record (OOP Stage 2).  Same
+     shape as nameof<T>(); check() resolves T and synthesizes the record. */
+  if (C (T_ID) && curr_token->repr != NULL && strcmp (curr_token->repr, "typeinfo") == 0) {
+    size_t ti_mark = record_start (c2m_ctx);
+    node_t ti_id;
+    pos_t ti_pos = curr_token->pos;
+    MN (T_ID, ti_id);
+    if (C (T_CMP) && curr_token->node_code == N_LT) {
+      M (T_CMP); /* consume '<' */
+      node_t targ = parse_generic_type_arg (c2m_ctx);
+      extern int c2m_pending_extra_gt;
+      int closed = FALSE;
+      if (targ != NULL && c2m_pending_extra_gt) { /* inner `>>` already closed us */
+        c2m_pending_extra_gt = 0;
+        closed = TRUE;
+      } else if (targ != NULL && any_close_angle_p (c2m_ctx)) {
+        any_consume_close_angle (c2m_ctx);
+        closed = TRUE;
+      }
+      if (closed) {
+        if (M ('(') && M (')')) {
+          record_stop (c2m_ctx, ti_mark, FALSE); /* commit */
+          node_t tlist = new_node1 (c2m_ctx, N_LIST, targ);
+          node_t alist = new_node (c2m_ctx, N_LIST);
+          return new_pos_node3 (c2m_ctx, N_CALL, ti_pos, ti_id, tlist, alist);
+        }
+      }
+    }
+    record_stop (c2m_ctx, ti_mark, TRUE); /* not typeinfo<T>(): rewind */
   }
 
   /* nameof<T>(): compile-time reflection intrinsic.  Returns the C-level name
@@ -8293,6 +8325,38 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
 #undef SB_PUTS
 }
 
+/* Lex and parse TEXT (file-scope declarations and function definitions,
+   terminated by a ';' sentinel) into an N_LIST of items, in the NULL scope
+   with no enclosing class.  Shared by check-time synthesis (typeinfo<T>()). */
+static node_t parse_synth_items (c2m_ctx_t c2m_ctx, const char *text) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  size_t tstart, saved_idx;
+  token_t saved_tok;
+  node_t saved_scope, saved_class, items;
+
+  tstart = lex_source_into_tokens (c2m_ctx, text, no_pos);
+  saved_idx = next_token_index;
+  saved_tok = curr_token;
+  saved_scope = curr_scope;
+  saved_class = parse_ctx->curr_class;
+  curr_scope = NULL;
+  parse_ctx->curr_class = NULL;
+  next_token_index = tstart;
+  read_token (c2m_ctx);
+  items = new_node (c2m_ctx, N_LIST);
+  while (!C (';') && !C (T_EOFILE)) {
+    node_t item = TRY (declaration);
+    if (item == err_node) item = parse_synth_func_def (c2m_ctx);
+    if (item == NULL || item == err_node) break;
+    op_flat_append (c2m_ctx, items, item);
+  }
+  curr_scope = saved_scope;
+  parse_ctx->curr_class = saved_class;
+  next_token_index = saved_idx;
+  curr_token = saved_tok;
+  return items;
+}
+
 /* Parse (but do not yet inject/check) the top-level source for a per-class
    defer-cleanup thunk -- the synthesis half of ensure_defer_thunk (defined
    later, once module_item_list/check_lambda_func_def are available; split
@@ -8684,7 +8748,27 @@ static const char *const exception_prelude =
   "  AnyException = 0, NullException = 1, OutOfBoundsException = 2,\n"
   "  ArithmeticException = 3, RuntimeException = 4, IOException = 5,\n"
   "  ValueException = 6, TypeException = 7, KeyException = 8\n"
-  "};\n";
+  "};\n"
+  /* Runtime type information (OOP Stage 2): typeinfo<T>() returns a pointer to
+     one static TypeInfo record per type, synthesized on first use (check.c,
+     inject_typeinfo).  Field order and offsets are the class/struct layout. */
+  "class TypeInfo;\n"
+  "class FieldInfo { const char *Name; TypeInfo *Type; unsigned long Offset; };\n"
+  "class TypeInfo {\n"
+  "  const char *Name; unsigned long Size; int Kind; TypeInfo *Elem;\n"
+  "  FieldInfo *Fields; int NFields; TypeInfo *Base;\n"
+  "  FieldInfo *Field (const char *name) {\n"
+  "    for (int i = 0; i < NFields; i++) {\n"
+  "      const char *a = Fields[i].Name, *b = name;\n"
+  "      while (*a != 0 && *a == *b) { a++; b++; }\n"
+  "      if (*a == *b) return &Fields[i];\n"
+  "    }\n"
+  "    return 0;\n"
+  "  }\n"
+  "};\n"
+  "enum { TypeKind_Basic = 1, TypeKind_Pointer = 2, TypeKind_Struct = 3, TypeKind_Class = 4,\n"
+  "       TypeKind_Enum = 5, TypeKind_Array = 6, TypeKind_Function = 7, TypeKind_Union = 8,\n"
+  "       TypeKind_Other = 9 };\n";
 
 static void add_standard_includes (c2m_ctx_t c2m_ctx) {
   const char *str, *name;
