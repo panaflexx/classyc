@@ -391,7 +391,25 @@ can't be captured (capture a pointer). Inside a method, naming a member
 Lifetime follows Strings: a closure is freed when the function (or loop
 iteration) that made it ends, unless it is returned. Storing a Func in a
 class field, a global, or a `List` / `Map` element stores a private copy
-that the owner frees. Design: [`README-OOP.md`](README-OOP.md#storable-closures).
+that the owner frees.
+
+`Event<void(A...)>` is a list of handlers of that signature:
+
+```c
+class Model {
+    int V;
+    Event<void(int)> Changed;
+    void Set (int v) { V = v; Changed (v); }   // or Changed.Fire (v)
+};
+m.Changed += view.Render;                     // bound method
+m.Changed += v => printf ("%s: %d\n", name, v);  // closure
+m.Changed -= view.Render;   // same function and captured values (same object)
+m.Changed.Count (); m.Changed.Clear ();
+```
+
+Handlers run in order; `+=` / `-=` made while firing apply from the next
+Fire. The Event owns its handlers. It can't be copied or passed by value
+(pass a pointer). Design: [`README-OOP.md`](README-OOP.md#storable-closures).
 
 ### When you actually want pointers
 

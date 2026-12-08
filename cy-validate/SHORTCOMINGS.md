@@ -246,6 +246,18 @@ reused: dropping the literal would free a non-heap pointer.
 **Workaround:** keep long-lived Strings in a class field (`log.Last = ...`
 on a global `Log *log`), which copies and owns them.
 
+### 11. A local `String` taken from a field dangles once the field changes
+`String from = obj.Field;` does not copy: `from` points at the field's own
+buffer, and assigning the field frees that buffer.
+```c
+void Go(String to) {
+    String from = State;      // shares State's buffer
+    State = to;               // frees it
+    Transition(from, to);     // from is garbage
+}
+```
+**Workaround:** take a copy, `String from = State + "";`.
+
 ---
 
 ## Fixed
@@ -254,6 +266,15 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Stack overflow in long loops passing or returning class values** —
+  every call returning a class by value (`P q = make(i);`, also each
+  Func conversion) took a fresh `alloca` for its result, so a loop of a few
+  million iterations overflowed the stack. The temporary is now a frame
+  slot per call site. Separately, MIR's inliner copied a by-value struct
+  argument into an `alloca` at the call site without a BSTART/BEND around
+  the inlined body (any `-O2` call of a small function taking a struct,
+  in a loop, plain C included); fixed in `ext/mir/mir.c`.
+  `val-065-events.cy` (section 5).
 - **False "leak" warning after a lambda argument** — a lambda passed as an
   argument (`call((int x) => x + 1, 1)`, `new C(..., x => ...)`) made the
   ownership pass read the lambda's own `return` as the enclosing function's,

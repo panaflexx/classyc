@@ -3964,6 +3964,13 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
              && strncmp (n, "__Func_", 7) == 0;
     }
 
+    /* Event<void(A...)> (OOP 4c): class __Event_<sig>. */
+    static int event_class_type_p (struct type *t) {
+      const char *n;
+      return t != NULL && t->mode == TM_CLASS && (n = class_type_name (t)) != NULL
+             && strncmp (n, "__Event_", 8) == 0;
+    }
+
     /* Is LV an lvalue whose Func owns its environment: a class field
        (obj.F, p->F, or F inside a method) or a global? (OOP 4b) */
     static int func_owner_lvalue_p (c2m_ctx_t c2m_ctx, node_t lv) {
@@ -4181,6 +4188,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
        mismatch: one error, and ARG becomes the empty Func (no follow-ons). */
     static node_t try_coerce_to_func (c2m_ctx_t c2m_ctx, node_t parent_list, node_t arg,
                                       struct type *fc) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
       struct expr *ae = arg->attr;
       struct type *at;
       pos_t pos = POS (arg);
@@ -4192,6 +4200,17 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       struct type *aft = at->mode == TM_FUNC ? at
                          : at->mode == TM_PTR && at->u.ptr_type->mode == TM_FUNC ? at->u.ptr_type
                                                                                   : NULL;
+      if (arg->code == N_ID && aft != NULL && aft->u.func_type->class_scope != NULL
+          && curr_class != NULL && ae->def_node != NULL && ae->def_node->code == N_FUNC_DEF
+          && ae->def_node->attr != NULL && !((decl_t) ae->def_node->attr)->decl_spec.static_p) {
+        /* M inside a method of its class: this.M (OOP 4c). */
+        node_t self = new_pos_node2 (c2m_ctx, N_DEREF_FIELD, pos, build_id (c2m_ctx, "this", pos),
+                                     build_id (c2m_ctx, arg->u.s.s, pos));
+        DLIST_INSERT_BEFORE (node_t, parent_list->u.ops, arg, self);
+        NL_REMOVE (parent_list->u.ops, arg);
+        check (c2m_ctx, self, parent_list);
+        return try_coerce_to_func (c2m_ctx, parent_list, self, fc);
+      }
       if ((arg->code == N_FIELD || arg->code == N_DEREF_FIELD) && aft != NULL
           && aft->u.func_type->class_scope != NULL) {
         /* obj.M / p->M naming a method: bind it. */
@@ -7951,7 +7970,13 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           }
         }
       }
+      if (param_p && event_class_type_p (decl->decl_spec.type))
+        error (c2m_ctx, POS (decl_node), "an Event can't be passed by value: pass a pointer to it");
       if (initializer == NULL || initializer->code == N_IGNORE) return;
+      if (event_class_type_p (decl->decl_spec.type)) {
+        error (c2m_ctx, POS (initializer), "an Event can't be assigned or copied: use += and -= to change its handlers");
+        return;
+      }
       if (incomplete_type_p (c2m_ctx, decl->decl_spec.type)
           && (decl->decl_spec.type->mode != TM_ARR
               || incomplete_type_p (c2m_ctx, decl->decl_spec.type->u.arr_type->el_type))) {
@@ -8052,6 +8077,16 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       *op1 = NL_HEAD (r->u.ops);
       *op2 = NL_NEXT (*op1);
       check (c2m_ctx, *op1, context);
+      if ((r->code == N_ADD_ASSIGN || r->code == N_SUB_ASSIGN) && (*op1)->attr != NULL
+          && event_class_type_p (((struct expr *) (*op1)->attr)->type)) {
+        *e1 = (*op1)->attr; /* ev += h / ev -= h: the caller rewrites (OOP 4c) */
+        *op2 = NULL;
+        return;
+      }
+      if (r->code == N_ASSIGN && (*op1)->attr != NULL
+          && event_class_type_p (((struct expr *) (*op1)->attr)->type)) {
+        error (c2m_ctx, POS (r), "an Event can't be assigned or copied: use += and -= to change its handlers");
+      }
       if (r->code == N_ASSIGN && (*op1)->attr != NULL)
         func_prime_lambda (c2m_ctx, *op2, ((struct expr *) (*op1)->attr)->type);
       check (c2m_ctx, *op2, context);
@@ -9540,6 +9575,20 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         struct expr saved_expr;
 
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, NULL);
+        if (op2 == NULL) { /* ev += h -> ev.Add (h); ev -= h -> ev.Remove (h) (OOP 4c) */
+          node_t h = NL_NEXT (op1), fld, call;
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          const char *m = r->code == N_ADD_ASSIGN ? "Add" : "Remove";
+          NL_REMOVE (r->u.ops, op1);
+          NL_REMOVE (r->u.ops, h);
+          fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (r), op1, build_id (c2m_ctx, m, POS (r)));
+          call = new_pos_node2 (c2m_ctx, N_CALL, POS (r), fld, new_pos_node1 (c2m_ctx, N_LIST, POS (r), h));
+          check (c2m_ctx, call, context);
+          *r = *call;
+          r->op_link = saved_link;
+          e = r->attr;
+          break;
+        }
         saved_expr = *e1;
         t1 = e1->type = adjust_type (c2m_ctx, e1->type);
         t2 = e2->type = adjust_type (c2m_ctx, e2->type);
@@ -12437,14 +12486,16 @@ if (base != NULL && base->code == N_ID) {
           t1 = e1->type;
           /* f (args) on a Func value or pointer: f.Invoke (args) (OOP 4). */
           if (t1 != NULL
-              && (func_class_type_p (t1)
-                  || (t1->mode == TM_PTR && func_class_type_p (t1->u.ptr_type)))) {
+              && (func_class_type_p (t1) || event_class_type_p (t1)
+                  || (t1->mode == TM_PTR && (func_class_type_p (t1->u.ptr_type)
+                                             || event_class_type_p (t1->u.ptr_type))))) {
             node_t fld, repl;
+            int ev_p = event_class_type_p (t1->mode == TM_PTR ? t1->u.ptr_type : t1);
             DLIST_LINK (node_t) saved_link = r->op_link;
             NL_REMOVE (r->u.ops, op1);
             NL_REMOVE (r->u.ops, arg_list);
             fld = new_pos_node2 (c2m_ctx, t1->mode == TM_PTR ? N_DEREF_FIELD : N_FIELD, POS (op1),
-                                 op1, build_id (c2m_ctx, "Invoke", POS (op1)));
+                                 op1, build_id (c2m_ctx, ev_p ? "Fire" : "Invoke", POS (op1)));
             repl = new_pos_node2 (c2m_ctx, N_CALL, POS (r), fld, arg_list);
             check (c2m_ctx, repl, context);
             *r = *repl;

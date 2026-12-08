@@ -825,6 +825,29 @@ static mir_size_t gen_frame_scratch8 (c2m_ctx_t c2m_ctx) {
   frame_alloca_insn->ops[1].u.i += 8;
   return (mir_size_t) frame_scratch_disp;
 }
+/* Storage for a class temporary (a by-value call result, a JSON-bound
+   object): a slot reserved at the end of the frame, so each site has one,
+   reused every time it runs.  (A MIR_ALLOCA at the site would grow the stack
+   on every loop iteration.)  Sets ADDR to its address. */
+static void gen_frame_temp (c2m_ctx_t c2m_ctx, op_t addr, mir_size_t size) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  mir_size_t disp;
+
+  if (frame_alloca_insn == NULL) { /* leaf function without a frame yet */
+    MIR_reg_t fp_reg = MIR_new_func_reg (ctx, curr_func->u.func, MIR_T_I64, FP_NAME);
+
+    frame_alloca_insn = MIR_new_insn (ctx, MIR_ALLOCA, MIR_new_reg_op (ctx, fp_reg),
+                                      MIR_new_int_op (ctx, 0));
+    MIR_prepend_insn (ctx, curr_func, frame_alloca_insn);
+  }
+  disp = (frame_alloca_insn->ops[1].u.i + 15) / 16 * 16;
+  frame_alloca_insn->ops[1].u.i = disp + (size == 0 ? 1 : size);
+  MIR_append_insn (ctx, curr_func,
+                   MIR_new_insn (ctx, MIR_ADD, addr.mir_op, frame_alloca_insn->ops[0],
+                                 MIR_new_int_op (ctx, (long) disp)));
+}
+
 #if !MIR_NO_DBINFO
 static void dbinfo_emit_func_vars (c2m_ctx_t c2m_ctx, node_t func_def_node);
 #endif
@@ -1792,9 +1815,7 @@ static int MIR_UNUSED simple_add_call_res_op (c2m_ctx_t c2m_ctx, struct type *re
   if (csize == 0) csize = 1;
   if (ret_type->mode == TM_CLASS) {
     (void) call_arg_area_offset;
-    MIR_append_insn (ctx, curr_func,
-                     MIR_new_insn (ctx, MIR_ALLOCA, temp.mir_op,
-                                   MIR_new_int_op (ctx, (long long) csize)));
+    gen_frame_temp (c2m_ctx, temp, csize);
   } else {
     emit3 (c2m_ctx, MIR_ADD, temp.mir_op,
            MIR_new_reg_op (ctx, MIR_reg (ctx, FP_NAME, curr_func->u.func)),
@@ -3591,9 +3612,7 @@ static op_t gen_dict_bind_collection_field (c2m_ctx_t c2m_ctx, struct type *cls_
          Add(T) for a by-value T takes the value, so build it in a temp and load. */
       mir_size_t esz = type_size (c2m_ctx, el_type);
       op_t el_addr = get_new_temp (c2m_ctx, MIR_T_I64);
-      MIR_append_insn (ctx, curr_func,
-                       MIR_new_insn (ctx, MIR_ALLOCA, el_addr.mir_op,
-                                     MIR_new_int_op (ctx, (long) esz)));
+      gen_frame_temp (c2m_ctx, el_addr, esz);
       gen_memset (c2m_ctx, 0, el_addr.mir_op.u.reg, esz);
       gen_dict_bind_into (c2m_ctx, el_type, el_dv, el_addr, FALSE, pos);
       el_arg = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, el_addr.mir_op.u.reg, 0, 1));
@@ -4413,6 +4432,24 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
                                base.mir_op.u.reg, 0, 1));
         darg = env.mir_op;
         gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+      }
+    } else if (event_class_type_p (mt)) {
+      /* Event field (OOP 4c): its handler block, plus the snapshot kept while
+         firing.  (Member destructors are not chained, so the Event's own
+         destructor does not run here.) */
+      static const char *const ev_fields[] = {"__blk", "__old"};
+      for (int k = 0; k < 2; k++) {
+        node_t em = find_class_field_member (c2m_ctx, mt->u.tag_type, ev_fields[k]);
+        if (em != NULL && em->attr != NULL) {
+          op_t blk = get_new_temp (c2m_ctx, MIR_T_I64);
+          MIR_op_t darg;
+          emit2 (c2m_ctx, MIR_MOV, blk.mir_op,
+                 MIR_new_mem_op (ctx, MIR_T_I64,
+                                 (MIR_disp_t) (md->offset + ((decl_t) em->attr)->offset),
+                                 base.mir_op.u.reg, 0, 1));
+          darg = blk.mir_op;
+          gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+        }
       }
     } else if (mt->mode == TM_CLASS) {
       /* Nested by-value class field: recurse with its address (base+offset). */
@@ -5677,9 +5714,7 @@ static op_t gen_funcptr_call (c2m_ctx_t c2m_ctx, MIR_item_t proto, struct func_t
         mir_size_t csize = type_size (c2m_ctx, ft->ret_type);
         if (csize == 0) csize = 1;
         res = get_new_temp (c2m_ctx, MIR_T_I64);
-        MIR_append_insn (ctx, curr_func,
-                         MIR_new_insn (ctx, MIR_ALLOCA, res.mir_op,
-                                       MIR_new_int_op (ctx, (long long) csize)));
+        gen_frame_temp (c2m_ctx, res, csize);
         res.mir_op = MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, res.mir_op.u.reg, 0, 1);
       }
       need_post_scatter_p = 1;
@@ -7828,9 +7863,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          aggregate assignment, but the straightforward alloca path is correct
          in every context (initializer, function argument, return). */
       op_t dst_addr = get_new_temp (c2m_ctx, MIR_T_I64);
-      MIR_append_insn (ctx, curr_func,
-                       MIR_new_insn (ctx, MIR_ALLOCA, dst_addr.mir_op,
-                                     MIR_new_int_op (ctx, (long) cls_size)));
+      gen_frame_temp (c2m_ctx, dst_addr, cls_size);
       /* Zero-fill so any field we skip (lenient missing, or a member declared
          but not populated) reads as 0 / NULL rather than uninitialized junk. */
       gen_memset (c2m_ctx, 0, dst_addr.mir_op.u.reg, cls_size);
@@ -8934,9 +8967,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           mir_size_t csize = type_size (c2m_ctx, type);
           if (csize == 0) csize = 1;
           res = get_new_temp (c2m_ctx, MIR_T_I64);
-          MIR_append_insn (ctx, curr_func,
-                           MIR_new_insn (ctx, MIR_ALLOCA, res.mir_op,
-                                         MIR_new_int_op (ctx, (long long) csize)));
+          gen_frame_temp (c2m_ctx, res, csize);
           res.mir_op = MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, res.mir_op.u.reg, 0, 1);
         } else {
           res = get_new_temp (c2m_ctx, MIR_T_I64);

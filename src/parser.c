@@ -2498,7 +2498,7 @@ static int generic_template_incomplete_p (generic_tmpl_t *t) {
 static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, pos_t pos);
 static node_t parse_any_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
 static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
-static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
+static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_p);
 static int func_type_start_p (c2m_ctx_t c2m_ctx, const char *name);
 static int ref_view_start_p (c2m_ctx_t c2m_ctx);
 static int any_close_angle_p (c2m_ctx_t c2m_ctx);
@@ -2510,6 +2510,7 @@ static node_t parse_synth_func_def (c2m_ctx_t c2m_ctx);
    `__generic_Base_Arg0[_ArgN]*` form (no nested mangled args).  e.g.
    __generic_List_String -> List<String>, __generic_List_intP -> List<int*>.
    Complex / nested mangled names fall through unchanged. */
+static void func_sig_decode (const char *enc, char *out, size_t outsz);
 static const char *pretty_generic_type_name (c2m_ctx_t c2m_ctx, const char *s) {
   char base[128];
   char args[8][96];
@@ -2517,6 +2518,14 @@ static const char *pretty_generic_type_name (c2m_ctx_t c2m_ctx, const char *s) {
   const char *p, *us;
   size_t blen;
 
+  if (s != NULL && (strncmp (s, "__Func_", 7) == 0 || strncmp (s, "__Event_", 8) == 0)) {
+    /* Func<R(A...)> / Event<void(A...)> (OOP 4) */
+    char dec[512], out[600];
+    int ev_p = s[2] == 'E';
+    func_sig_decode (s + (ev_p ? 8 : 7), dec, sizeof (dec));
+    snprintf (out, sizeof (out), "%s<%s>", ev_p ? "Event" : "Func", dec);
+    return uniq_cstr (c2m_ctx, out).s;
+  }
   if (s == NULL || strncmp (s, "__generic_", 10) != 0) return s;
   p = s + 10;
   us = strchr (p, '_');
@@ -3545,7 +3554,7 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
     } else if (strcmp (r->u.s.s, "Ref") == 0 && ref_view_start_p (c2m_ctx)) {
       base = parse_ref_instantiation (c2m_ctx, POS (r));
     } else if (func_type_start_p (c2m_ctx, r->u.s.s)) {
-      base = parse_func_instantiation (c2m_ctx, POS (r));
+      base = parse_func_instantiation (c2m_ctx, POS (r), strcmp (r->u.s.s, "Event") == 0);
     } else if (C (T_CMP) && curr_token->node_code == N_LT && is_generic_class_p(c2m_ctx, r->u.s.s)) {
       base = parse_generic_instantiation(c2m_ctx, r->u.s.s, POS(r));
     } else {
@@ -6951,7 +6960,7 @@ DA (type_spec) {
       }
       if (any_id != NULL && any_id != err_node && func_type_start_p (c2m_ctx, any_id->u.s.s)) {
         record_stop (c2m_ctx, any_mark, FALSE); /* commit: Func<R(A...)> */
-        return parse_func_instantiation (c2m_ctx, POS (any_id));
+        return parse_func_instantiation (c2m_ctx, POS (any_id), strcmp (any_id->u.s.s, "Event") == 0);
       }
       record_stop (c2m_ctx, any_mark, TRUE); /* not Any<...>/Ref<...>: rewind */
     }
@@ -8688,8 +8697,8 @@ static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
 /* `Func <` where Func is the built-in (no user generic class named Func). */
 static int func_type_start_p (c2m_ctx_t c2m_ctx, const char *name) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
-  return strcmp (name, "Func") == 0 && C (T_CMP) && curr_token->node_code == N_LT
-         && !is_generic_class_p (c2m_ctx, "Func");
+  return (strcmp (name, "Func") == 0 || strcmp (name, "Event") == 0) && C (T_CMP)
+         && curr_token->node_code == N_LT && !is_generic_class_p (c2m_ctx, name);
 }
 
 /* Signature text -> identifier suffix: [A-Za-z0-9] kept, '_' -> "_u",
@@ -8710,7 +8719,7 @@ static void func_sig_encode (const char *sig, VARR (char) * out) {
   }
 }
 
-static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
+static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_p) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
   node_t tn, spec, declr, decl_list, func = NULL, plist = NULL, cls;
@@ -8724,7 +8733,8 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
   M (T_CMP); /* '<' */
   tn = type_name (c2m_ctx, FALSE);
   if (tn == err_node || tn == NULL) {
-    error (c2m_ctx, pos, "expected a function type in Func<...>, e.g. Func<int(int)>");
+    error (c2m_ctx, pos, event_p ? "expected a function type in Event<...>, e.g. Event<void(int)>"
+                                 : "expected a function type in Func<...>, e.g. Func<int(int)>");
     return build_id (c2m_ctx, "Func", pos);
   }
   if (any_close_angle_p (c2m_ctx))
@@ -8751,6 +8761,10 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
   any_append_specs (c2m_ctx, sig, spec);
   for (int i = 0; i < ret_ptr; i++) VARR_PUSH (char, sig, '*');
   void_p = ret_ptr == 0 && any_specs_are_void (spec);
+  if (event_p && !void_p) {
+    error (c2m_ctx, pos, "Event handlers return void: Event<void(...)>");
+    event_p = FALSE;
+  }
   VARR_PUSH (char, sig, '(');
   if (!any_plist_empty_p (plist))
     for (node_t pn = NL_HEAD (plist->u.ops); pn != NULL; pn = NL_NEXT (pn)) {
@@ -8775,12 +8789,22 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
     mangled = cname + 7;
     VARR_DESTROY (char, nm);
   }
-  for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++)
-    if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, cname) == 0) {
-      VARR_DESTROY (char, sig);
-      VARR_DESTROY (char, sb);
-      return build_id (c2m_ctx, cname, pos);
-    }
+  int func_done = FALSE, event_done = FALSE;
+  const char *ename = NULL;
+  {
+    char eb[600];
+    snprintf (eb, sizeof (eb), "__Event_%s", mangled);
+    ename = uniq_cstr (c2m_ctx, eb).s;
+  }
+  for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++) {
+    if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, cname) == 0) func_done = TRUE;
+    if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, ename) == 0) event_done = TRUE;
+  }
+  if (func_done && (!event_p || event_done)) {
+    VARR_DESTROY (char, sig);
+    VARR_DESTROY (char, sb);
+    return build_id (c2m_ctx, event_p ? ename : cname, pos);
+  }
 
 #define SB_PUTS(s) varr_str_push (sb, (s))
 #define SB_RET()                                                   \
@@ -8808,6 +8832,7 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
     }                                                     \
   } while (0)
 
+  if (!func_done) {
   /* Once per program: the closure-environment runtime (OOP 4b).  An
      environment is one position-independent block whose first word is its
      size, so cloning is calloc + copy, freeing is free, and equality is a
@@ -8920,6 +8945,107 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
   SB_PUTS (" (");
   SB_PUTS (cname);
   SB_PUTS (" __v) { __func_adopt (&__v); return __v; }\n");
+  } /* !func_done */
+
+  if (event_p && !event_done) {
+    /* Event<void(A...)> (OOP 4c): one block holding the handlers --
+       [used bytes, count, capacity] then per handler [fn, target, env size]
+       followed by its closure environment, copied in (environments are
+       position independent; the handler's target is its inline copy).  So
+       the Event owns every handler, dropping it is one free, and -= finds
+       the last handler with the same function and the same captured bytes.
+       While Fire runs, += / -= / Clear work on a copy and Fire keeps
+       iterating the old block (freed when the outermost Fire ends). */
+    int have_ert = FALSE;
+    for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++)
+      if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, "__event_rt") == 0)
+        have_ert = TRUE;
+    if (!have_ert) {
+      generic_spec_t gs;
+      memset (&gs, 0, sizeof (gs));
+      gs.orig_name = "Event";
+      gs.spec_name = "__event_rt";
+      VARR_PUSH (generic_spec_t, generic_specs, gs);
+      SB_PUTS ("void *realloc (void *__p, unsigned long __n);\n"
+               "static void __event_unshare (char **__pb, char **__po, int __busy) {\n"
+               "  char *__b = *__pb, *__c;\n"
+               "  if (__busy == 0 || *__po != 0 || __b == 0) return;\n"
+               "  __c = (char *) calloc (1, ((long *) __b)[2]);\n"
+               "  __func_env_copy (__c, __b, ((long *) __b)[0]);\n"
+               "  *__po = __b; *__pb = __c; }\n"
+               "static void __event_add (char **__pb, char **__po, int __busy, void *__fn, void *__t,\n"
+               "                         void *__env) {\n"
+               "  long __es, __need, *__h; char *__b;\n"
+               "  if (__fn == 0) return;\n"
+               "  __event_unshare (__pb, __po, __busy);\n"
+               "  __es = __env == 0 ? 0 : ((*(long *) __env + 7) & ~7L);\n"
+               "  __b = *__pb;\n"
+               "  if (__b == 0) {\n"
+               "    __b = (char *) calloc (1, 88 + __es);\n"
+               "    ((long *) __b)[0] = 24; ((long *) __b)[2] = 88 + __es; }\n"
+               "  __need = ((long *) __b)[0] + 24 + __es;\n"
+               "  if (__need > ((long *) __b)[2]) {\n"
+               "    long __c = ((long *) __b)[2] * 2; if (__c < __need) __c = __need;\n"
+               "    __b = (char *) realloc (__b, __c); ((long *) __b)[2] = __c; }\n"
+               "  __h = (long *) (__b + ((long *) __b)[0]);\n"
+               "  __h[0] = (long) __fn; __h[1] = __env == 0 ? (long) __t : 0; __h[2] = __es;\n"
+               "  if (__es != 0) __func_env_copy ((char *) (__h + 3), (const char *) __env, *(long *) __env);\n"
+               "  ((long *) __b)[0] = __need; ((long *) __b)[1]++;\n"
+               "  *__pb = __b; }\n"
+               "static int __event_remove (char **__pb, char **__po, int __busy, void *__fn, void *__t,\n"
+               "                           void *__env) {\n"
+               "  char *__b = *__pb; long __off = 24, __hit = -1, __hsz = 0, __n, __used;\n"
+               "  if (__b == 0 || __fn == 0) return 0;\n"
+               "  __n = ((long *) __b)[1];\n"
+               "  for (long __i = 0; __i < __n; __i++) {\n"
+               "    long *__h = (long *) (__b + __off);\n"
+               "    if (__h[0] == (long) __fn\n"
+               "        && (__env == 0 ? __h[2] == 0 && __h[1] == (long) __t\n"
+               "                       : __h[2] != 0 && __func_env_eq (__h + 3, __env))) {\n"
+               "      __hit = __off; __hsz = 24 + __h[2]; }\n"
+               "    __off += 24 + __h[2]; }\n"
+               "  if (__hit < 0) return 0;\n"
+               "  __event_unshare (__pb, __po, __busy);\n"
+               "  __b = *__pb; __used = ((long *) __b)[0];\n"
+               "  for (long __i = __hit; __i + __hsz < __used; __i++) __b[__i] = __b[__i + __hsz];\n"
+               "  ((long *) __b)[0] = __used - __hsz; ((long *) __b)[1]--;\n"
+               "  return 1; }\n"
+               "static void __event_clear (char **__pb, char **__po, int __busy) {\n"
+               "  if (__busy > 0 && *__po == 0) *__po = *__pb; else __func_env_free (*__pb);\n"
+               "  *__pb = 0; }\n"
+               "static void __event_end_fire (char **__po, int __busy) {\n"
+               "  if (__busy == 0 && *__po != 0) { __func_env_free (*__po); *__po = 0; } }\n");
+    }
+    SB_PUTS ("class ");
+    SB_PUTS (ename);
+    SB_PUTS (" {\nchar *__blk;\nchar *__old;\nint __busy;\n");
+    SB_PUTS (ename);
+    SB_PUTS (" () { __blk = 0; __old = 0; __busy = 0; }\n~");
+    SB_PUTS (ename);
+    SB_PUTS (" () { __func_env_free (__blk); __func_env_free (__old); __blk = 0; __old = 0; }\n"
+             "void Add (");
+    SB_PUTS (cname);
+    SB_PUTS (" __h) { __event_add (&__blk, &__old, __busy, (void *) __h.__fn, __h.__target, __h.__env); }\n"
+             "int Remove (");
+    SB_PUTS (cname);
+    SB_PUTS (" __h) { return __event_remove (&__blk, &__old, __busy, (void *) __h.__fn, __h.__target,"
+             " __h.__env); }\n"
+             "void Clear () { __event_clear (&__blk, &__old, __busy); }\n"
+             "int Count () { return __blk == 0 ? 0 : (int) ((long *) __blk)[1]; }\n"
+             "void Fire (");
+    SB_PARAMS (TRUE, FALSE);
+    SB_PUTS (") {\n  char *__b = __blk; long __off = 24, __n;\n  if (__b == 0) return;\n"
+             "  __n = ((long *) __b)[1];\n  __busy++;\n"
+             "  for (long __i = 0; __i < __n; __i++) {\n"
+             "    long *__e = (long *) (__b + __off);\n"
+             "    void *__t = __e[2] != 0 ? (void *) (__e + 3) : (void *) __e[1];\n"
+             "    ((void (*)(void*");
+    SB_PARAMS (FALSE, TRUE);
+    SB_PUTS (")) __e[0]) (__t");
+    SB_ARGS (TRUE);
+    SB_PUTS (");\n    __off += 24 + __e[2]; }\n"
+             "  __busy--;\n  __event_end_fire (&__old, __busy); }\n};\n");
+  }
   SB_PUTS (";\n"); /* spare lookahead */
   VARR_PUSH (char, sb, '\0');
 #undef SB_ARGS
@@ -8952,10 +9078,18 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
   parse_ctx->curr_class = saved_class;
   next_token_index = saved_idx;
   curr_token = saved_tok;
-  {
+  if (!func_done) {
     generic_spec_t gs;
     gs.orig_name = "Func";
     gs.spec_name = cname;
+    gs.n_args = 0;
+    for (int _ai = 0; _ai < 4; _ai++) gs.args[_ai] = NULL;
+    VARR_PUSH (generic_spec_t, generic_specs, gs);
+  }
+  if (event_p && !event_done) {
+    generic_spec_t gs;
+    gs.orig_name = "Event";
+    gs.spec_name = ename;
     gs.n_args = 0;
     for (int _ai = 0; _ai < 4; _ai++) gs.args[_ai] = NULL;
     VARR_PUSH (generic_spec_t, generic_specs, gs);
@@ -8966,7 +9100,7 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
     VARR_PUSH (node_t, pending_lambdas, it);
     it = nxt;
   }
-  return build_id (c2m_ctx, cname, pos);
+  return build_id (c2m_ctx, event_p ? ename : cname, pos);
 }
 
 /* Parse one synthesized top-level function definition from the current token

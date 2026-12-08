@@ -211,7 +211,7 @@ class Counter {
     void Inc () { N++; Changed (N); }
 };
 
-Counter c = Counter ();
+Counter *c = new Counter ();
 String label = "count";
 c.Changed += (int v) => printf ("%s=%d\n", label, v);   // capture is stored
 Func<int(int)> twice = x => x * 2;                      // types from the Func
@@ -242,11 +242,18 @@ iteration) ends and a returned one passes to the caller; storing one in a
 class field, global, `List` / `Map` element (or Event) stores a private
 clone, freed by the owner (destructor, `__destroy`, reassignment).
 
-`Event<void(...)>`: `+=` adds a handler, `-=` removes the most recent
-handler with the same function and the same captured values, `Clear ()`,
-`Count`, and `Changed (n)` / `Changed.Fire (n)` run the handlers in order
-(a throw propagates). Lambdas passed straight to `Where` / `Map` and the
-other built-in higher-order functions stay open-coded.
+`Event<void(...)>`: `+=` adds a handler (anything that converts to the
+matching `Func<void(...)>`; an empty Func is ignored), `-=` removes the most
+recent handler with the same function and the same captured values (for a
+bound method, the same object), `Clear ()`, `Count ()`, and `Changed (n)` /
+`Changed.Fire (n)` run the handlers in order (a throw propagates). Inside a
+method a bare method name is bound to `this` (`Tick -= OnTick`). The Event
+keeps its handlers in one block, each closure environment copied in after
+its entry, so it owns them and dropping it is one `free`. While it fires,
+`+=` / `-=` / `Clear` work on a copy: they take effect from the next Fire.
+An Event can't be assigned, copied, captured by value or passed by value
+(pass a pointer). Lambdas passed straight to `Where` / `Map` and the other
+built-in higher-order functions stay open-coded.
 
 ### Properties
 
@@ -458,8 +465,8 @@ Each stage stands on its own and leaves existing programs working.
       local assigned in a handler just before a throw can be lost when
       read in an outer handler of the same function.
       Tests: `sketch/oop-3d-exceptions*.cy`, `sketch/oop-2b-exceptions*.cy`.
-- [ ] **4. Storable closures.** `Func<R(A...)>`, `Event<void(...)>`,
-      environments as polymorphic classes.
+- [x] **4. Storable closures.** `Func<R(A...)>`, `Event<void(...)>`,
+      environments as position-independent blocks.
   - [x] **4a. Func values.** `Func<R(A...)>` (a parser-synthesized class
         per signature), from named functions, function pointers,
         non-capturing lambdas (untyped ones take their parameter types
@@ -481,7 +488,17 @@ Each stage stands on its own and leaves existing programs working.
         `__func_store_<sig>`; collections call `__adopt` / `__destroy`.
         Lambdas in method bodies now work (they were rejected before).
         Tests: `sketch/oop-4b-closures*.cy`, `cy-validate/val-064-closures.cy`.
-  - [ ] **4c. Events.** `Event<void(...)>`.
+  - [x] **4c. Events.** `Event<void(...)>` (a parser-synthesized class per
+        signature, on the Func of the same signature); check rewrites
+        `ev += h` / `ev -= h` to `Add` / `Remove` and `ev (x)` to `Fire`.
+        Event fields are freed with their object (gen, like Func fields),
+        locals by the Event's destructor. Errors: non-void Events,
+        assigning / copying, by-value parameters, by-value captures.
+        Also fixed on the way, since Funcs are class values: calls returning
+        a class by value took a fresh `alloca` per call (stack overflow in
+        long loops; now a frame slot), and MIR's inliner did the same for
+        by-value struct arguments (`ext/mir/mir.c`).
+        Tests: `sketch/oop-4c-events*.cy`, `cy-validate/val-065-events.cy`.
 - [ ] **5. Polish.** Devirtualization, properties, generic constraints
       (`where T : I`), `[[reflect]]` method tables and `Invoke`.
 
