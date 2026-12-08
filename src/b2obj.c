@@ -73,8 +73,11 @@ static const char *std_lib_dirs[] = {"/lib64", "/lib/x86_64-linux-gnu"};
 static lib_t std_libs[]
   = {{"/lib64/libc.so.6", NULL},       {"/lib/aarch64-linux-gnu/libc.so.6", NULL},
      {"/lib64/libm.so.6", NULL},       {"/lib/aarch64-linux-gnu/libm.so.6", NULL},
-     {"/lib64/libpthread.so.0", NULL}, {"/lib/aarch64-linux-gnu/libpthread.so.0", NULL}};
-static const char *std_lib_dirs[] = {"/lib64", "/lib/aarch64-linux-gnu"};
+     {"/lib64/libpthread.so.0", NULL}, {"/lib/aarch64-linux-gnu/libpthread.so.0", NULL},
+     /* Arch Linux ARM / Omarchy: everything lives in /usr/lib */
+     {"/usr/lib/libc.so.6", NULL},     {"/usr/lib/libm.so.6", NULL},
+     {"/usr/lib/libpthread.so.0", NULL}};
+static const char *std_lib_dirs[] = {"/lib64", "/lib/aarch64-linux-gnu", "/usr/lib"};
 #elif (__PPC64__)
 static lib_t std_libs[] = {
   {"/lib64/libc.so.6", NULL},
@@ -308,6 +311,29 @@ void open_extra_libs (void) {
   process_extra_lib (value_ptr);
 }
 
+/* The MIR aarch64 backend records object relocs with target-neutral
+   R_ARM64_* kinds (Mach-O flavoured, consumed directly by b2objmac).  For an
+   ELF object we must translate them to the real R_AARCH64_* types; anything
+   else (x86_64 types, R_AARCH64_TLSLE_*, R_AARCH64_ABS64) is already ELF. */
+static unsigned elf_reloc_type (int type) {
+#if defined(__aarch64__)
+  switch (type) {
+  case R_ARM64_UNSIGNED: return R_AARCH64_ABS64;
+  case R_ARM64_BRANCH26: return R_AARCH64_CALL26;
+  case R_ARM64_PAGE21: return R_AARCH64_ADR_PREL_PG_HI21;
+  case R_ARM64_PAGEOFF12: return R_AARCH64_ADD_ABS_LO12_NC;
+  case R_ARM64_GOT_LOAD_PAGE21: return R_AARCH64_ADR_GOT_PAGE;
+  case R_ARM64_GOT_LOAD_PAGEOFF12: return R_AARCH64_LD64_GOT_LO12_NC;
+  case R_ARM64_TLVP_LOAD_PAGE21:
+  case R_ARM64_TLVP_LOAD_PAGEOFF12:
+    fprintf (stderr, "b2obj: Darwin TLVP relocation in an ELF object\n");
+    exit (1);
+  default: break;
+  }
+#endif
+  return (unsigned) type;
+}
+
 // Structure to hold relocation information (assumed to be provided by MIR)
 typedef struct {
     size_t offset;      // Offset in the machine code
@@ -483,6 +509,22 @@ static const char *map_symbol(const char *name) {
         { "mir.ui2d",         "mir_aot_ui2d" },
         { "mir.ui2ld",        "mir_aot_ui2ld" },
         { "mir.ld2i",         "mir_aot_ld2i" },
+        { "mir.i2ld",         "mir_aot_i2ld" },
+        { "mir.f2ld",         "mir_aot_f2ld" },
+        { "mir.d2ld",         "mir_aot_d2ld" },
+        { "mir.ld2f",         "mir_aot_ld2f" },
+        { "mir.ld2d",         "mir_aot_ld2d" },
+        { "mir.ldadd",        "mir_aot_ldadd" },
+        { "mir.ldsub",        "mir_aot_ldsub" },
+        { "mir.ldmul",        "mir_aot_ldmul" },
+        { "mir.lddiv",        "mir_aot_lddiv" },
+        { "mir.ldneg",        "mir_aot_ldneg" },
+        { "mir.ldeq",         "mir_aot_ldeq" },
+        { "mir.ldne",         "mir_aot_ldne" },
+        { "mir.ldlt",         "mir_aot_ldlt" },
+        { "mir.ldge",         "mir_aot_ldge" },
+        { "mir.ldgt",         "mir_aot_ldgt" },
+        { "mir.ldle",         "mir_aot_ldle" },
         /* seq_cst atomic helpers (mir-gen-atomic.c builtins): mir-aot-runtime.c */
         { "mir.atomic_load",       "mir_aot_atomic_load" },
         { "mir.atomic_store",      "mir_aot_atomic_store" },
@@ -1402,7 +1444,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
           if (_f) sym_idx = sym_map[_sm].idx; }
         Elf64_Rela r = {0};
         r.r_offset = relocs[i].offset;
-        r.r_info = ELF64_R_INFO(sym_idx, relocs[i].type);
+        r.r_info = ELF64_R_INFO(sym_idx, elf_reloc_type(relocs[i].type));
         r.r_addend = relocs[i].addend;
         if (relocs[i].sect == 1)
             rela_data[rd_idx++] = r;

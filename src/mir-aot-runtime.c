@@ -41,6 +41,25 @@ float       mir_aot_ui2f  (uint64_t i)    { return (float) i; }
 double      mir_aot_ui2d  (uint64_t i)    { return (double) i; }
 long double mir_aot_ui2ld (uint64_t i)    { return (long double) i; }
 int64_t     mir_aot_ld2i  (long double l) { return (int64_t) l; }
+/* Remaining long-double helpers.  Only targets where long double is a
+   distinct soft-float type (Linux aarch64: IEEE binary128) emit calls to
+   these; GCC lowers the bodies to libgcc's __*tf* routines. */
+long double mir_aot_i2ld  (int64_t i)     { return (long double) i; }
+long double mir_aot_f2ld  (float f)       { return (long double) f; }
+long double mir_aot_d2ld  (double d)      { return (long double) d; }
+float       mir_aot_ld2f  (long double l) { return (float) l; }
+double      mir_aot_ld2d  (long double l) { return (double) l; }
+long double mir_aot_ldadd (long double a, long double b) { return a + b; }
+long double mir_aot_ldsub (long double a, long double b) { return a - b; }
+long double mir_aot_ldmul (long double a, long double b) { return a * b; }
+long double mir_aot_lddiv (long double a, long double b) { return a / b; }
+long double mir_aot_ldneg (long double a) { return -a; }
+int64_t     mir_aot_ldeq  (long double a, long double b) { return a == b; }
+int64_t     mir_aot_ldne  (long double a, long double b) { return a != b; }
+int64_t     mir_aot_ldlt  (long double a, long double b) { return a < b; }
+int64_t     mir_aot_ldge  (long double a, long double b) { return a >= b; }
+int64_t     mir_aot_ldgt  (long double a, long double b) { return a > b; }
+int64_t     mir_aot_ldle  (long double a, long double b) { return a <= b; }
 
 /* ------------------------------------------------------------------ */
 /*  seq_cst atomic builtins (mir-gen-atomic.c emits calls to these via  */

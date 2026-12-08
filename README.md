@@ -61,6 +61,10 @@ In-tree `cmake . && make` also works. Either way the compiler lands at
 `bin/classyc`. Linux gets `bin/b2obj` (ELF); macOS builds `b2objmac`
 and aliases it as `b2obj`.
 
+Hosts: Linux x86_64 and aarch64 (Debian/Fedora and Arch-style `/usr/lib`
+layouts), macOS x86_64 (10.12+) and Apple Silicon. Interpreter, JIT and
+AOT work on all four.
+
 ---
 
 ## Install

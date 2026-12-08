@@ -117,6 +117,15 @@ static char aarch64_mirc[]
     "#define linux 1\n"
     "#define __unix 1\n"
     "#define __unix__ 1\n"
+    /* glibc aarch64 <sys/user.h>, <asm/sigcontext.h> use 128-bit ints for
+       the FP/SIMD register file.  MIR has no int128: an opaque 16-byte
+       stand-in (little-endian order) keeps those headers parseable. */
+    "typedef struct {unsigned long __lo, __hi;} __uint128_t;\n"
+    "typedef struct {unsigned long __lo; long __hi;} __int128_t;\n"
+    /* <asm/sigcontext.h> uses __u128 unconditionally, but <linux/types.h>
+       only defines it under __SIZEOF_INT128__ (which we do not claim). */
+    "typedef __uint128_t __u128;\n"
+    "typedef __int128_t __s128;\n"
 #ifndef __GNU_LIBRARY__
     "typedef struct {\n"
     "  void *__stack;\n"
