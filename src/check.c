@@ -11015,7 +11015,36 @@ if (base != NULL && base->code == N_ID) {
               arg = NL_HEAD(arg_list->u.ops);
               e2 = arg->attr;
               t2 = e2->type;
-              if (t2->mode == TM_DICT) {
+              struct type *ot = (t2->mode == TM_PTR) ? t2->u.ptr_type : t2;
+              if (ot != NULL && (ot->mode == TM_CLASS || ot->mode == TM_STRUCT)
+                  && NL_NEXT (arg) == NULL) {
+                /* json(obj) / json(ptr) → String, serialized at runtime from
+                   T's TypeInfo (OOP 2c): becomes json(ptr, &__ti_T). */
+                if (t2->mode != TM_PTR) {
+                  if (!e2->u.lvalue_node) {
+                    error (c2m_ctx, POS (arg), "json() of a class value needs a variable or a pointer");
+                    ret_type = &res_type;
+                    break;
+                  }
+                  node_t addr = new_pos_node1 (c2m_ctx, N_ADDR, POS (arg), NULL);
+                  NL_REMOVE (arg_list->u.ops, arg);
+                  op_append (c2m_ctx, addr, arg);
+                  op_append (c2m_ctx, arg_list, addr);
+                  check (c2m_ctx, addr, r);
+                  arg = addr;
+                }
+                {
+                  const char *ti = inject_typeinfo (c2m_ctx, ot);
+                  node_t tin = new_pos_node1 (c2m_ctx, N_ADDR, POS (arg),
+                                              build_id (c2m_ctx, ti, POS (arg)));
+                  op_append (c2m_ctx, arg_list, tin);
+                  check (c2m_ctx, tin, r);
+                }
+                res_type.mode = TM_BASIC;
+                res_type.u.basic_type = TP_STRING;
+                res_type.raw_size = 8;
+                res_type.align    = 8;
+              } else if (t2->mode == TM_DICT) {
                 /* json(dict) → String (serialized JSON, works in f-strings and +).
                    TP_STRING is pointer-sized; set raw_size/align manually. */
                 res_type.mode = TM_BASIC;

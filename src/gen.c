@@ -197,6 +197,7 @@ struct gen_ctx {
   MIR_item_t cy_exc_handler_enter_proto, cy_exc_handler_enter_item;
   MIR_item_t cy_exc_handler_exit_proto, cy_exc_handler_exit_item;
   MIR_item_t cy_exc_type_is_proto, cy_exc_type_is_item;
+  MIR_item_t cy_json_obj_proto, cy_json_obj_item; /* char *cy_json_obj(obj, type) */
   MIR_item_t cy_exc_current_defer_mark_proto, cy_exc_current_defer_mark_item; /* size_t cy_exc_current_defer_mark(void) */
   /* defer/owned cleanup thunk stack (cyexc.h) -- see the comment at
      exception_ensure_imports's rt_import calls for these. */
@@ -401,6 +402,8 @@ struct gen_ctx {
 #define cy_exc_handler_exit_item gen_ctx->cy_exc_handler_exit_item
 #define cy_exc_type_is_proto gen_ctx->cy_exc_type_is_proto
 #define cy_exc_type_is_item gen_ctx->cy_exc_type_is_item
+#define cy_json_obj_proto gen_ctx->cy_json_obj_proto
+#define cy_json_obj_item gen_ctx->cy_json_obj_item
 #define cy_exc_current_defer_mark_proto gen_ctx->cy_exc_current_defer_mark_proto
 #define cy_exc_current_defer_mark_item gen_ctx->cy_exc_current_defer_mark_item
 #define cy_defer_push_proto gen_ctx->cy_defer_push_proto
@@ -8414,6 +8417,24 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          - json(string) → dict_deserialize_json(s)                     returns dict */
       node_t arg_node = NL_HEAD (args->u.ops);
       struct expr *arg_e = arg_node->attr;
+      if (NL_NEXT (arg_node) != NULL) {
+        /* json(obj): check made it json(obj_ptr, &__ti_T) (OOP 2c).
+           res = c2m_str_attach(cy_json_obj(obj_ptr, type)). */
+        MIR_op_t a[2];
+        op_t p = force_reg (c2m_ctx, val_gen (c2m_ctx, arg_node), MIR_T_I64);
+        op_t ti = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_NEXT (arg_node)), MIR_T_I64);
+        if (cy_json_obj_item == NULL)
+          rt_import (c2m_ctx, "cy_json_obj", NULL, &cy_json_obj_proto, &cy_json_obj_item, 1,
+                     "obj type");
+        string_ensure_imports (c2m_ctx);
+        a[0] = p.mir_op;
+        a[1] = ti.mir_op;
+        res = gen_rt_call (c2m_ctx, cy_json_obj_proto, cy_json_obj_item, 2, a);
+        res = force_reg (c2m_ctx, res, MIR_T_I64);
+        res = gen_rt_call (c2m_ctx, str_attach_proto, str_attach_item, 1, &res.mir_op);
+        res = force_reg (c2m_ctx, res, MIR_T_I64);
+        break;
+      }
       op1 = val_gen (c2m_ctx, arg_node);
       dict_ensure_imports (c2m_ctx);
       if (arg_e->type->mode == TM_DICT) {

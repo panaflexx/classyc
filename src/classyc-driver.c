@@ -16,6 +16,8 @@
 #include "cobjarena.h"
 /* Include cyexc.h for the try/catch/throw exception runtime */
 #include "cyexc.h"
+/* TypeInfo-driven runtime (json(obj)) — after dict.h */
+#include "cyreflect.h"
 /* Include cyfiber.h for the fiber/channel runtime (go/await/Chan; -ffibers).
    The implementation is compiled from src/cyfiber.c into this binary. */
 #include "cyfiber.h"
@@ -801,6 +803,7 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "cy_exc_current") == 0) return (void *) cy_exc_current;
     if (strcmp (name, "cy_exc_throw") == 0) return (void *) cy_exc_throw;
     if (strcmp (name, "cy_exc_throw_obj") == 0) return (void *) cy_exc_throw_obj;
+    if (strcmp (name, "cy_json_obj") == 0) return (void *) cy_json_obj;
     if (strcmp (name, "cy_exc_rethrow") == 0) return (void *) cy_exc_rethrow;
     if (strcmp (name, "cy_exc_handler_enter") == 0) return (void *) cy_exc_handler_enter;
     if (strcmp (name, "cy_exc_handler_exit") == 0) return (void *) cy_exc_handler_exit;

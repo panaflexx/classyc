@@ -181,8 +181,8 @@ TypeInfo *d = u.GetType ();                     // dynamic, polymorphic classes 
 t.Field ("age").Set (u, 37);
 String s = (String) t.Method ("Greet").Invoke (u, { "Grace" });
 
-String js = json (u);
-User  *u2 = (User *) Type.Bind (typeof (User), json (js));
+String js = json (u);                           // any class/struct (done, 2c)
+User   u2 = (User) json (js);                   // existing typed binding
 ```
 
 `typeinfo<T> ()` follows the existing `nameof<T> ()` / `typeof<T> ()`
@@ -362,7 +362,17 @@ Each stage stands on its own and leaves existing programs working.
       Also fixed: `return <field of a deferred-freed object>` read the
       field after the defers ran.
       Tests: `sketch/oop-2b-exceptions*.cy`.
-- [ ] **2c. Dict / JSON binding on field descriptors.**
+- [x] **2c. `json (obj)` on field descriptors.** Serializes any class
+      or struct value or pointer at runtime from its TypeInfo (one
+      generic routine in `include/cyreflect.h`, no per-type code):
+      numbers, bools, String / `char*` / `char[N]`, enums, nested values,
+      class pointers (cycles and NULL become `null`), arrays, `List` /
+      `Set` as arrays, `Map` as objects, `dict` fields. Round-trips
+      through the existing `(T) json (text)` binding, which stays
+      open-coded in gen: it already handles String ownership, strict /
+      lenient modes and collections, and a TypeInfo-driven rewrite would
+      add risk without changing behaviour.
+      Tests: `sketch/oop-2c-json.cy`.
 - [ ] **3. Inheritance and virtuals.** Object header, `GetType ()`,
       `is` / `as`, `: Base`, `base`,
       TypeInfo / vtable / itable emission in gen,

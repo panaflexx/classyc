@@ -9,6 +9,8 @@
 #include "dict.h"
 #define C2M_EXC_API
 #include "cyexc.h"
+#define C2M_REFLECT_API
+#include "cyreflect.h"
 
 /* ------------------------------------------------------------------ */
 /*  Fiber / channel runtime (go/await/Chan, -ffibers).                   */
