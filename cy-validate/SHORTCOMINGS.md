@@ -262,6 +262,10 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Four nested generics didn't parse.** `Box<Box<Box<Box<int>>>>` gave
+  "expected '>'": a list closed by an inner `>>` checked for its own
+  `>` before using the pending half, so with two `>>` tokens the count
+  came out wrong. `cy-testhard/cy-171.cy`.
 - **A one-letter class name broke generics.** `List<P>` with `class P`
   failed ("implicit declaration of __generic_List_P"): every single
   capital letter was taken for an open type parameter. Now a declared

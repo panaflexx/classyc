@@ -3994,21 +3994,21 @@ static node_t parse_generic_instantiation (c2m_ctx_t c2m_ctx,
     if (n_args < 4) type_args[n_args++] = arg;
   } while (M (','));
 
-  if (C (T_CMP) && curr_token->node_code == N_GT) {
+  extern int c2m_pending_extra_gt;
+  if (c2m_pending_extra_gt) {
+    /* An inner list closed with `>>`: its second '>' closes this one.  Check
+       it first, or `A<B<C<D<int>>>>` (lexed `>>` `>>`) would take the next
+       `>>` here and leave the outer lists short. */
+    c2m_pending_extra_gt = 0;
+  } else if (C (T_CMP) && curr_token->node_code == N_GT) {
     M (T_CMP);
   } else if (C (T_SH) && (curr_token->node_code == N_RSH || curr_token->node_code == N_RSH_ASSIGN)) {
-    extern int c2m_pending_extra_gt;
     c2m_pending_extra_gt = 1;
     M (T_SH);
   } else if (C (T_CMP) && curr_token->node_code == N_GE) {
     M (T_CMP);
   } else {
-    extern int c2m_pending_extra_gt;
-    if (c2m_pending_extra_gt) {
-      c2m_pending_extra_gt = 0;
-    } else {
-      error (c2m_ctx, pos, "expected '>' to close generic type argument list");
-    }
+    error (c2m_ctx, pos, "expected '>' to close generic type argument list");
   }
 
   return get_or_create_specialization (c2m_ctx, base_name, n_args, type_args, pos);
