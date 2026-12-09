@@ -5189,6 +5189,15 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
 
       if (ae == NULL || (at = ae->type) == NULL) return NULL;
       if (at->mode == TM_CLASS && at->u.tag_type == fc->u.tag_type) return NULL; /* same Func */
+      if (arg->code == N_COND) {
+        /* `c ? obj.M : f`: convert each arm, and the ?: is a Func. */
+        struct type *nt = create_type (c2m_ctx, NULL);
+        try_coerce_to_func (c2m_ctx, arg, NL_EL (arg->u.ops, 1), fc);
+        try_coerce_to_func (c2m_ctx, arg, NL_EL (arg->u.ops, 2), fc);
+        *nt = *fc;
+        ae->type = nt;
+        return arg;
+      }
       struct type *aft = at->mode == TM_FUNC ? at
                          : at->mode == TM_PTR && at->u.ptr_type->mode == TM_FUNC ? at->u.ptr_type
                                                                                   : NULL;

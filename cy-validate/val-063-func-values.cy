@@ -197,6 +197,10 @@ int main() {
     int flag = 1;
     IntOp c = flag ? (IntOp) add1 : (IntOp) neg;
     check(c(1) == 2, "casts and ?:");
+    Account bm = Account(3);
+    Func<int()> which = flag ? bm.Get : (() => 9);
+    Func<int()> other = flag ? (() => 9) : bm.Get;
+    check(which() == 3 && other() == 9, "?: between a bound method and a lambda");
 
     /* 11. global Func */
     check(global_hook == 0, "global Func starts empty");

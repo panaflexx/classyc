@@ -263,6 +263,9 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`?:` between bound methods didn't convert to a Func.** `Func<int()> f
+  = c ? obj.Get : obj.K;` was "function does not match": only a whole
+  initializer was converted. Each arm is now. `val-063-func-values.cy`.
 - **`if (x is C v)` didn't parse.** The tour's test-and-bind form gave
   "syntax error on identifier 'v'". It now declares `C *v` around the
   if / while; elsewhere it's an error. `x is Interface` gives a clear
