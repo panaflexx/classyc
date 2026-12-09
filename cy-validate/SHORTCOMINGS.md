@@ -258,6 +258,9 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A property and a field (or method) of the same name were accepted.**
+  `int X; int X { get {...} }` compiled, and `x.X` silently read the
+  field. Now an error. `sketch/oop-5b-properties-errors.cy`.
 - **`Set.Remove` could lose an element's slot.** Swap-remove copied the
   last element into the hole, then looked it up by key -- and found the
   hole first, so the survivor's real slot kept pointing past the end; a

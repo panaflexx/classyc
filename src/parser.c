@@ -7017,6 +7017,7 @@ D (class_member_declaration) {
   return r;
 }
 
+static void check_property_name_clashes (c2m_ctx_t c2m_ctx, node_t members);
 D (class_member_list) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t list, r;
@@ -7228,6 +7229,7 @@ DA (type_spec) {
             if (base_listed && !listed) VARR_PUSH (node_t, parse_ctx->ctor_init_classes, r);
             inherit_from_base (c2m_ctx, op1, base_class, r, pos);
           }
+          if (r != NULL && r->code == N_LIST) check_property_name_clashes (c2m_ctx, r);
           if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0)
             vslots = setup_virtuals (c2m_ctx, op1, base_class, r, vm_start, pos);
           else if (VARR_LENGTH (node_t, parse_ctx->curr_vmeths) > vm_start) {
@@ -8757,6 +8759,44 @@ static void check_constraint_names (c2m_ctx_t c2m_ctx, const char **cons, pos_t 
 }
 
 /* Does class C (or a base of it) have a method or property NAME? */
+/* Name of member M of a class body: a method's or a field's (the first
+   declarator), else NULL. */
+static const char *class_member_name (node_t m) {
+  const char *fn = class_func_def_name (m);
+  if (fn == NULL && m->code == N_MEMBER) {
+    node_t d = NL_EL (m->u.ops, 1);
+    node_t id = d != NULL && d->code == N_DECL ? NL_HEAD (d->u.ops) : NULL;
+    fn = id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+  }
+  return fn;
+}
+
+/* A property P (accessors __get_P / __set_P) and a field or method P in the
+   same class: report it, since `x.P` would quietly pick one of them. */
+static void check_property_name_clashes (c2m_ctx_t c2m_ctx, node_t members) {
+  for (node_t a = NL_HEAD (members->u.ops); a != NULL; a = NL_NEXT (a)) {
+    const char *an = class_func_def_name (a), *pn;
+    if (an == NULL || (strncmp (an, "__get_", 6) != 0 && strncmp (an, "__set_", 6) != 0)) continue;
+    pn = an + 6;
+    if (an[2] == 's') { /* report a set-only property once, from its setter */
+      int has_get = FALSE;
+      for (node_t b = NL_HEAD (members->u.ops); b != NULL && !has_get; b = NL_NEXT (b)) {
+        const char *bn = class_func_def_name (b);
+        has_get = bn != NULL && strncmp (bn, "__get_", 6) == 0 && strcmp (bn + 6, pn) == 0;
+      }
+      if (has_get) continue;
+    }
+    for (node_t b = NL_HEAD (members->u.ops); b != NULL; b = NL_NEXT (b)) {
+      const char *bn = class_member_name (b);
+      if (bn != NULL && strcmp (bn, pn) == 0) {
+        error (c2m_ctx, POS (b), "%s is declared as both a property and a %s", pn,
+               class_func_def_name (b) != NULL ? "method" : "field");
+        break;
+      }
+    }
+  }
+}
+
 static int class_has_member_named_p (c2m_ctx_t c2m_ctx, node_t c, const char *name) {
   for (int depth = 0; c != NULL && depth < 64; c = class_base_of (c2m_ctx, c), depth++) {
     node_t ml = TAG_MEMBER_LIST (c);
