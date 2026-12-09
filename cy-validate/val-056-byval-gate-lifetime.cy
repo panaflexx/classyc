@@ -7,6 +7,9 @@
  *  - xs.Add(Box(..)) / brace-init: adopted, container destroys exactly once
  *  - C array of dtor class: elements destroyed at scope exit (P5)
  *
+ * Elements are read in place (xs[1], GetMut): Get returns a copy, and a
+ * copy is a value too -- it is destroyed at the end of its statement.
+ *
  * The negative gate case (resource-owning dtor class in List<T> must be a
  * compile error) is covered by sketch/probe-p1-relocate-gate.cy, which now
  * fails to compile with a "not marked [[copyable_no_release]]" diagnostic.
@@ -64,7 +67,7 @@ int main() {
             auto xs = List<Box>();
             xs.Add(Box(10));
             xs.Add(Box(20));
-            check(xs.Count() == 2 && xs.Get(1).getId() == 20, "3a elements intact");
+            check(xs.Count() == 2 && xs[1].getId() == 20, "3a elements intact");
         }
         check(ctors - c0 == 2 && dtors - d0 == 2, "3b adopted temps destroyed once");
     }
@@ -74,7 +77,7 @@ int main() {
     {
         auto m = Map<String, Box>();
         m.Set("a", Box(1));
-        check(m.Get("a").getId() == 1, "4a Map value");
+        check(m.GetMut("a")->getId() == 1, "4a Map value");
         auto s = Set<Box>();
         s.Add(Box(2));
         check(s.Count() == 1, "4b Set element");

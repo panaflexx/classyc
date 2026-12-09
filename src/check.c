@@ -757,6 +757,12 @@ struct expr {
   unsigned int elide_shift_p : 1;
   /* Midopt C2: signed MIN / -1 overflow is impossible on this divide. */
   unsigned int elide_div_ovf_p : 1;
+  /* Class values (gotcha 10).  temp_destroy_p: this call's class result is a
+     temporary nobody keeps -- destroyed at the end of the full expression.
+     deep_copy_p (N_ASSIGN / N_RETURN): the class value comes from an lvalue,
+     so the target's owned fields are deep-copied.  destroy_old_p (N_ASSIGN):
+     destroy the target's old value first (a variable or field target). */
+  unsigned int temp_destroy_p : 1, deep_copy_p : 1, destroy_old_p : 1;
   union {
     node_t lvalue_node;       /* for id, str, field, deref field, ind, deref, compound literal */
     node_t label_addr_target; /* for label address */
@@ -879,6 +885,11 @@ struct decl {
      gen emits the ctor at the declaration and registers the dtor at scope exit
      (via the defer machinery) — no free, since the storage is automatic. */
   node_t ctor_call, dtor_call;
+  /* Class values are values (gotcha 10): param_value_p -- a by-value class
+     parameter; borrowed_p -- one that shares the caller's Strings etc.
+     (it owns some); param_copy_p -- the function changes it, so it gets its
+     own copy on entry (ctor_call) and destroys it at exit (dtor_call). */
+  unsigned param_value_p : 1, borrowed_p : 1, param_copy_p : 1;
   /* Auto-synthesized `free(p)` (or release-fn) N_CALL deferred at scope exit.
      Populated by src/ownership.c when -fauto-release proves the binding leaks
      on every reachable function exit. NULL otherwise.  Registered alongside
@@ -4668,6 +4679,204 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
              && strncmp (n, "__Event_", 8) == 0;
     }
 
+    /* ── Class values are values (SHORTCOMINGS gotcha 10) ─────────────────
+       A class value owns its String fields, its Func fields' environments
+       and its by-value class fields.  Copying one deep-copies those
+       (`__copy`), destroying one runs its destructor and then releases them.
+       Classes that can't be copied that way are move-only. */
+
+    /* Data members of class type T (static members and methods skipped). */
+    #define FOR_CLASS_FIELDS(t, m, md, mt)                                              \
+      for (node_t m = NL_HEAD (TAG_MEMBER_LIST ((t)->u.tag_type)->u.ops); m != NULL;      \
+           m = NL_NEXT (m))                                                               \
+        if (m->code == N_MEMBER && (md = (decl_t) m->attr) != NULL                       \
+            && !md->decl_spec.static_p && (mt = md->decl_spec.type) != NULL)
+
+    /* (Func and Event values keep their own rules: only as class fields do
+       they own their environments / handler blocks.  Any<I> handles are
+       never held by value.) */
+    static int class_value_type_p (struct type *t) {
+      return t != NULL && t->mode == TM_CLASS && t->u.tag_type != NULL
+             && !func_class_type_p (t) && !event_class_type_p (t)
+             /* an Any<I> handle can't be held by value at all (its own error) */
+             && strncmp (class_type_name (t) != NULL ? class_type_name (t) : "", "__Any_", 6) != 0
+             && t->u.tag_type->code == N_CLASS && TAG_MEMBER_LIST (t->u.tag_type) != NULL
+             && TAG_MEMBER_LIST (t->u.tag_type)->code == N_LIST;
+    }
+
+    /* Copying a T needs more than a bitwise copy (it owns Strings, Func
+       environments, or a class field that does). */
+    static int class_value_owns_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
+      decl_t md;
+      struct type *mt;
+      if (!class_value_type_p (t) || depth > 16) return FALSE;
+      FOR_CLASS_FIELDS (t, m, md, mt) {
+        if (builtin_string_type_p (mt) || func_class_type_p (mt)) return TRUE;
+        if (mt->mode == TM_CLASS && class_value_owns_p (c2m_ctx, mt, depth + 1)) return TRUE;
+      }
+      return FALSE;
+    }
+
+    /* A T value going away must be destroyed (a destructor, or something
+       it owns: Strings, Func / Event fields, class fields that need it). */
+    static int class_value_destroy_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
+      decl_t md;
+      struct type *mt;
+      if (!class_value_type_p (t) || depth > 16) return FALSE;
+      if (class_has_dtor_p (c2m_ctx, t)) return TRUE;
+      FOR_CLASS_FIELDS (t, m, md, mt) {
+        if (builtin_string_type_p (mt) || func_class_type_p (mt) || event_class_type_p (mt))
+          return TRUE;
+        if (mt->mode == TM_CLASS && class_value_destroy_p (c2m_ctx, mt, depth + 1)) return TRUE;
+      }
+      return FALSE;
+    }
+
+    /* T can't be copied implicitly: a List / Map / Set, an Event, a class
+       with a destructor (unless [[copyable_no_release]]), or a class with a
+       field like that.  Returns a short reason ("its field Readings is a
+       List<int>"), or NULL when T is copyable.  BUF holds the text. */
+    static const char *class_move_only_reason (c2m_ctx_t c2m_ctx, struct type *t, char *buf,
+                                               size_t n, int depth) {
+      decl_t md;
+      struct type *mt;
+      if (!class_value_type_p (t) || depth > 16) return NULL;
+      if (class_is_move_only_collection_p (c2m_ctx, t)) {
+        snprintf (buf, n, "it is a %s", type_reflection_name (c2m_ctx, t, TRUE));
+        return buf;
+      }
+      if (class_has_dtor_p (c2m_ctx, t)) {
+        class_type_meta_t *cm = class_type_meta_find_ctx (c2m_ctx, t->u.tag_type);
+        if (cm == NULL || !cm->copyable_no_release_p) {
+          snprintf (buf, n, "it has a destructor");
+          return buf;
+        }
+      }
+      FOR_CLASS_FIELDS (t, m, md, mt) {
+        char sub[200];
+        node_t fid;
+        if (event_class_type_p (mt)) {
+          snprintf (sub, sizeof (sub), "an Event");
+        } else if (mt->mode != TM_CLASS
+                   || class_move_only_reason (c2m_ctx, mt, sub, sizeof (sub), depth + 1) == NULL) {
+          continue;
+        }
+        fid = MEMBER_DECL (m) != NULL && MEMBER_DECL (m)->code == N_DECL
+                ? NL_HEAD (MEMBER_DECL (m)->u.ops) : NULL;
+        snprintf (buf, n, "its field %s is a %s",
+                  fid != NULL && fid->code == N_ID ? fid->u.s.s : "?",
+                  type_reflection_name (c2m_ctx, mt, TRUE));
+        return buf;
+      }
+      return NULL;
+    }
+
+    /* Code inside a generic specialization (List<T>, user templates):
+       stores through pointers there stay bitwise -- templates manage
+       ownership with __adopt / __destroy. */
+    static int in_generic_code_p (c2m_ctx_t c2m_ctx) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t f = curr_func_def, id;
+      const char *nm;
+      if (f == NULL || f->code != N_FUNC_DEF) return FALSE;
+      id = NL_HEAD (NL_EL (f->u.ops, 1)->u.ops);
+      nm = id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+      if (nm != NULL && (strstr (nm, "__generic_") != NULL || strncmp (nm, "__genfn_", 8) == 0
+                         || strncmp (nm, "__genmeth_", 10) == 0))
+        return TRUE;
+      return curr_class != NULL && curr_class->code == N_CLASS && TAG_ID (curr_class) != NULL
+             && TAG_ID (curr_class)->code == N_ID
+             && strncmp (TAG_ID (curr_class)->u.s.s, "__generic_", 10) == 0;
+    }
+
+    /* A deep copy of a class value may adopt Func environments: keep the
+       synthesized __func_adopt alive for gen. */
+    static void mark_func_adopt_used (c2m_ctx_t c2m_ctx) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t def = find_def (c2m_ctx, S_REGULARS, build_id (c2m_ctx, "__func_adopt", no_pos),
+                             top_scope, NULL);
+      if (def != NULL && def->code == N_FUNC_DEF && def->attr != NULL)
+        ((decl_t) def->attr)->used_p = TRUE;
+    }
+
+    /* Replace operand N of PARENT with the checked `__copy (N)`. */
+    static node_t value_copy_of (c2m_ctx_t c2m_ctx, node_t parent, node_t n) {
+      node_t ph = new_node (c2m_ctx, N_IGNORE), call;
+      DLIST_INSERT_BEFORE (node_t, parent->u.ops, n, ph);
+      NL_REMOVE (parent->u.ops, n);
+      call = new_pos_node2 (c2m_ctx, N_CALL, POS (n), build_id (c2m_ctx, "__copy", POS (n)),
+                            new_pos_node1 (c2m_ctx, N_LIST, POS (n), n));
+      DLIST_INSERT_BEFORE (node_t, parent->u.ops, ph, call);
+      NL_REMOVE (parent->u.ops, ph);
+      check (c2m_ctx, call, parent);
+      mark_func_adopt_used (c2m_ctx);
+      return call;
+    }
+
+    /* N (checked) is a class value something else still owns, so taking it
+       means copying: an lvalue, or a ?: that may pick one -- not a call
+       result, a `move`, or a statement expression. */
+    static int value_from_lvalue_p (node_t n) {
+      struct expr *e = n->attr;
+      while (n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+      if (n->code == N_MOVE || n->code == N_CALL || n->code == N_STMTEXPR || e == NULL)
+        return FALSE;
+      if (n->code == N_COND) {
+        node_t a = NL_EL (n->u.ops, 1), b = NL_NEXT (a);
+        return value_from_lvalue_p (a) || value_from_lvalue_p (b);
+      }
+      return e->u.lvalue_node != NULL;
+    }
+
+    /* Copy class value N (an operand of PARENT, of class type T) into a
+       new owner: deep-copy it, or report a move-only type.  Returns the
+       (possibly replaced) operand. */
+    static node_t value_take (c2m_ctx_t c2m_ctx, node_t parent, node_t n, struct type *t) {
+      char why[256];
+      if (!class_value_type_p (t) || !value_from_lvalue_p (n)) return n;
+      if (class_move_only_reason (c2m_ctx, t, why, sizeof (why), 0) != NULL) {
+        node_t id = n;
+        while (id->code == N_CAST) id = NL_EL (id->u.ops, 1);
+        if (in_generic_code_p (c2m_ctx) || class_is_move_only_collection_p (c2m_ctx, t))
+          return n; /* templates move by hand; collections have their own rule */
+        if (id->code == N_ID)
+          error (c2m_ctx, POS (n),
+                 "cannot copy %s: %s is move-only (%s); use `move %s` to hand it over",
+                 id->u.s.s, type_reflection_name (c2m_ctx, t, TRUE), why, id->u.s.s);
+        else
+          error (c2m_ctx, POS (n),
+                 "cannot copy this %s: it is move-only (%s); use `move` to hand it over",
+                 type_reflection_name (c2m_ctx, t, TRUE), why);
+        return n;
+      }
+      if (!class_value_owns_p (c2m_ctx, t, 0)) return n;
+      return value_copy_of (c2m_ctx, parent, n);
+    }
+
+    /* LV (a write target, or something whose address is taken) may change a
+       borrowed by-value class parameter: give the function its own copy. */
+    static void note_value_param_write (c2m_ctx_t c2m_ctx, node_t lv) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      struct expr *e;
+      decl_t d;
+      node_t id;
+      while (lv != NULL && (lv->code == N_FIELD || lv->code == N_IND || lv->code == N_CAST))
+        lv = lv->code == N_CAST ? NL_EL (lv->u.ops, 1) : NL_HEAD (lv->u.ops);
+      if (lv == NULL || lv->code != N_ID || (e = lv->attr) == NULL || e->u.lvalue_node == NULL
+          || (d = e->u.lvalue_node->attr) == NULL || !d->borrowed_p || d->param_copy_p)
+        return;
+      d->param_copy_p = TRUE;
+      id = build_id (c2m_ctx, lv->u.s.s, POS (lv));
+      d->ctor_call = new_pos_node2 (c2m_ctx, N_CALL, POS (lv), build_id (c2m_ctx, "__adopt", POS (lv)),
+                                    new_pos_node1 (c2m_ctx, N_LIST, POS (lv), id));
+      check (c2m_ctx, d->ctor_call, NULL);
+      id = build_id (c2m_ctx, lv->u.s.s, POS (lv));
+      d->dtor_call = new_pos_node2 (c2m_ctx, N_CALL, POS (lv), build_id (c2m_ctx, "__destroy", POS (lv)),
+                                    new_pos_node1 (c2m_ctx, N_LIST, POS (lv), id));
+      check (c2m_ctx, d->dtor_call, NULL);
+      mark_func_adopt_used (c2m_ctx);
+    }
+
     /* Is LV an lvalue whose Func owns its environment: a class field
        (obj.F, p->F, or F inside a method) or a global? (OOP 4b) */
     static int func_owner_lvalue_p (c2m_ctx_t c2m_ctx, node_t lv) {
@@ -5074,6 +5283,17 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       const char *msg;
 
       if (right == NULL) right = expr->type;
+      /* Passing a move-only class value by value hands it over: the caller
+         must say `f (move x)` (gotcha 10). */
+      if (code == N_CALL && expr != NULL && expr->u.lvalue_node != NULL && class_value_type_p (left)
+          && right != NULL && right->mode == TM_CLASS && right->u.tag_type == left->u.tag_type
+          && !class_is_move_only_collection_p (c2m_ctx, left) && !in_generic_code_p (c2m_ctx)) {
+        char why[256];
+        if (class_move_only_reason (c2m_ctx, left, why, sizeof (why), 0) != NULL)
+          error (c2m_ctx, POS (assign_node),
+                 "cannot pass a %s by value: it is move-only (%s); use `move` to hand it over",
+                 type_reflection_name (c2m_ctx, left, TRUE), why);
+      }
       /* A dict value (DictValue*) coerces to any scalar lvalue/parameter: gen
          unwraps the union payload (int64_value / string_value / ...) to the
          target type at run time.  Assigning into a dict field is handled by the
@@ -8441,6 +8661,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       decl->bit_offset = -1;
       decl->param_args_start = decl->param_args_num = 0;
       decl->ctor_call = decl->dtor_call = NULL;
+      decl->param_value_p = decl->borrowed_p = decl->param_copy_p = FALSE;
       decl->auto_release_call = NULL;
       decl->auto_defer_p = FALSE;
       decl->unowned_p = FALSE;
@@ -8771,6 +8992,30 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           }
         }
       }
+      /* Class values are values (gotcha 10): a stack class value that owns
+         something (or has a destructor) is destroyed at scope exit with
+         `__destroy (x)` -- destructor, String / Func / Event fields, class
+         fields.  (Move-only values inside templates keep the old rule.) */
+      if (decl_node->code == N_SPEC_DECL && declarator->code == N_DECL && id != NULL
+          && id->code == N_ID && scope != NULL && scope->code == N_BLOCK && !param_p
+          && !decl->decl_spec.typedef_p && !decl->decl_spec.static_p
+          && !decl->decl_spec.extern_p && !decl->decl_spec.thread_local_p
+          && class_value_destroy_p (c2m_ctx, decl->decl_spec.type, 0)
+          && !(in_generic_code_p (c2m_ctx)
+               && class_move_only_reason (c2m_ctx, decl->decl_spec.type, (char[256]){0}, 256, 0)
+                    != NULL)) {
+        node_t call = new_pos_node2 (c2m_ctx, N_CALL, POS (id), build_id (c2m_ctx, "__destroy", POS (id)),
+                                     new_pos_node1 (c2m_ctx, N_LIST, POS (id), copy_node (c2m_ctx, id)));
+        unsigned saved = n_errors;
+        check (c2m_ctx, call, decl_node);
+        if (n_errors == saved) decl->dtor_call = call;
+      }
+      if (param_p && decl_node->code == N_SPEC_DECL && class_value_type_p (decl->decl_spec.type)) {
+        decl->param_value_p = TRUE;
+        decl->borrowed_p = class_value_owns_p (c2m_ctx, decl->decl_spec.type, 0)
+                           && class_move_only_reason (c2m_ctx, decl->decl_spec.type,
+                                                      (char[256]){0}, 256, 0) == NULL;
+      }
       /* P5: stack arrays of dtor-bearing class elements (`Pt arr[2];`) leak
          their elements at scope exit (arrays never got the RAII treatment
          above, which requires a plain TM_CLASS).  Synthesize per-element
@@ -8871,6 +9116,14 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
       func_prime_lambda (c2m_ctx, initializer, decl->decl_spec.type);
       check (c2m_ctx, initializer, decl_node);
+      /* `P b = a;` copies a (gotcha 10). */
+      if (scope != top_scope && !decl->decl_spec.static_p && decl_node->code == N_SPEC_DECL
+          && initializer->code != N_LIST && class_value_type_p (decl->decl_spec.type)) {
+        if (in_generic_code_p (c2m_ctx) && value_from_lvalue_p (initializer)
+            && class_move_only_reason (c2m_ctx, decl->decl_spec.type, (char[256]){0}, 256, 0) != NULL)
+          decl->dtor_call = NULL; /* a template's byte view of an element it keeps */
+        initializer = value_take (c2m_ctx, decl_node, initializer, decl->decl_spec.type);
+      }
       if (scope != top_scope && !decl->decl_spec.static_p && decl_node->code == N_SPEC_DECL
           && builtin_string_type_p (decl->decl_spec.type))
         initializer = string_copy_on_read (c2m_ctx, decl_node, initializer);
@@ -9002,6 +9255,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->elide_div0_p = FALSE;
       e->elide_shift_p = FALSE;
       e->elide_div_ovf_p = FALSE;
+      e->temp_destroy_p = e->deep_copy_p = e->destroy_old_p = FALSE;
       e->bind_p = e->lenient_p = FALSE;
       e->own_deref_class = DEREF_GUARD_DEFAULT;
       e->mut_sub_p = 0;
@@ -10594,6 +10848,20 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           if (coerced != NULL) { op2 = coerced; e2 = op2->attr; t2 = e2->type; }
         }
         check_assignment_types (c2m_ctx, t1, t2, e2, r);
+        /* Class values are values (gotcha 10): the target gets its own copy
+           (or the moved / returned value) and destroys the value it had --
+           except stores through a pointer or index, which initialize. */
+        note_value_param_write (c2m_ctx, op1);
+        if (r->code == N_ASSIGN && class_value_type_p (t1) && t2 != NULL && t2->mode == TM_CLASS
+            && !(in_generic_code_p (c2m_ctx) && class_move_only_reason (c2m_ctx, t1, (char[256]){0}, 256, 0) != NULL)) {
+          node_t lt = op1;
+          while (lt->code == N_CAST) lt = NL_EL (lt->u.ops, 1);
+          op2 = value_take (c2m_ctx, r, op2, t1);
+          e2 = op2->attr;
+          if (class_value_destroy_p (c2m_ctx, t1, 0)
+              && (lt->code == N_ID || lt->code == N_FIELD || lt->code == N_DEREF_FIELD))
+            e->destroy_old_p = TRUE;
+        }
         /* local String = field / global: take a copy (the field's buffer is
            freed when it is reassigned). */
         if (r->code == N_ASSIGN && builtin_string_type_p (t1) && op1->code == N_ID
@@ -11525,6 +11793,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           }
           break;
         }
+        note_value_param_write (c2m_ctx, op1);
         e = create_expr (c2m_ctx, r);
         if (op1->code == N_DEREF) {
           node_t deref_op = NL_HEAD (op1->u.ops);
@@ -12770,6 +13039,23 @@ if (base != NULL && base->code == N_ID) {
                List<int>, List<String>, List<char*>, etc.
            Keeping this knowledge in the template (which knows its buffer/length
            fields) avoids hard-coding collection internals into the compiler. */
+        /* __copy (x): an owned deep copy of class value x (a prvalue).  The
+           compiler inserts it wherever a class value is copied from an
+           lvalue (gotcha 10); gen copies the bytes into a temporary and then
+           its Strings / Func environments / class fields. */
+        if (op1->code == N_ID && strcmp (op1->u.s.s, "__copy") == 0 && NL_NEXT (op1) != NULL
+            && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL
+            && NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops)) == NULL) {
+          node_t carg = NL_HEAD (NL_NEXT (op1)->u.ops);
+          if (carg->attr == NULL) check (c2m_ctx, carg, r);
+          e = create_expr (c2m_ctx, r);
+          if (carg->attr != NULL) *e->type = *((struct expr *) carg->attr)->type;
+          e->type->pos_node = r;
+          e->builtin_call_p = TRUE;
+          e->def_node = NULL;
+          e->u.lvalue_node = NULL;
+          break;
+        }
         /* __adopt(x) / __destroy(x) on a Func (OOP 4b): a collection storing
            x takes a private clone of its closure environment, and frees it.
            __adopt of anything else is a no-op. */
@@ -12797,7 +13083,9 @@ if (base != NULL && base->code == N_ID) {
             break;
           }
           if (strcmp (op1->u.s.s, "__adopt") == 0) {
-            op1->u.s = uniq_cstr (c2m_ctx, "__destroy"); /* gen: a builtin with nothing to run */
+            /* gen: a deep copy in place for a class value that owns
+               Strings etc. (gotcha 10), nothing otherwise */
+            if (fe != NULL && class_value_owns_p (c2m_ctx, fe->type, 0)) mark_func_adopt_used (c2m_ctx);
             e = create_expr (c2m_ctx, r);
             e->type->mode = TM_BASIC;
             e->type->u.basic_type = TP_VOID;
@@ -13882,7 +14170,9 @@ if (base != NULL && base->code == N_ID) {
 		                          if (oex != NULL && oex->type != NULL
 		                              && oex->type->mode == TM_CLASS) {
 		                            node_t addr = new_node1 (c2m_ctx, N_ADDR, this_arg);
-		                            struct expr *ae = create_expr (c2m_ctx, addr);
+		                            struct expr *ae;
+		                            note_value_param_write (c2m_ctx, obj);
+		                            ae = create_expr (c2m_ctx, addr);
 		                            ae->type->mode = TM_PTR;
 		                            ae->type->u.ptr_type = oex->type;
 		                            set_type_layout (c2m_ctx, ae->type);
@@ -14012,6 +14302,7 @@ if (base != NULL && base->code == N_ID) {
 	                    obj_copy->attr = obj->attr;
 	                    if (op1->code == N_FIELD) {
 	                      /* value.method(): pass &value */
+	                      note_value_param_write (c2m_ctx, obj);
 	                      this_arg = new_node1 (c2m_ctx, N_ADDR, obj_copy);
 	                      {
 	                        struct expr *ae = create_expr (c2m_ctx, this_arg);
@@ -14124,6 +14415,7 @@ if (base != NULL && base->code == N_ID) {
 	                    obj_copy->attr = obj->attr;
 	                    if (op1->code == N_FIELD) {
 	                      // obj.method(): pass the address of the (value) class object.
+	                      note_value_param_write (c2m_ctx, obj);
 	                      this_arg = new_node1(c2m_ctx, N_ADDR, obj_copy);
 	                      struct expr *ae = create_expr(c2m_ctx, this_arg);
 	                      ae->type->mode = TM_PTR;
@@ -15371,6 +15663,30 @@ if (base != NULL && base->code == N_ID) {
   case N_BLOCK:
     if (curr_scope != r)
       create_node_scope (c2m_ctx, r); /* it happens if it is the top func block */
+    /* A move-only by-value class parameter belongs to the function (the
+       caller handed it over with `move` or a call result): destroy it at
+       exit (gotcha 10).  Templates keep the old rule. */
+    if (curr_func_def != NULL && curr_func_def->code == N_FUNC_DEF
+        && r == FUNC_DEF_BLOCK (curr_func_def) && curr_func_def->attr != NULL
+        && !in_generic_code_p (c2m_ctx)) {
+      struct type *ft = ((decl_t) curr_func_def->attr)->decl_spec.type;
+      if (ft != NULL && ft->mode == TM_FUNC && ft->u.func_type->param_list != NULL)
+        for (node_t pn = NL_HEAD (ft->u.func_type->param_list->u.ops); pn != NULL;
+             pn = NL_NEXT (pn)) {
+          decl_t pd = pn->code == N_SPEC_DECL ? pn->attr : NULL;
+          node_t pid = pd != NULL && SPEC_DECL_DECL (pn)->code == N_DECL ? DECL_ID (SPEC_DECL_DECL (pn)) : NULL;
+          if (pd == NULL || !pd->param_value_p || pd->param_copy_p || pid == NULL
+              || pid->code != N_ID || class_is_move_only_collection_p (c2m_ctx, pd->decl_spec.type)
+              || class_move_only_reason (c2m_ctx, pd->decl_spec.type, (char[256]){0}, 256, 0) == NULL)
+            continue;
+          pd->param_copy_p = TRUE;
+          pd->ctor_call = NULL;
+          pd->dtor_call = new_pos_node2 (c2m_ctx, N_CALL, POS (pid), build_id (c2m_ctx, "__destroy", POS (pid)),
+                                         new_pos_node1 (c2m_ctx, N_LIST, POS (pid),
+                                                        build_id (c2m_ctx, pid->u.s.s, POS (pid))));
+          check (c2m_ctx, pd->dtor_call, NULL);
+        }
+    }
     // Moved as labels aren't properly scoped
     check_labels (c2m_ctx, NL_HEAD (r->u.ops), r);
     check (c2m_ctx, NL_EL (r->u.ops, 1), r);
@@ -15849,6 +16165,28 @@ if (base != NULL && base->code == N_ID) {
           }
         }
       }
+      /* Class values (gotcha 10): returning a local moves it; returning
+         anything else (a field, a global, a parameter) returns a copy. */
+      if (class_value_type_p (ret_type) && expr->attr != NULL && value_from_lvalue_p (expr)
+          && !class_is_move_only_collection_p (c2m_ctx, ret_type)) {
+        struct expr *re = expr->attr;
+        decl_t ld = expr->code == N_ID && re->u.lvalue_node != NULL ? re->u.lvalue_node->attr : NULL;
+        if (ld != NULL && ld->scope != top_scope && !ld->decl_spec.static_p
+            && (!ld->borrowed_p || ld->param_copy_p)
+            && class_value_destroy_p (c2m_ctx, ret_type, 0)) {
+          node_t m;
+          struct expr *me;
+          NL_REMOVE (r->u.ops, expr);
+          m = new_pos_node1 (c2m_ctx, N_MOVE, POS (r), expr);
+          me = create_expr (c2m_ctx, m);
+          me->type = re->type;
+          if (curr_scope != top_scope) update_call_arg_area_offset (c2m_ctx, re->type, TRUE);
+          NL_APPEND (r->u.ops, m);
+          expr = m;
+        } else {
+          expr = value_take (c2m_ctx, r, expr, ret_type);
+        }
+      }
       {
         /* `return &obj;` from a function returning Ref<I>. */
         node_t coerced = try_coerce_to_any (c2m_ctx, r, expr, ret_type);
@@ -16117,6 +16455,9 @@ if (base != NULL && base->code == N_ID) {
     ie = inner->attr;
     if (ie == NULL || ie->type == NULL) break; /* degrade: tail stamps int expr */
     it = ie->type;
+    /* `move p` of a borrowed parameter: not the caller's to give, so the
+       function takes its own copy first (templates __adopt by hand). */
+    if (r->code == N_MOVE && !in_generic_code_p (c2m_ctx)) note_value_param_write (c2m_ctx, inner);
     if (r->code == N_MOVE && it->mode == TM_CLASS) {
       /* Classes with a dtor need an lvalue so gen can zero the source.
          POD classes (no dtor) still relocate via block_move + zero — same
@@ -16310,6 +16651,18 @@ if (base != NULL && base->code == N_ID) {
     int deref;
 
     assert (!stmt_p);
+    /* A class value from a call that nobody keeps (an argument, `f ().x`, a
+       discarded result) is destroyed at the end of the full expression
+       (gotcha 10).  Move-only arguments pass ownership to the callee;
+       `C (args)` temporaries with destructors keep their own rule (P0). */
+    if (r->code == N_CALL && context != NULL && !e->temp_destroy_p
+        && (context->code == N_CALL || context->code == N_FIELD || context->code == N_DEREF_FIELD
+            || context->code == N_ADDR || context->code == N_EXPR || context->code == N_CAST)
+        && class_value_destroy_p (c2m_ctx, e->type, 0)
+        && !(e->builtin_call_p && class_has_dtor_p (c2m_ctx, e->type))
+        && !(context->code == N_CALL
+             && class_move_only_reason (c2m_ctx, e->type, (char[256]){0}, 256, 0) != NULL))
+      e->temp_destroy_p = TRUE;
     if (context && context->code != N_ALIGNOF && context->code != N_SIZEOF
         && context->code != N_EXPR_SIZEOF)
       e->type = adjust_type (c2m_ctx, e->type);

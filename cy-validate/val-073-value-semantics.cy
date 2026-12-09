@@ -1,0 +1,132 @@
+/* val-073-value-semantics.cy — class values are values (gotcha 10).
+ *
+ *   P b = a;  b = a;      deep copy: b gets its own Strings, Func
+ *                         environments and class fields
+ *   scope exit            destructor, then String / Func / Event fields,
+ *                         then by-value class fields
+ *   return local          moves it; returning a field or global copies it
+ *   f (p)                 borrows p; a callee that changes p (or calls a
+ *                         method on it) works on its own copy
+ *   move-only             a class with a destructor, a List / Map / Set or an
+ *                         Event (or such a field) is handed over with `move`;
+ *                         the callee owns a move-only parameter
+ *   temporaries           `f ().Name`, `g (f ())`: destroyed at the end of
+ *                         the statement
+ *   List<P>               Add copies, the list frees its elements' Strings
+ *
+ * Before: copies shared Strings (a change through one showed in the other,
+ * and freeing one freed both), stack values leaked their Strings, and a
+ * destructor didn't run for a value initialized from a call.
+ *
+ * Run: ./bin/classyc -g -I include cy-validate/val-073-value-semantics.cy -eg
+ */
+#include <stdio.h>
+#include <string.h>
+#include <malloc.h>
+#include "list.h"
+
+int passed = 0, failed = 0;
+void check(int cond, const char *label) {
+    if (cond) { printf("  PASS  %s\n", label); passed++; }
+    else      { printf("  FAIL  %s\n", label); failed++; }
+}
+long heap() { struct mallinfo2 m = mallinfo2(); return (long) m.uordblks; }
+
+int closed = 0;
+class Handle { int Fd; Handle(int fd) { Fd = fd; } ~Handle() { if (Fd != 0) closed++; } };
+class Person {
+    String Name; int Age;
+    void Rename(const char *n) { Name = n; }
+};
+class Team { Person Lead; String Title; };
+class Greeter { String Who; Func<String(String)> Fmt; };
+class Device { Handle Port; String Name; };
+
+Person boss;
+Person make(int i) { Person p; p.Name = f"p{i}"; p.Age = i; return p; }
+Person get_boss() { return boss; }
+int name_len(Person p) { return strlen(p.Name); }
+int renamed_len(Person p) { p.Rename("a much longer name"); return strlen(p.Name); }
+Handle open_port(int fd) { Handle h = Handle(fd); return move h; }
+int port_of(Device d) { return d.Port.Fd; }
+
+int main() {
+    printf("=== val-073 class values are values ===\n\n");
+
+    printf("-- copies --\n");
+    Person a; a.Name = "ann"; a.Age = 30;
+    Person b = a;
+    b.Name = "bob";
+    check(strcmp(a.Name, "ann") == 0 && strcmp(b.Name, "bob") == 0, "copy-init is deep");
+    Person c; c.Name = "old";
+    c = a;
+    a.Name = "zed";
+    check(strcmp(c.Name, "ann") == 0, "assignment is deep");
+    Team t1; t1.Lead = c; t1.Title = "t";
+    Team t2 = t1;
+    t1.Lead.Name = "changed";
+    check(strcmp(t2.Lead.Name, "ann") == 0, "nested class field copied");
+    Greeter g1; g1.Who = "x";
+    String sfx = "!";
+    g1.Fmt = (String s) => f"{s}{sfx}";
+    Greeter g2 = g1;
+    g1.Fmt = (String s) => f"<{s}>";
+    check(strcmp(g2.Fmt("hi"), "hi!") == 0, "Func field copied with its environment");
+
+    printf("\n-- returns and parameters --\n");
+    boss.Name = "the boss";
+    Person gb = get_boss();
+    gb.Name = "me";
+    check(strcmp(boss.Name, "the boss") == 0, "returning a global returns a copy");
+    Person m = make(5);
+    check(strcmp(m.Name, "p5") == 0, "returning a local moves it");
+    check(name_len(m) == 2, "borrowed parameter");
+    check(renamed_len(m) == 18 && strcmp(m.Name, "p5") == 0, "method call on a parameter changes a copy");
+
+    printf("\n-- move-only --\n");
+    {
+        Handle h = open_port(3);
+        Handle h2 = move h;
+        check(h2.Fd == 3 && h.Fd == 0, "move hands a Handle over");
+        Device d; d.Port.Fd = 9; d.Name = "dev";
+        check(port_of(move d) == 9, "a move-only argument goes to the callee");
+    }
+    check(closed == 2, "each Handle closed once (by its owner)");
+
+    printf("\n-- temporaries --\n");
+    check(strcmp(make(3).Name, "p3") == 0, "field of a temporary");
+    check(name_len(make(12)) == 3, "temporary argument");
+
+    printf("\n-- List<Person> --\n");
+    {
+        List<Person> people;
+        Person p; p.Name = "lee";
+        people.Add(p);
+        p.Name = "kim";
+        people.Add(make(1));
+        check(strcmp(people[0].Name, "lee") == 0 && strcmp(people[1].Name, "p1") == 0,
+              "Add stores its own copy");
+        Person q = people.Get(0);
+        q.Name = "other";
+        check(strcmp(people[0].Name, "lee") == 0, "Get returns a copy");
+    }
+
+    printf("\n-- no leaks --\n");
+    long h0 = heap();
+    for (int i = 0; i < 20000; i++) {
+        Person p = make(i);
+        Person q = p;
+        q = make(i + 1);
+        Team t; t.Lead = q; t.Title = p.Name;
+        name_len(make(i));
+        renamed_len(p);
+        List<Person> xs; xs.Add(p); xs.Add(make(i));
+        Person r = xs.Get(1);
+        Greeter g; g.Fmt = (String s) => f"{s}{i}"; Greeter g3 = g;
+    }
+    long grew = heap() - h0;
+    check(grew < 4096, "heap doesn't grow over 20000 rounds");
+
+    printf("\n=== %d passed, %d failed ===\n", passed, failed);
+    return failed;
+}

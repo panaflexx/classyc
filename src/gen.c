@@ -59,6 +59,10 @@ struct gen_ctx {
      fabs/fabsf lowering).  -1/NULL when not reserved yet. */
   MIR_insn_t frame_alloca_insn;
   long frame_scratch_disp;
+  /* Class-value temporaries to destroy at the end of the full expression
+     (gotcha 10): (address reg, drop-flag reg) pairs and the call nodes. */
+  VARR (MIR_op_t) * value_temp_ops;
+  VARR (node_t) * value_temp_nodes;
   DLIST (MIR_insn_t) slow_code_part;
   HTAB (reg_var_t) * reg_var_tab;
   int reg_free_mark;
@@ -248,6 +252,8 @@ struct gen_ctx {
 #define curr_func gen_ctx->curr_func
 #define frame_alloca_insn gen_ctx->frame_alloca_insn
 #define frame_scratch_disp gen_ctx->frame_scratch_disp
+#define value_temp_ops gen_ctx->value_temp_ops
+#define value_temp_nodes gen_ctx->value_temp_nodes
 #define slow_code_part gen_ctx->slow_code_part
 #define reg_var_tab gen_ctx->reg_var_tab
 #define reg_free_mark gen_ctx->reg_free_mark
@@ -4550,6 +4556,82 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
   }
 }
 
+/* ── Class values are values (SHORTCOMINGS gotcha 10) ── */
+
+/* Destroy the class value of type T at ADDR (a register): its destructor,
+   then its String / Func / Event fields, then its by-value class fields. */
+static void gen_value_destroy (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type *t) {
+  if (t == NULL || t->mode != TM_CLASS || t->u.tag_type == NULL) return;
+  gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, t->u.tag_type), addr);
+  gen_class_string_members_drop (c2m_ctx, addr, t);
+}
+
+/* The class value of type T at ADDR is a byte copy of another one: give it
+   its own Strings, Func environments and class fields (deep copy). */
+static void gen_value_copy_fields (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type *t) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  op_t base;
+  decl_t md;
+  struct type *mt;
+  if (!class_value_owns_p (c2m_ctx, t, 0)) return;
+  base = force_reg (c2m_ctx, new_op (NULL, addr), MIR_T_I64);
+  FOR_CLASS_FIELDS (t, m, md, mt) {
+    MIR_op_t fld = MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) md->offset, base.mir_op.u.reg, 0, 1);
+    if (builtin_string_type_p (mt)) {
+      op_t v = get_new_temp (c2m_ctx, MIR_T_I64), owned;
+      MIR_op_t arg;
+      string_ensure_imports (c2m_ctx);
+      emit2 (c2m_ctx, MIR_MOV, v.mir_op, fld);
+      arg = v.mir_op;
+      owned = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &arg);
+      owned = force_reg (c2m_ctx, owned, MIR_T_I64);
+      emit2 (c2m_ctx, MIR_MOV, fld, owned.mir_op);
+    } else if (func_class_type_p (mt) || class_value_owns_p (c2m_ctx, mt, 0)) {
+      op_t sub = get_new_temp (c2m_ctx, MIR_T_I64);
+      emit3 (c2m_ctx, MIR_ADD, sub.mir_op, base.mir_op, MIR_new_int_op (ctx, (long) md->offset));
+      if (func_class_type_p (mt)) {
+        node_t adopt = find_def (c2m_ctx, S_REGULARS,
+                                 build_id (c2m_ctx, "__func_adopt", no_pos), top_scope, NULL);
+        gen_call_dtor (c2m_ctx, adopt, sub.mir_op);
+      } else {
+        gen_value_copy_fields (c2m_ctx, sub.mir_op, mt);
+      }
+    }
+  }
+}
+
+/* Register the class temporary at ADDR (from call node N) to be destroyed at
+   the end of the full expression.  A drop flag, zero on function entry, says
+   whether this run actually made it (`c ? f () : g ()`). */
+static void gen_value_temp_register (c2m_ctx_t c2m_ctx, node_t n, MIR_op_t addr) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t a = get_new_temp (c2m_ctx, MIR_T_I64), flag = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit2 (c2m_ctx, MIR_MOV, a.mir_op, addr);
+  MIR_prepend_insn (ctx, curr_func, MIR_new_insn (ctx, MIR_MOV, flag.mir_op, MIR_new_int_op (ctx, 0)));
+  emit2 (c2m_ctx, MIR_MOV, flag.mir_op, MIR_new_int_op (ctx, 1));
+  VARR_PUSH (MIR_op_t, value_temp_ops, a.mir_op);
+  VARR_PUSH (MIR_op_t, value_temp_ops, flag.mir_op);
+  VARR_PUSH (node_t, value_temp_nodes, n);
+}
+
+/* End of a full expression: destroy the temporaries registered since MARK. */
+static void gen_value_temps_flush (c2m_ctx_t c2m_ctx, size_t mark) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  while (VARR_LENGTH (node_t, value_temp_nodes) > mark) {
+    node_t n = VARR_POP (node_t, value_temp_nodes);
+    MIR_op_t flag = VARR_POP (MIR_op_t, value_temp_ops), a = VARR_POP (MIR_op_t, value_temp_ops);
+    MIR_label_t skip = MIR_new_label (ctx);
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, skip), flag);
+    gen_value_destroy (c2m_ctx, a, ((struct expr *) n->attr)->type);
+    emit2 (c2m_ctx, MIR_MOV, flag, MIR_new_int_op (ctx, 0));
+    MIR_append_insn (ctx, curr_func, skip);
+  }
+}
+
 /* Import the object-arena runtime helpers (c2m_obj_checkpoint / release_to) the
    first time the automatic scope reclamation needs them.  c2m_obj_track itself
    is referenced from generated factory source, so it is imported through the
@@ -6584,7 +6666,8 @@ static int class_prvalue_call_p (node_t n) {
   if (n == NULL || n->code != N_CALL) return FALSE;
   e = n->attr;
   return (e != NULL && e->builtin_call_p && e->type != NULL && e->type->mode == TM_CLASS
-          && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID);
+          && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID
+          && strcmp (NL_HEAD (n->u.ops)->u.s.s, "__copy") != 0);
 }
 
 /* Emit `__dtor_<Class>(addr)` for a class prvalue temporary. */
@@ -6661,6 +6744,18 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           || (true_label != NULL && false_label != NULL));
   assert (!val_p || desirable_dest == NULL);
   if (expect_res != NULL) *expect_res = 0; /* no expected result */
+  /* A class value nobody keeps: destroy it at the end of the full
+     expression (gotcha 10). */
+  if (r->code == N_CALL && r->attr != NULL && ((struct expr *) r->attr)->temp_destroy_p
+      && true_label == NULL && desirable_dest == NULL) {
+    struct expr *te = r->attr;
+    te->temp_destroy_p = FALSE;
+    res = gen (c2m_ctx, r, NULL, NULL, val_p, NULL, expect_res);
+    te->temp_destroy_p = TRUE;
+    if (res.mir_op.mode == MIR_OP_MEM)
+      gen_value_temp_register (c2m_ctx, r, mem_to_address (c2m_ctx, res, TRUE).mir_op);
+    return res;
+  }
   /* Midopt R-LICM: reuse a proven loop-invariant pure call's pre-header value
      (value context only — the cond gens its operands as values). */
   if (r->code == N_CALL && true_label == NULL && false_label == NULL) {
@@ -7279,7 +7374,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          LHS first so its previous buffer is not leaked.  Done only for
          move-only collections — ordinary by-value class elements (Pt) use
          plain block_move as List does internally. */
-      if (class_is_move_only_collection_p (c2m_ctx, at)
+      if (((struct expr *) r->attr)->destroy_old_p) {
+        /* Class value assignment (gotcha 10): the right side is already an
+           owned value (a copy, a move, a call result); destroy the old one. */
+        gen_value_destroy (c2m_ctx, mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
+      } else if (class_is_move_only_collection_p (c2m_ctx, at)
           && NL_EL (r->u.ops, 1) != NULL
           && (NL_EL (r->u.ops, 1)->code == N_MOVE
               || NL_EL (r->u.ops, 1)->code == N_CALL
@@ -8319,6 +8418,38 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     /* __destroy(x) intrinsic (resolved in check): run x's destructor in place if
        its class has one, else emit nothing.  Modeled on the N_DELETE dtor call,
        minus the heap free (the buffer free is the template's responsibility). */
+    if (func->code == N_ID && call_expr->builtin_call_p
+        && (strcmp (func->u.s.s, "__copy") == 0 || strcmp (func->u.s.s, "__adopt") == 0
+            || strcmp (func->u.s.s, "__destroy") == 0)) {
+      /* Class values (gotcha 10): __copy (x) is an owned deep copy of x in a
+         temporary; __adopt (x) deep-copies x in place (a collection stored a
+         byte copy of it); __destroy (x) destroys it. */
+      node_t carg = NL_HEAD (args->u.ops);
+      struct type *ct = carg != NULL && carg->attr != NULL ? ((struct expr *) carg->attr)->type
+                                                           : NULL;
+      if (func->u.s.s[2] == 'c') {
+        mir_size_t sz = type_size (c2m_ctx, call_expr->type);
+        op_t src = gen (c2m_ctx, carg, NULL, NULL, FALSE, NULL, NULL);
+        op_t addr = get_new_temp (c2m_ctx, MIR_T_I64);
+        gen_frame_temp (c2m_ctx, addr, sz);
+        res = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, addr.mir_op.u.reg, 0, 1));
+        if (sz > 0) block_move (c2m_ctx, res, src, sz);
+        gen_value_copy_fields (c2m_ctx, addr.mir_op, call_expr->type);
+        break;
+      }
+      if (func->u.s.s[2] == 'a') {
+        if (class_value_owns_p (c2m_ctx, ct, 0)) {
+          op_t lv = gen (c2m_ctx, carg, NULL, NULL, FALSE, NULL, NULL);
+          gen_value_copy_fields (c2m_ctx, mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
+        }
+        break;
+      }
+      if (class_value_destroy_p (c2m_ctx, ct, 0)) {
+        op_t lv = gen (c2m_ctx, carg, NULL, NULL, FALSE, NULL, NULL);
+        gen_value_destroy (c2m_ctx, mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
+        break;
+      }
+    }
     /* ClassName(args) value temporary: construct into call-arg-area stack slot. */
     if (call_expr->builtin_call_p && call_expr->type != NULL
         && call_expr->type->mode == TM_CLASS && func->code == N_ID) {
@@ -9237,8 +9368,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           node_t pvn = NULL;
           if (arg->code == N_ADDR && class_prvalue_call_p (NL_HEAD (arg->u.ops)))
             pvn = NL_HEAD (arg->u.ops); /* method receiver temp */
-          else if (struct_p && class_prvalue_call_p (arg))
-            pvn = arg; /* by-value class argument temp */
+          else if (struct_p && class_prvalue_call_p (arg)
+                   && class_move_only_reason (c2m_ctx, ((struct expr *) arg->attr)->type,
+                                              (char[256]){0}, 256, 0) == NULL)
+            pvn = arg; /* by-value class argument temp (a move-only one is the callee's) */
           if (pvn != NULL
               && class_has_dtor_p (c2m_ctx, ((struct expr *) pvn->attr)->type)) {
             pv_nodes[n_pv] = pvn;
@@ -9382,6 +9515,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         const char *name;
 
         decl = (decl_t) r->attr;
+        size_t decl_tmark = VARR_LENGTH (node_t, value_temp_nodes);
 
         /* Visit embedded N_CLASS (and N_STRUCT/N_UNION) from the spec list so that
            class methods' N_FUNC_DEF nodes are processed by gen. This ensures their
@@ -9560,8 +9694,6 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
              Both calls were synthesized and type-checked in create_decl. */
           if (decl->ctor_call != NULL)
             gen (c2m_ctx, decl->ctor_call, NULL, NULL, FALSE, NULL, NULL);
-          if (decl->dtor_call != NULL)
-            VARR_PUSH (node_t, defer_stmts, decl->dtor_call);
           /* Null-initialize uninitialized local String variables, so that
              `String x;` is a well-defined null String (x == null is true and
              x.empty() is safe). */
@@ -9703,8 +9835,6 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             mir_size_t csize = type_size (c2m_ctx, decl->decl_spec.type);
             if (csize > 0) block_move (c2m_ctx, var, mval, csize);
           }
-          if (decl->dtor_call != NULL)
-            VARR_PUSH (node_t, defer_stmts, decl->dtor_call);
         } else if ((initializer->code == N_CALL || initializer->code == N_STMTEXPR)
                    && decl->scope != top_scope
                    && decl->decl_spec.type->mode == TM_CLASS
@@ -9727,8 +9857,6 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             mir_size_t csize = type_size (c2m_ctx, decl->decl_spec.type);
             if (csize > 0) block_move (c2m_ctx, var, mval, csize);
           }
-          if (decl->dtor_call != NULL)
-            VARR_PUSH (node_t, defer_stmts, decl->dtor_call);
         } else if (initializer->code != N_IGNORE) {  // ??? general code
           init_start = VARR_LENGTH (init_el_t, init_els);
           collect_init_els (c2m_ctx, NULL, &decl->decl_spec.type, initializer,
@@ -9760,7 +9888,20 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                            type_size (c2m_ctx, decl->decl_spec.type),
                            local_p);
           VARR_TRUNC (init_el_t, init_els, init_start);
+          /* `P p = { .Name = "x" };` stored borrowed Strings: the value takes
+             its own copies (it frees them at scope exit, gotcha 10). */
+          if (local_p && initializer->code == N_LIST && decl->dtor_call != NULL
+              && var.mir_op.mode == MIR_OP_MEM)
+            gen_value_copy_fields (c2m_ctx, mem_to_address (c2m_ctx, var, TRUE).mir_op,
+                                   decl->decl_spec.type);
         }
+        /* Scope-exit destruction of a stack class value (create_decl built
+           the call: `__destroy (x)`, a user destructor, or per-element calls
+           for an array), after the initializer ran -- LIFO with the other
+           defers, and also unwound on return / break / continue. */
+        gen_value_temps_flush (c2m_ctx, decl_tmark);
+        if (decl->dtor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p)
+          VARR_PUSH (node_t, defer_stmts, decl->dtor_call);
         /* Managed-ownership (`owned`/`move`) and -fauto-release: register the
            synthesized scope-exit release for this binding.  Done here — after
            the whole initializer if/else chain — so it fires for BOTH
@@ -10180,6 +10321,19 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     size_t defer_mark = VARR_LENGTH (node_t, defer_stmts);
     MIR_insn_t last;
     emit_label (c2m_ctx, r);
+    /* A by-value class parameter the function changes gets its own copy
+       on entry, destroyed on exit (create_decl / check built the calls). */
+    if (curr_func_def != NULL && r == FUNC_DEF_BLOCK (curr_func_def) && curr_func_def->attr != NULL) {
+      struct type *ft = ((decl_t) curr_func_def->attr)->decl_spec.type;
+      if (ft != NULL && ft->mode == TM_FUNC && ft->u.func_type->param_list != NULL)
+        for (node_t pn = NL_HEAD (ft->u.func_type->param_list->u.ops); pn != NULL;
+             pn = NL_NEXT (pn)) {
+          decl_t pd = pn->code == N_SPEC_DECL ? pn->attr : NULL;
+          if (pd == NULL || !pd->param_copy_p) continue;
+          if (pd->ctor_call != NULL) gen (c2m_ctx, pd->ctor_call, NULL, NULL, FALSE, NULL, NULL);
+          if (pd->dtor_call != NULL) VARR_PUSH (node_t, defer_stmts, pd->dtor_call);
+        }
+    }
     gen (c2m_ctx, NL_EL (r->u.ops, 1), NULL, NULL, FALSE, NULL, NULL);
     /* Run this block's deferred statements (LIFO) on the fall-through exit.
        Exits via return/break/continue already ran them at the jump, so skip if
@@ -11097,6 +11251,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     struct type *ret_type = func_type->u.func_type->ret_type;
     int scalar_p = ret_type->mode != TM_STRUCT && ret_type->mode != TM_UNION && ret_type->mode != TM_CLASS;
     int ret_by_addr_p = target_return_by_addr_p (c2m_ctx, ret_type);
+    size_t ret_tmark = VARR_LENGTH (node_t, value_temp_nodes);
 
     assert (false_label == NULL && true_label == NULL);
     emit_label (c2m_ctx, r);
@@ -11125,6 +11280,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          after `defer delete e;` or a catch handler freed the object. */
       if (VARR_LENGTH (node_t, defer_stmts) > 0 && val.mir_op.mode == MIR_OP_MEM)
         val = force_reg (c2m_ctx, val, t);
+    }
+    if (VARR_LENGTH (node_t, value_temp_nodes) > ret_tmark) {
+      if (!ret_by_addr_p && val.mir_op.mode == MIR_OP_MEM && scalar_p)
+        val = force_reg (c2m_ctx, val, t);
+      gen_value_temps_flush (c2m_ctx, ret_tmark);
     }
     gen_run_defers (c2m_ctx, 0); /* run all pending defers after computing result */
     /* Reclaim this scope's Any<I> handles before returning.  A handle returned
@@ -11167,8 +11327,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     if (e == stmtexpr_last_expr)
       /* MIR #452: last expr of statement expression — value context for post ++/--. */
       top_gen_last_op = gen (c2m_ctx, e, NULL, NULL, TRUE, NULL, NULL);
-    else
+    else {
+      size_t tmark = VARR_LENGTH (node_t, value_temp_nodes);
       top_gen (c2m_ctx, e, NULL, NULL, NULL);
+      gen_value_temps_flush (c2m_ctx, tmark);
+    }
     break;
   }
   case N_DEFER: {
@@ -11995,6 +12158,8 @@ static void gen_finish (c2m_ctx_t c2m_ctx) {
   if (init_els != NULL) VARR_DESTROY (init_el_t, init_els);
   if (node_stack != NULL) VARR_DESTROY (node_t, node_stack);
   if (defer_stmts != NULL) VARR_DESTROY (node_t, defer_stmts);
+  if (value_temp_ops != NULL) VARR_DESTROY (MIR_op_t, value_temp_ops);
+  if (value_temp_nodes != NULL) VARR_DESTROY (node_t, value_temp_nodes);
   if (union_alias_done != NULL) VARR_DESTROY (MIR_alias_t, union_alias_done);
   if(c2m_ctx->gen_ctx) {
       reg_free (c2m_ctx, c2m_ctx->gen_ctx);
@@ -12515,6 +12680,8 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (init_el_t, init_els, alloc, 128);
   VARR_CREATE (node_t, node_stack, alloc, 8);
   VARR_CREATE (node_t, defer_stmts, alloc, 16);
+  VARR_CREATE (MIR_op_t, value_temp_ops, alloc, 16);
+  VARR_CREATE (node_t, value_temp_nodes, alloc, 8);
   VARR_CREATE (MIR_alias_t, union_alias_done, alloc, 8);
   memset_proto = memset_item = memcpy_proto = memcpy_item = NULL;
   memcmp_proto = memcmp_item = NULL;

@@ -228,17 +228,17 @@ try {
 ```
 See `DOC/FOOTGUNS_AND_IMPROVEMENTS.md` for the fuller writeup.
 
-### 10. A class value on the stack doesn't destroy its class-typed fields
-`delete` runs the destructors of an object's by-value class fields (a
-`List<int>` field frees its buffer, a field whose class has `~T ()` runs
-it). A class *value* leaving scope runs only its own destructor and frees
-its String fields:
-```c
-class Device { Handle Port; List<int> Readings; };
-{ Device d; d.Readings.Add(1); }   // ~Handle doesn't run; the List buffer leaks
-```
-**Workaround:** give the outer class a destructor that cleans up what its
-fields hold, or allocate it with `new` and `delete` it.
+### 10. Where class values still aren't destroyed
+Class values are values now (see "Copying class values" in README.md), but
+a few places still don't clean up:
+- A call result used in an `if` / `while` / `for` condition
+  (`if (make ().Age > 3)`) leaks what it owns. Put it in a local first.
+- A moved-from value still runs its destructor at scope exit, on zeroed
+  fields (`Handle b = move a;` runs `~Handle` for `a` too). Write
+  destructors that do nothing for a zeroed object.
+- A store through a pointer or an index (`*p = v;`, `arr[i] = v;`) copies
+  `v` but doesn't destroy the value that was there.
+- Neither runs across a `throw`, as with the RAII destructors in gotcha 9.
 
 ---
 
@@ -248,6 +248,16 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Copying a class value shared its Strings, and stack values leaked.**
+  `P b = a;` copied bytes, so `a` and `b` shared String buffers (changing
+  one through a field reassignment freed the other's); a class value on the
+  stack never freed its String fields or ran its class fields' destructors
+  (a `List<int>` field leaked); a value initialized from a call never ran
+  its destructor; call results nobody kept leaked. Now copies are deep,
+  every class value is destroyed at scope exit, returns move, parameters
+  are borrowed, temporaries die at the end of their statement, and classes
+  that can't be copied safely are move-only.
+  `val-073-value-semantics.cy`.
 - **Generic methods were second-class.** A bare member name in one was
   "undeclared" (only `this.x` worked); `T Pick<T> (...)` inside a class
   broke the whole class ("'class' is a reserved keyword"); a generic

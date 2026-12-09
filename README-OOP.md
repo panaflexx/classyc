@@ -598,6 +598,30 @@ Each stage stands on its own and leaves existing programs working.
         inferred from a function-pointer argument. Tests:
         `sketch/oop-5d-constraints.cy`, `sketch/oop-5d-constraints-errors.cy`
         (9 errors), `cy-validate/val-070-generic-constraints.cy`.
+- [ ] **6. Class values are values** (SHORTCOMINGS gotcha 10; the rules
+      are in README.md, "Copying class values").
+  - [x] **6a. Copy, destroy, move-only.** Check inserts `__copy (x)` (gen:
+        bytes into a frame slot, then owned copies of Strings, Func
+        environments and class fields) wherever a class value is taken from
+        an lvalue: initialization, assignment, returning a non-local, a
+        borrowed parameter the function changes (its copy is made on
+        entry). A class with a destructor (unless `[[copyable_no_release]]`),
+        a `List` / `Map` / `Set`, or an `Event` (or such a field) is
+        move-only: copying it, or passing it by value without `move`, is an
+        error naming the reason. Every stack class value gets a
+        `__destroy (x)` defer (destructor, then owned fields, then class
+        fields); assignment destroys the old value; returning a local is a
+        `move`; a call result nobody keeps is destroyed at the end of its
+        statement (a drop flag per site covers `?:`). Collections use the
+        same intrinsics: `__adopt` deep-copies the element just stored,
+        `__destroy` frees what it owns. `ListView` lost its empty destructor
+        so it stays copyable. Tests: `sketch/oop-values.cy` (heap flat over
+        100,000 rounds), `sketch/oop-values-errors.cy` (5 errors),
+        `cy-validate/val-073-value-semantics.cy`.
+  - [ ] **6b. Last-use moves.** midopt turns a copy whose source is never
+        used again into a move (drop flags where the last use is
+        conditional), and `x` after `move x` becomes an error.
+  - [ ] **6c. `-Wcopy`.** Report the deep copies that remain.
 
 ---
 

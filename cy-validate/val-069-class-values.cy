@@ -8,8 +8,8 @@
  *                    `List<int> Items;` field frees its buffer, a field of a
  *                    class with ~T () runs it -- then frees String fields
  *
- * (A class value on the stack still doesn't clean up its fields at scope
- * exit: SHORTCOMINGS gotcha 10.)
+ * (A class value on the stack cleans up the same way at scope exit: see
+ * val-073-value-semantics.cy.)
  *
  * Run: ./bin/classyc -g -I include cy-validate/val-069-class-values.cy -eg
  */

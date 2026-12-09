@@ -457,6 +457,39 @@ problem; objects you `new` are, unless you mark them `owned`.
 Field initializers (`int Limit = 100;`) run in every constructor, before
 its body, like C#.
 
+### Copying class values
+
+A class value is a value, like an `int`: it owns its `String` fields, its
+`Func` fields' environments and its by-value class fields.
+
+```c
+class Person { String Name; int Age; };
+
+Person a; a.Name = "ann";
+Person b = a;          // b gets its own copy of Name
+b.Name = "bob";        // a.Name is still "ann"
+```
+
+1. **Copying copies.** `P b = a;`, `b = a;`, storing into a field, a
+   global or a `List<P>`, and returning a field or a global all copy
+   deeply. Assignment destroys the old value first.
+2. **Some classes are move-only.** A class with a destructor, a
+   `List` / `Map` / `Set`, or an `Event`, or a class with a field like
+   that, can't be copied: write `move a` (which empties `a`) and the
+   error message says so. `[[copyable_no_release]]` opts a class with a
+   harmless destructor back in.
+3. **Most passing doesn't copy.** Returning a local moves it. A call
+   result moves into the variable it initializes. A by-value parameter
+   borrows the caller's value; a function that changes the parameter
+   (or calls a method on it) gets its own copy first. A move-only
+   parameter belongs to the function, which destroys it.
+4. **Everything is destroyed at the end of its scope**: the destructor,
+   then `String` / `Func` / `Event` fields, then by-value class fields.
+   A call result nobody keeps (`make ().Name`, `f (make ())`) is
+   destroyed at the end of its statement.
+
+What is still missing is gotcha 10 in [`cy-validate/SHORTCOMINGS.md`](cy-validate/SHORTCOMINGS.md).
+
 ### Inheritance and virtual methods
 
 ```c
@@ -731,6 +764,9 @@ copy (the old value is freed), and reading one into a local, or
 returning it, copies it into the current scope (`s.clone ()`). So
 `String from = door.State; door.State = "open";` leaves `from` intact.
 
+**Class values** own their Strings too and copy them when copied: see
+"Copying class values" above.
+
 **Collections.** `auto xs = List<T>()` is RAII. Transforms return
 values. Use `new` / `owned auto` when a pointer must escape.
 
@@ -829,7 +865,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (74 programs):
+**[`cy-validate/`](cy-validate/)** (75 programs):
 
 ```bash
 sh cy-validate/run-validate.sh

@@ -1045,7 +1045,8 @@ class List<T> {
 /* ── ListView<T> — non-owning span over T[length] ──────────────────────────
  * Cheap to copy (pointer + length).  Does not free data.  Lifetime ≤ source.
  * Implements Count/Get so for-in and HOF open-code work like List.
- * Defined after List so ToList() can return List<T> by value. */
+ * Defined after List so ToList() can return List<T> by value.
+ * No destructor: a view owns nothing, so it copies freely. */
 class ListView<T> {
     T*  data;
     int length;
@@ -1059,7 +1060,6 @@ class ListView<T> {
         this->data = items;
         this->length = n > 0 ? n : 0;
     }
-    ~ListView() { /* non-owning — never free data */ }
 
     int Count()   { return this->length; }
     int IsEmpty() { return this->length == 0; }
