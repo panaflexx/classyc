@@ -258,6 +258,13 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A value whose address a call kept could be moved.** `poke (&x);
+  P y = x;` (and `Func f = x.Method; P y = x;`) turned the copy into a
+  move, since any `&x` passed first to a call counted as a method's
+  `this`, so the kept pointer shared y's Strings. Now only the `this`
+  the compiler passes for `x.Method ()` (and a Func field store) is a
+  borrow; every `&x` the program writes stops the move.
+  `val-074-last-use-moves.cy`, `sketch/oop-addr-escape.cy`.
 - **A moved-from local still ran its destructor, and every copy was
   deep.** `Handle b = move a;` ran `~Handle` for `a` on zeroed fields;
   `P b = a;` copied `a`'s Strings even when `a` was never used again.

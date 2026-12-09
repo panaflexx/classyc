@@ -724,6 +724,10 @@ struct expr {
      bind_p     : 1 iff this is the (T)dict / (T?)dict synthesized binder.
      lenient_p  : 1 iff the `?` form (no throw on missing/mismatched fields). */
   unsigned int bind_p : 1, lenient_p : 1;
+  /* borrow_p: an N_ADDR check made that lasts only for one call (the
+     `this` of `obj.Method ()`, a Func field store), not one the program
+     wrote; values.c doesn't count it as the address escaping. */
+  unsigned int borrow_p : 1;
   /* Ownership-directed dereference classification (set by the ownership pass on
      N_DEREF / N_DEREF_FIELD / N_IND nodes).  Drives gen's per-site guard
      decision.  Values (see enum deref_guard_class):
@@ -9271,7 +9275,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->elide_shift_p = FALSE;
       e->elide_div_ovf_p = FALSE;
       e->temp_destroy_p = e->last_use_p = e->destroy_old_p = FALSE;
-      e->bind_p = e->lenient_p = FALSE;
+      e->bind_p = e->lenient_p = e->borrow_p = FALSE;
       e->own_deref_class = DEREF_GUARD_DEFAULT;
       e->mut_sub_p = 0;
       e->c.i_val = 0;
@@ -10898,6 +10902,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           call = new_pos_node2 (c2m_ctx, N_CALL, POS (r),
                                 build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, POS (r)), args);
           check (c2m_ctx, call, context);
+          if (NL_HEAD (args->u.ops)->code == N_ADDR && NL_HEAD (args->u.ops)->attr != NULL)
+            ((struct expr *) NL_HEAD (args->u.ops)->attr)->borrow_p = TRUE;
           *r = *call;
           r->op_link = saved_link;
           e = r->attr;
@@ -14188,6 +14194,7 @@ if (base != NULL && base->code == N_ID) {
 		                            struct expr *ae;
 		                            note_value_param_write (c2m_ctx, obj, PCW_METHOD);
 		                            ae = create_expr (c2m_ctx, addr);
+		                            ae->borrow_p = TRUE;
 		                            ae->type->mode = TM_PTR;
 		                            ae->type->u.ptr_type = oex->type;
 		                            set_type_layout (c2m_ctx, ae->type);
@@ -14321,6 +14328,7 @@ if (base != NULL && base->code == N_ID) {
 	                      this_arg = new_node1 (c2m_ctx, N_ADDR, obj_copy);
 	                      {
 	                        struct expr *ae = create_expr (c2m_ctx, this_arg);
+	                        ae->borrow_p = TRUE;
 	                        ae->type->mode = TM_PTR;
 	                        ae->type->u.ptr_type = obj_type;
 	                        set_type_layout (c2m_ctx, ae->type);
@@ -14433,6 +14441,7 @@ if (base != NULL && base->code == N_ID) {
 	                      note_value_param_write (c2m_ctx, obj, PCW_METHOD);
 	                      this_arg = new_node1(c2m_ctx, N_ADDR, obj_copy);
 	                      struct expr *ae = create_expr(c2m_ctx, this_arg);
+	                      ae->borrow_p = TRUE;
 	                      ae->type->mode = TM_PTR;
 	                      ae->type->u.ptr_type = obj_type;
 	                      set_type_layout(c2m_ctx, ae->type);

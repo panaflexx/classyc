@@ -176,10 +176,11 @@ static void v_scan (vctx_t *v, node_t n, node_t parent, int in_defer) {
     int i;
     while (x != NULL && (x->code == N_FIELD || x->code == N_IND)) x = v_strip (NL_HEAD (x->u.ops));
     i = v_index (v, x);
-    /* &x as a call's first argument is a method receiver (or reads like
-       one); anywhere else the address may be kept. */
-    if (i >= 0
-        && !(parent != NULL && parent->code == N_LIST && NL_HEAD (parent->u.ops) == n))
+    /* An address check made for one call (the `this` of `x.Method ()`, a
+       Func field store) is only borrowed; any &x the program wrote may be
+       kept (`poke (&x)` can store it), and so may a method bound into a
+       Func (`Func<...> f = x.Method`). */
+    if (i >= 0 && !(n->attr != NULL && ((struct expr *) n->attr)->borrow_p))
       v->excluded[i] = TRUE;
     break;
   }

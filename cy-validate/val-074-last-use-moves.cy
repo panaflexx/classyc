@@ -5,6 +5,8 @@
  *   P b = a;        a never read again: b takes a's Strings (same buffer)
  *   keep = r;       same for assignment
  *   in a loop       a value read again on the next pass is still copied
+ *   &x kept        a value whose address the program takes (`poke (&x)`,
+ *                   `Func f = x.Method`) is copied, not moved
  *   move h          h's destructor doesn't run at scope exit (drop flag),
  *                   on every path, including one that didn't move it
  *
@@ -29,7 +31,9 @@ long heap() { struct mallinfo2 m = mallinfo2(); return (long) m.uordblks; }
 
 int closed = 0;
 class Handle { int Fd; Handle(int fd) { Fd = fd; } ~Handle() { closed++; } };
-class Person { String Name; int Age; };
+class Person { String Name; int Age; long Buf() { return (long) (char *) Name; } };
+Person *kept;
+void poke(Person *p) { kept = p; }
 Person keep;
 Person make(int i) { Person p; p.Name = f"p{i}"; p.Age = i; return p; }
 
@@ -58,6 +62,14 @@ int main(int argc, char **argv) {
     Person d = make(4);
     Person e = d;
     check(strcmp(d.Name, "p4") == 0 && (char *) e.Name != (char *) d.Name, "a value read afterwards is copied");
+    Person x = make(5);
+    poke(&x);
+    Person y = x;
+    check((char *) kept->Name != (char *) y.Name, "a value whose address a call kept is copied");
+    Person m = make(6);
+    Func<long()> mbuf = m.Buf;
+    Person n = m;
+    check(mbuf() != n.Buf(), "a value with a method bound into a Func is copied");
 
     printf("\n-- drop flags --\n");
     { Handle h = Handle(1); Handle h2 = move h; }
