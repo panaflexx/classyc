@@ -491,6 +491,13 @@ b.Name = "bob";        // a.Name is still "ann"
    A call result nobody keeps (`make ().Name`, `f (make ())`) is
    destroyed at the end of its statement.
 
+To see what copying is left, compile with `-Wcopy`: it reports each
+deep copy the compiler couldn't turn into a move, with what it copies
+and why ("copies b (a Person: 1 String): it is used again
+afterwards"), and each parameter
+that gets its own copy on entry because the function assigns to it,
+takes its address, calls a method on it or moves it.
+
 What is still missing is gotcha 10 in [`cy-validate/SHORTCOMINGS.md`](cy-validate/SHORTCOMINGS.md).
 
 ### Inheritance and virtual methods
@@ -868,7 +875,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (76 programs):
+**[`cy-validate/`](cy-validate/)** (77 programs):
 
 ```bash
 sh cy-validate/run-validate.sh

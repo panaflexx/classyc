@@ -598,7 +598,7 @@ Each stage stands on its own and leaves existing programs working.
         inferred from a function-pointer argument. Tests:
         `sketch/oop-5d-constraints.cy`, `sketch/oop-5d-constraints-errors.cy`
         (9 errors), `cy-validate/val-070-generic-constraints.cy`.
-- [ ] **6. Class values are values** (SHORTCOMINGS gotcha 10; the rules
+- [x] **6. Class values are values** (SHORTCOMINGS gotcha 10; the rules
       are in README.md, "Copying class values").
   - [x] **6a. Copy, destroy, move-only.** Check inserts `__copy (x)` (gen:
         bytes into a frame slot, then owned copies of Strings, Func
@@ -630,7 +630,20 @@ Each stage stands on its own and leaves existing programs working.
         scope-exit destroy. Functions with goto / labels / try, and
         templates, are left alone. Tests: `sketch/oop-moves-errors.cy`
         (5 errors), `cy-validate/val-074-last-use-moves.cy`.
-  - [ ] **6c. `-Wcopy`.** Report the deep copies that remain.
+  - [x] **6c. `-Wcopy`.** After the last-use analysis, `src/values.c`
+        warns at each `__copy` that is still a copy, naming the value,
+        what a copy of it duplicates (Strings and closures, through
+        by-value class fields) and why it stays a copy: read again
+        later, address taken or used in a defer / lambda, a function
+        with goto / labels / try, a for-in variable, a global or
+        static, a field or element, a `?:`, or a `(T) { ... }`
+        literal; and at each borrowed parameter copied on entry, with
+        the reason check recorded (`param_copy_why`: assigned, address
+        taken, method called, moved). Off by default; it changes no
+        code. Tests: `sketch/oop-wcopy.cy` (12 warnings, one per
+        reason), `cy-validate/val-075-wcopy.cy` (built with `-Wcopy`;
+        every reported copy has its own buffer, every silent one
+        moved).
 
 ---
 

@@ -36,6 +36,7 @@ struct c2mir_options {
   int dump_midopt_p; /* -fdump-midopt: timed midopt phases + per-func safety walk (stderr) */
   int fibers_p; /* -ffibers: enable `go` / `await` soft keywords (fiber runtime is explicit: cyfiber.h/chan.h) */
   int no_devirt_p; /* -fno-devirt: keep every virtual call indirect (devirtualization is on by default) */
+  int warn_copy_p; /* -Wcopy: report each deep copy of a class value that remains (OOP 6c) */
   size_t module_num;
   FILE *prepro_output_file; /* non-null for prepro_only_p */
   const char *output_file_name;

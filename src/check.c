@@ -818,6 +818,10 @@ struct node_scope {
   node_t scope;
 };
 
+/* Why a borrowed by-value class parameter gets its own copy on entry
+   (decl.param_copy_why; -Wcopy names it). */
+enum { PCW_ASSIGN, PCW_ADDR, PCW_METHOD, PCW_MOVE };
+
 struct decl {
   /* true if address is taken, reg can be used or is used: */
   unsigned addr_p : 1, reg_p : 1, asm_p : 1, used_p : 1;
@@ -888,8 +892,9 @@ struct decl {
   /* Class values are values (gotcha 10): param_value_p -- a by-value class
      parameter; borrowed_p -- one that shares the caller's Strings etc.
      (it owns some); param_copy_p -- the function changes it, so it gets its
-     own copy on entry (ctor_call) and destroys it at exit (dtor_call). */
-  unsigned param_value_p : 1, borrowed_p : 1, param_copy_p : 1;
+     own copy on entry (ctor_call) and destroys it at exit (dtor_call);
+     param_copy_why -- what first changed it (PCW_*, for -Wcopy). */
+  unsigned param_value_p : 1, borrowed_p : 1, param_copy_p : 1, param_copy_why : 2;
   /* moved_p: something moves out of this class value (`move x`, or a copy
      values.c turned into a move), so gen gives it a drop flag (drop_flag,
      0 = none): its scope-exit destroy runs only if it still holds a value.
@@ -4862,7 +4867,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
 
     /* LV (a write target, or something whose address is taken) may change a
        borrowed by-value class parameter: give the function its own copy. */
-    static void note_value_param_write (c2m_ctx_t c2m_ctx, node_t lv) {
+    static void note_value_param_write (c2m_ctx_t c2m_ctx, node_t lv, int why) {
       check_ctx_t check_ctx = c2m_ctx->check_ctx;
       struct expr *e;
       decl_t d;
@@ -4873,6 +4878,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
           || (d = e->u.lvalue_node->attr) == NULL || !d->borrowed_p || d->param_copy_p)
         return;
       d->param_copy_p = TRUE;
+      d->param_copy_why = why;
       id = build_id (c2m_ctx, lv->u.s.s, POS (lv));
       d->ctor_call = new_pos_node2 (c2m_ctx, N_CALL, POS (lv), build_id (c2m_ctx, "__adopt", POS (lv)),
                                     new_pos_node1 (c2m_ctx, N_LIST, POS (lv), id));
@@ -10860,7 +10866,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         /* Class values are values (gotcha 10): the target gets its own copy
            (or the moved / returned value) and destroys the value it had --
            except stores through a pointer or index, which initialize. */
-        note_value_param_write (c2m_ctx, op1);
+        note_value_param_write (c2m_ctx, op1, PCW_ASSIGN);
         if (r->code == N_ASSIGN && class_value_type_p (t1) && t2 != NULL && t2->mode == TM_CLASS
             && !(in_generic_code_p (c2m_ctx) && class_move_only_reason (c2m_ctx, t1, (char[256]){0}, 256, 0) != NULL)) {
           node_t lt = op1;
@@ -11802,7 +11808,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           }
           break;
         }
-        note_value_param_write (c2m_ctx, op1);
+        note_value_param_write (c2m_ctx, op1, PCW_ADDR);
         e = create_expr (c2m_ctx, r);
         if (op1->code == N_DEREF) {
           node_t deref_op = NL_HEAD (op1->u.ops);
@@ -14180,7 +14186,7 @@ if (base != NULL && base->code == N_ID) {
 		                              && oex->type->mode == TM_CLASS) {
 		                            node_t addr = new_node1 (c2m_ctx, N_ADDR, this_arg);
 		                            struct expr *ae;
-		                            note_value_param_write (c2m_ctx, obj);
+		                            note_value_param_write (c2m_ctx, obj, PCW_METHOD);
 		                            ae = create_expr (c2m_ctx, addr);
 		                            ae->type->mode = TM_PTR;
 		                            ae->type->u.ptr_type = oex->type;
@@ -14311,7 +14317,7 @@ if (base != NULL && base->code == N_ID) {
 	                    obj_copy->attr = obj->attr;
 	                    if (op1->code == N_FIELD) {
 	                      /* value.method(): pass &value */
-	                      note_value_param_write (c2m_ctx, obj);
+	                      note_value_param_write (c2m_ctx, obj, PCW_METHOD);
 	                      this_arg = new_node1 (c2m_ctx, N_ADDR, obj_copy);
 	                      {
 	                        struct expr *ae = create_expr (c2m_ctx, this_arg);
@@ -14424,7 +14430,7 @@ if (base != NULL && base->code == N_ID) {
 	                    obj_copy->attr = obj->attr;
 	                    if (op1->code == N_FIELD) {
 	                      // obj.method(): pass the address of the (value) class object.
-	                      note_value_param_write (c2m_ctx, obj);
+	                      note_value_param_write (c2m_ctx, obj, PCW_METHOD);
 	                      this_arg = new_node1(c2m_ctx, N_ADDR, obj_copy);
 	                      struct expr *ae = create_expr(c2m_ctx, this_arg);
 	                      ae->type->mode = TM_PTR;
@@ -16466,7 +16472,7 @@ if (base != NULL && base->code == N_ID) {
     it = ie->type;
     /* `move p` of a borrowed parameter: not the caller's to give, so the
        function takes its own copy first (templates __adopt by hand). */
-    if (r->code == N_MOVE && !in_generic_code_p (c2m_ctx)) note_value_param_write (c2m_ctx, inner);
+    if (r->code == N_MOVE && !in_generic_code_p (c2m_ctx)) note_value_param_write (c2m_ctx, inner, PCW_MOVE);
     if (r->code == N_MOVE && it->mode == TM_CLASS) {
       /* Classes with a dtor need an lvalue so gen can zero the source.
          POD classes (no dtor) still relocate via block_move + zero — same

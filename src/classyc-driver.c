@@ -416,6 +416,7 @@ static void init_options (int argc, char *argv[]) {
   options.object_guards_p = FALSE; /* -fobject-guards: side-table UAF/double-free guards on `new` objects */
   options.no_midopt_p = FALSE; /* midopt on by default; -fno-midopt disables */
   options.no_devirt_p = FALSE; /* -fno-devirt: keep virtual calls indirect */
+  options.warn_copy_p = FALSE; /* -Wcopy: report remaining deep copies */
   options.optimize_level = -1; /* -On: MIR + midopt; -1 means midopt default (=2) */
   options.safety_errors_p = FALSE; /* -fsafety-errors: definite null/OOB as errors */
   options.dump_mir_stats_p = FALSE; /* -fdump-mir-stats: MIR func/insn/call counts after gen */
@@ -478,6 +479,10 @@ static void init_options (int argc, char *argv[]) {
       options.no_devirt_p = TRUE;
     } else if (strcmp (argv[i], "-fdevirt") == 0) {
       options.no_devirt_p = FALSE;
+    } else if (strcmp (argv[i], "-Wcopy") == 0) {
+      options.warn_copy_p = TRUE;
+    } else if (strcmp (argv[i], "-Wno-copy") == 0) {
+      options.warn_copy_p = FALSE;
     } else if (strcmp (argv[i], "-fno-midopt") == 0) {
       options.no_midopt_p = TRUE;
     } else if (strcmp (argv[i], "-fmidopt") == 0) {
@@ -598,6 +603,8 @@ static void init_options (int argc, char *argv[]) {
       fprintf (stderr, "  -fno-devirt -- keep every virtual call indirect (by default a call to a method no\n"
                        "                 subclass overrides is a direct, inlinable call)\n");
       fprintf (stderr, "  -ffibers -- enable `go` / `await` fiber syntax (opt-in; runtime: cyfiber.h / chan.h)\n");
+      fprintf (stderr, "  -Wcopy -- report each deep copy of a class value the compiler couldn't turn\n"
+                       "            into a move (and parameters copied because the function changes them)\n");
       fprintf (stderr, "  -w -- do not print any warnings\n");
       fprintf (stderr, "  -g -- emit source-level debug info (source locations, types, variables)\n");
       fprintf (stderr, "  -S, -c -- generate corresponding textual or binary MIR files\n");

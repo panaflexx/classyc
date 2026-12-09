@@ -239,6 +239,11 @@ a few places still don't clean up:
   a zeroed object.
 - In a function with `goto`, a label or `try`, or in a template, copies
   are never turned into moves and use after `move` isn't reported.
+- Copying a for-in variable or a `(T) { ... }` literal is never turned
+  into a move (`-Wcopy` reports it); write `move x` for the variable.
+- A by-value parameter the function calls a method on is copied on
+  entry, even when the method only reads. Take a pointer parameter if
+  `-Wcopy` shows it matters.
 - `c ? move a : b` with a class value is rejected ("incompatible types
   in true and false parts"). Use an `if`.
 - A store through a pointer or an index (`*p = v;`, `arr[i] = v;`) copies

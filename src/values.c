@@ -639,6 +639,118 @@ static void v_bwd_stmt (vctx_t *v, node_t n, vset_t *live) {
   }
 }
 
+/* ── -Wcopy (OOP 6c) ── */
+
+/* What copying a T duplicates: its Strings and Func environments,
+   counted through by-value class fields. */
+static void v_copy_cost (c2m_ctx_t c2m_ctx, struct type *t, int *strs, int *funcs, int depth) {
+  decl_t md;
+  struct type *mt;
+  if (!class_value_type_p (t) || depth > 16) return;
+  FOR_CLASS_FIELDS (t, m, md, mt) {
+    if (builtin_string_type_p (mt)) (*strs)++;
+    else if (func_class_type_p (mt)) (*funcs)++;
+    else if (mt->mode == TM_CLASS) v_copy_cost (c2m_ctx, mt, strs, funcs, depth + 1);
+  }
+}
+
+static const char *v_cost_text (c2m_ctx_t c2m_ctx, struct type *t, char *buf, size_t n) {
+  int strs = 0, funcs = 0;
+  v_copy_cost (c2m_ctx, t, &strs, &funcs, 0);
+  if (funcs == 0)
+    snprintf (buf, n, "%d String%s", strs, strs == 1 ? "" : "s");
+  else if (strs == 0)
+    snprintf (buf, n, "%d closure%s", funcs, funcs == 1 ? "" : "s");
+  else
+    snprintf (buf, n, "%d String%s, %d closure%s", strs, strs == 1 ? "" : "s", funcs,
+              funcs == 1 ? "" : "s");
+  return buf;
+}
+
+/* The declaration of ID when it is a local of automatic storage the pass
+   doesn't track (a for-in variable), else NULL. */
+static decl_t v_untracked_local (c2m_ctx_t c2m_ctx, node_t id) {
+  struct expr *e = id->attr;
+  decl_t d;
+  if (e == NULL || e->u.lvalue_node == NULL || (d = e->u.lvalue_node->attr) == NULL) return NULL;
+  if (d->scope == NULL || d->scope == top_scope || d->decl_spec.static_p
+      || d->decl_spec.extern_p || strncmp (id->u.s.s, "__", 2) == 0)
+    return NULL;
+  return d;
+}
+
+/* Report every deep copy left in N (a function's body). */
+static void v_warn_copies (vctx_t *v, node_t n, int analyzed) {
+  c2m_ctx_t c2m_ctx = v->c2m_ctx;
+  node_t x;
+  if (n == NULL || n->code == N_FUNC_DEF || n->code == N_CLASS || n->code == N_LAMBDA) return;
+  if ((x = v_copy_arg (n)) != NULL && !((struct expr *) n->attr)->last_use_p) {
+    struct type *t = ((struct expr *) n->attr)->type;
+    node_t sx = v_strip (x);
+    int i = v_index (v, sx);
+    char cost[64];
+    const char *tn = type_reflection_name (c2m_ctx, t, TRUE);
+    v_cost_text (c2m_ctx, t, cost, sizeof (cost));
+    if (i >= 0 && !v->movable[i])
+      warning (c2m_ctx, POS (n),
+               "copies %s (a %s: %s): a parameter shares the caller's value, so it can't be moved",
+               v->names[i], tn, cost);
+    else if (i >= 0 && v->excluded[i])
+      warning (c2m_ctx, POS (n),
+               "copies %s (a %s: %s): its address is taken or it is used in a defer / lambda, "
+               "so the compiler doesn't move it; write `move %s` if it isn't needed afterwards",
+               v->names[i], tn, cost, v->names[i]);
+    else if (i >= 0 && analyzed)
+      warning (c2m_ctx, POS (n),
+               "copies %s (a %s: %s): it is used again afterwards; write `move %s` if it doesn't need "
+               "its value then",
+               v->names[i], tn, cost, v->names[i]);
+    else if (i >= 0)
+      warning (c2m_ctx, POS (n),
+               "copies %s (a %s: %s): in a function with goto, labels or try the compiler doesn't "
+               "look for last uses; write `move %s` if it isn't needed afterwards",
+               v->names[i], tn, cost, v->names[i]);
+    else if (sx->code == N_ID && v_untracked_local (c2m_ctx, sx) != NULL)
+      warning (c2m_ctx, POS (n),
+               "copies %s (a %s: %s): the compiler only moves plain locals and parameters; "
+               "write `move %s` if it isn't needed afterwards",
+               sx->u.s.s, tn, cost, sx->u.s.s);
+    else if (sx->code == N_COMPOUND_LITERAL)
+      warning (c2m_ctx, POS (n),
+               "copies a %s (%s) out of a `(T) { ... }` literal; the compiler doesn't move "
+               "out of literals yet",
+               tn, cost);
+    else
+      warning (c2m_ctx, POS (n), "copies a %s (%s) out of %s; it keeps its own value", tn, cost,
+               sx->code == N_ID     ? "a global or static"
+               : sx->code == N_COND ? "a ?: that may pick a variable"
+                                    : "a field or element");
+  }
+  if (!midopt_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) v_warn_copies (v, c, analyzed);
+}
+
+static void v_warn_param_copies (vctx_t *v) {
+  c2m_ctx_t c2m_ctx = v->c2m_ctx;
+  static const char *const why[] = {
+    [PCW_ASSIGN] = "the function assigns to it (or to one of its fields)",
+    [PCW_ADDR] = "the function takes its address",
+    [PCW_METHOD] = "the function calls a method on it, which may change it",
+    [PCW_MOVE] = "the function moves it, and it isn't the function's to give",
+  };
+  char cost[64];
+  for (int i = 0; i < v->n; i++) {
+    decl_t d = v->decls[i];
+    if (!d->param_value_p || !d->borrowed_p || !d->param_copy_p || d->ctor_call == NULL) continue;
+    warning (c2m_ctx, POS (d->ctor_call), "parameter %s is copied on entry (a %s: %s): %s; %s",
+             v->names[i], type_reflection_name (c2m_ctx, d->decl_spec.type, TRUE),
+             v_cost_text (c2m_ctx, d->decl_spec.type, cost, sizeof (cost)), why[d->param_copy_why],
+             d->param_copy_why == PCW_METHOD
+               ? "take a pointer parameter to avoid the copy"
+               : "take a pointer to change the caller's value, or copy only what you need");
+  }
+}
+
 /* ── driver ── */
 
 static int v_generic_func_p (node_t f) {
@@ -698,6 +810,10 @@ static void v_func (c2m_ctx_t c2m_ctx, node_t f) {
       v->jump = NULL;
       v_bwd_stmt (v, body, &live);
     }
+  }
+  if (c2m_options->warn_copy_p && !generic_p) {
+    v_warn_copies (v, NL_EL (body->u.ops, 1), v->n > 0 && !v->bail);
+    v_warn_param_copies (v);
   }
   for (int i = 0; i < v->n; i++) v->decls[i]->value_idx = 0;
   free (v->loops);
