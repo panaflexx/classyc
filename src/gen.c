@@ -6806,7 +6806,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   if (expect_res != NULL) *expect_res = 0; /* no expected result */
   /* A class value nobody keeps: destroy it at the end of the full
      expression (gotcha 10). */
-  if (r->code == N_CALL && r->attr != NULL && ((struct expr *) r->attr)->temp_destroy_p
+  if ((r->code == N_CALL || r->code == N_COND) && r->attr != NULL
+      && ((struct expr *) r->attr)->temp_destroy_p
       && true_label == NULL && desirable_dest == NULL) {
     struct expr *te = r->attr;
     te->temp_destroy_p = FALSE;
@@ -7370,8 +7371,13 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     }
     var = gen (c2m_ctx, lhs, NULL, NULL, FALSE, NULL, NULL);
     t = get_op_type (c2m_ctx, var);
+    /* Not straight into the target when its old class value must be
+       destroyed first (destroy_old_p): a ?: would overwrite it. */
     op2 = gen (c2m_ctx, rhs_node, NULL, NULL, t != MIR_T_UNDEF,
-               t != MIR_T_UNDEF ? NULL : &var, NULL);
+               t != MIR_T_UNDEF || (r->code == N_ASSIGN && ((struct expr *) r->attr)->destroy_old_p)
+                 ? NULL
+                 : &var,
+               NULL);
     op2 = maybe_unwrap_dict_value (c2m_ctx, op2, rhs_node, ((struct expr *) r->attr)->type);
     if ((!val_p && true_label == NULL) || t == MIR_T_UNDEF) {
       res = var;

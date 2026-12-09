@@ -55,7 +55,7 @@ int renamed_len(Person p) { p.Rename("a much longer name"); return strlen(p.Name
 Handle open_port(int fd) { Handle h = Handle(fd); return move h; }
 int port_of(Device d) { return d.Port.Fd; }
 
-int main() {
+int main(int argc, char **argv) {
     printf("=== val-073 class values are values ===\n\n");
 
     printf("-- copies --\n");
@@ -128,9 +128,28 @@ int main() {
         List<Person> xs; xs.Add(p); xs.Add(make(i));
         Person r = xs.Get(1);
         Greeter g; g.Fmt = (String s) => f"{s}{i}"; Greeter g3 = g;
+        int c = i & 1;                       /* ?: over class values */
+        Person v1 = c ? p : make(i);
+        v1 = c ? make(i) : q;
+        name_len(c ? p : make(i));
+        int k = (c ? p : make(i)).Age + (c ? make(i) : make(i)).Age;
+        String sl; sl = c ? "lit" : f"s{i}";    /* String ?: literal, assigned in the loop */
     }
     long grew = heap() - h0;
     check(grew < 4096, "heap doesn't grow over 20000 rounds");
+
+    {
+        Person pa = make(1), pb = make(2);
+        Person c1 = argc > 5 ? pa : make(3);
+        Person c2 = argc > 5 ? make(4) : pb;
+        c1.Name = "changed";
+        Handle ha = Handle(7), hb = Handle(8);
+        Handle hc = argc > 5 ? move ha : move hb;
+        String lit = argc > 5 ? pa.Name : "lit";
+        check(c1.Age == 3 && c2.Age == 2 && strcmp(pa.Name, make(1).Name) == 0 && strcmp(pb.Name, make(2).Name) == 0
+              && hc.Fd == 8 && strcmp(lit, "lit") == 0,
+              "?: picks class values (copying a variable arm, moving a temporary) and String or literal");
+    }
 
     Span s1; s1.Label = "a"; s1.Lo = 1; s1.Hi = 3;
     Span s2; s2.Label = "b"; s2.Lo = 2; s2.Hi = 9;

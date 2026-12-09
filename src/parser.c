@@ -5268,6 +5268,7 @@ D (lor_expr) { return left_op (c2m_ctx, no_err_p, T_OROR, -1, land_expr); }
 D (coalesce_expr) { return right_op (c2m_ctx, no_err_p, T_QQ, -1, lor_expr, coalesce_expr); }
 
 D (cond_expr) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r, n;
   pos_t pos;
 
@@ -5277,7 +5278,13 @@ D (cond_expr) {
   P (expr);
   op_append (c2m_ctx, n, r);
   if (!M (':')) return err_node;
-  P (cond_expr);
+  /* `c ? a : move b` (and detach / readonly): those bind at assign_expr
+     level, which the else arm's cond_expr doesn't reach. */
+  if (C_SOFT ("move") || C_SOFT ("detach") || C_SOFT ("readonly")) {
+    P (assign_expr);
+  } else {
+    P (cond_expr);
+  }
   op_append (c2m_ctx, n, r);
   return n;
 }

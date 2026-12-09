@@ -248,8 +248,6 @@ a few places still don't clean up:
   (`T`, `U`, `K`, `V`, `G`) can't be a type argument (`List<T>` with
   `class T`): the parser can't tell it from the parameter. The error
   says to rename it; other one-letter names work.
-- `c ? move a : b` with a class value is rejected ("incompatible types
-  in true and false parts"). Use an `if`.
 - A store through a pointer or an index (`*p = v;`, `arr[i] = v;`) copies
   `v` but doesn't destroy the value that was there.
 - Neither runs across a `throw`, as with the RAII destructors in gotcha 9.
@@ -262,6 +260,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`?:` couldn't pick class values or a String and a literal.** `c ? a :
+  b` with class values, `c ? s : "lit"`, and `c ? a : move b` were
+  rejected. They work now: a variable arm is copied, a temporary arm
+  moved, and a result nobody keeps (`(c ? a : f ()).x`, an argument) is
+  destroyed after the statement. `val-073-value-semantics.cy`,
+  `cy-testhard/cy-138.cy`, `cy-177.cy`.
 - **Assigning a loop-local String leaked every iteration.** `String s;
   s = f (i);` in a loop body turned off the loop's per-iteration arena
   release (any String assignment did, in case it escaped), so each

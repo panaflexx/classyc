@@ -4886,6 +4886,18 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
     static node_t value_take (c2m_ctx_t c2m_ctx, node_t parent, node_t n, struct type *t) {
       char why[256];
       if (!class_value_type_p (t) || !value_from_lvalue_p (n)) return n;
+      {
+        /* `c ? a : f ()`: copy only the arm that's a variable -- copying the
+           whole ?: would copy f ()'s temporary and leak it. */
+        node_t cn = n;
+        while (cn->code == N_CAST) cn = NL_EL (cn->u.ops, 1);
+        if (cn->code == N_COND) {
+          node_t a = NL_EL (cn->u.ops, 1), b = NL_NEXT (a);
+          value_take (c2m_ctx, cn, a, t);
+          value_take (c2m_ctx, cn, b, t);
+          return n;
+        }
+      }
       if (class_move_only_reason (c2m_ctx, t, why, sizeof (why), 0) != NULL) {
         node_t id = n;
         while (id->code == N_CAST) id = NL_EL (id->u.ops, 1);
@@ -10226,6 +10238,14 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
     }
 
+
+/* T is `char *` / `const char *` (what a string literal decays to). */
+static int char_ptr_string_p (struct type *t) {
+  return t != NULL && t->mode == TM_PTR && t->u.ptr_type != NULL && t->u.ptr_type->mode == TM_BASIC
+         && (t->u.ptr_type->u.basic_type == TP_CHAR || t->u.ptr_type->u.basic_type == TP_SCHAR
+             || t->u.ptr_type->u.basic_type == TP_UCHAR);
+}
+
     static void check (c2m_ctx_t c2m_ctx, node_t r, node_t context) {
       check_ctx_t check_ctx = c2m_ctx->check_ctx;
       node_t op1, op2;
@@ -12424,12 +12444,16 @@ if (base != NULL && base->code == N_ID) {
                    && (t3->mode == TM_STRUCT || t3->mode == TM_UNION)
                    && t2->u.tag_type == t3->u.tag_type) {
           *e->type = *t2;
-        } else if (func_class_type_p (t2) && func_class_type_p (t3)
+        } else if (t2->mode == TM_CLASS && t3->mode == TM_CLASS
                    && t2->u.tag_type == t3->u.tag_type) {
-          *e->type = *t2; /* Func<...> values (OOP 4) */
+          *e->type = *t2; /* class values (Func<...> too, OOP 4): gotcha 10 copies an lvalue arm */
         } else if ((t2->mode == TM_PTR && null_const_p (e3, t3))
                    || (t3->mode == TM_PTR && null_const_p (e2, t2))) {
           e->type = null_const_p (e2, t2) ? t3 : t2;
+        } else if ((builtin_string_type_p (t2) && (builtin_string_type_p (t3) || char_ptr_string_p (t3)))
+                   || (builtin_string_type_p (t3) && char_ptr_string_p (t2))) {
+          /* String ?: "literal" (or char *): a String, like `String s = "lit";` */
+          *e->type = builtin_string_type_p (t2) ? *t2 : *t3;
         } else if (builtin_string_type_p (t2) && builtin_string_type_p (t3)) {
           /* String ? String : String  — String is a pointer-width basic type;
              modelled like the pointer case below so generic functions like
@@ -16734,6 +16758,26 @@ if (base != NULL && base->code == N_ID) {
         && !(context->code == N_CALL
              && class_move_only_reason (c2m_ctx, e->type, (char[256]){0}, 256, 0) != NULL))
       e->temp_destroy_p = TRUE;
+    /* Same for a ?: whose class value nobody keeps (`(c ? a : f ()).x`, or a
+       discarded `c ? f () : g ();`): make each arm owned (copy a variable
+       arm) and destroy the result at the end of the full expression. */
+    if (r->code == N_COND && context != NULL && !e->temp_destroy_p
+        && (context->code == N_FIELD || context->code == N_EXPR
+            || (context->code == N_CALL /* an argument; move-only ones go to the callee */
+                && class_move_only_reason (c2m_ctx, e->type, (char[256]){0}, 256, 0) == NULL))
+        && class_value_destroy_p (c2m_ctx, e->type, 0)) {
+      node_t a = NL_EL (r->u.ops, 1), b = NL_NEXT (a);
+      if (value_from_lvalue_p (a) || value_from_lvalue_p (b)) {
+        if (!(value_from_lvalue_p (a) && value_from_lvalue_p (b))
+            && class_move_only_reason (c2m_ctx, e->type, (char[256]){0}, 256, 0) == NULL) {
+          value_take (c2m_ctx, r, a, e->type);
+          value_take (c2m_ctx, r, b, e->type);
+          e->temp_destroy_p = TRUE;
+        } /* else both arms are variables: nothing to destroy */
+      } else {
+        e->temp_destroy_p = TRUE;
+      }
+    }
     if (context && context->code != N_ALIGNOF && context->code != N_SIZEOF
         && context->code != N_EXPR_SIZEOF)
       e->type = adjust_type (c2m_ctx, e->type);
