@@ -4919,22 +4919,39 @@ static int subtree_allocates_object_p (node_t n) {
        manual c2m_str_checkpoint/release_to runtime calls.
      - We DO descend through nested blocks but stop at nested function
        definitions (their allocations belong to their own scope). */
-static int subtree_assigns_tracked_id_p (node_t n) {
+/* Is node X inside subtree N (not descending into nested functions)? */
+static int subtree_contains_node_p (node_t n, node_t x) {
+  if (n == x) return TRUE;
+  if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+    if (c->code == N_FUNC_DEF) continue;
+    if (subtree_contains_node_p (c, x)) return TRUE;
+  }
+  return FALSE;
+}
+
+static int subtree_assigns_tracked_id_in_p (node_t body, node_t n) {
   if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
   if (n->code == N_ASSIGN) {
     node_t lhs = NL_HEAD (n->u.ops);
     if (lhs != NULL && lhs->code == N_ID) {
       struct expr *le = (struct expr *) lhs->attr;
-      if (le != NULL && builtin_string_type_p (le->type)) return TRUE;
-      if (le != NULL && func_class_type_p (le->type)) return TRUE; /* OOP 4b */
+      /* A variable declared in the body itself (`String s; s = f (i);`)
+         dies with the iteration: its value can't escape. */
+      if (le != NULL && (builtin_string_type_p (le->type) || func_class_type_p (le->type)) /* OOP 4b */
+          && !(le->u.lvalue_node != NULL && le->u.lvalue_node->code == N_SPEC_DECL
+               && subtree_contains_node_p (body, le->u.lvalue_node)))
+        return TRUE;
     }
   }
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
     if (c->code == N_FUNC_DEF) continue; /* separate scope */
-    if (subtree_assigns_tracked_id_p (c)) return TRUE;
+    if (subtree_assigns_tracked_id_in_p (body, c)) return TRUE;
   }
   return FALSE;
 }
+
+static int subtree_assigns_tracked_id_p (node_t n) { return subtree_assigns_tracked_id_in_p (n, n); }
 
 /* TRUE if the subtree stores a tracked `String` into a String-holding
    collection via a method call, e.g. `names->Add(s)` / `ages->Set(key, v)`

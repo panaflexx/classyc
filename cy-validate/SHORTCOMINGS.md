@@ -262,6 +262,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Assigning a loop-local String leaked every iteration.** `String s;
+  s = f (i);` in a loop body turned off the loop's per-iteration arena
+  release (any String assignment did, in case it escaped), so each
+  iteration's String lived until the function returned. Now only
+  assigning a variable declared outside the loop does.
+  `val-019-loop-arena.cy` (d).
 - **A method couldn't take its own class by value.** `Vec Add (Vec o)`
   inside `Vec` was "incomplete parameter type" (the class isn't
   finished while its methods are checked); returning `Vec` already

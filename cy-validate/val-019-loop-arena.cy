@@ -136,6 +136,31 @@ int main(void) {
               "(b2) 1000x1000 helper-allocations with break stay bounded (<8MB)");
     }
 
+    /* (d) A String declared in the loop body and then assigned (not
+       initialized) still dies with the iteration -- the loop keeps its
+       per-iteration release.  Only assigning a variable from outside the
+       loop turns it off (`keep` below must survive). */
+    long d_before = rss_kb();
+    String keep = "none";
+    for (int i = 0; i < 1000; i++) {   /* keeps all 1000 until return */
+        String s;
+        s = label(i);
+        if (i == 999) keep = s;
+    }
+    for (int i = 0; i < 300000; i++) {
+        String s;
+        s = label(i);
+    }
+    long d_after = rss_kb();
+    long d_grew = (d_before > 0 && d_after > 0) ? (d_after - d_before) : -1;
+    check(strcmp(keep, "x#999") == 0, "(d) a String assigned to an outer variable survives");
+    if (d_grew < 0) {
+        check(1, "(d2) assigned-String loop completed (RSS not measurable)");
+    } else {
+        printf("    [RSS before=%ldkB after=%ldkB grew=%ldkB]\n", d_before, d_after, d_grew);
+        check(d_grew < 8 * 1024, "(d2) a body-local String assigned each iteration stays bounded (<8MB)");
+    }
+
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;
 }
