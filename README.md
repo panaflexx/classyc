@@ -544,6 +544,19 @@ An interface is a contract checked at compile time; `Ref<I>` (a
 borrowed view) and `Any<I>` (an owning box) dispatch through it, with no
 inheritance needed between the classes.
 
+### Generic constraints
+
+```c
+class Cage<T : Animal> { List<T*> Items; /* ... */ };
+T *Bigger<T : Sized> (T *a, T *b) { return a.Size () >= b.Size () ? a : b; }
+
+Cage<Rock> c;   // error: class Cage<T : Animal>: Rock does not derive from Animal
+```
+
+A type parameter of a generic class, function or method can name a base
+class or an interface. A type argument that doesn't meet it is one error
+at the use, instead of errors from inside the expanded body.
+
 ---
 
 ## Exceptions
@@ -785,7 +798,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (71 programs):
+**[`cy-validate/`](cy-validate/)** (72 programs):
 
 ```bash
 sh cy-validate/run-validate.sh

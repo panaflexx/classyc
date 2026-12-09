@@ -253,6 +253,10 @@ need the "why."
   class values used them), and a String field initializer crashed (the
   literal was stored as if owned). They now run in every constructor
   before its body, once per object. `val-068-properties.cy`.
+- **Generic functions inferred `String` for any pointer argument** (a
+  `Dog*` gave `T = String`) and couldn't infer `T` from a `T *x`
+  parameter; generic methods only inferred from a function-pointer
+  argument. `val-070-generic-constraints.cy`.
 - **`delete` didn't destroy by-value class fields**: a `List<T>` field
   leaked its buffer, a field's `~T ()` never ran. `val-069-class-values.cy`.
 - **`C c = C ();` failed for a class with no constructor** (`__ctor_C`

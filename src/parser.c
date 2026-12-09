@@ -1858,6 +1858,7 @@ typedef struct {
   node_t class_node;          /* N_CLASS template (unchecked, with T placeholders) */
   int n_type_params;          /* number of type parameters */
   const char *type_params[4]; /* parameter names: ["T", ...] */
+  const char *constraints[4]; /* `<T : Base>` (OOP 5d): class / interface name or NULL */
 } generic_tmpl_t;
 
 DEF_VARR (generic_tmpl_t);
@@ -1925,6 +1926,7 @@ typedef struct {
   node_t func_node;          /* N_FUNC_DEF template (unchecked, with T placeholders) */
   int n_type_params;          /* number of type parameters */
   const char *type_params[4]; /* parameter names: ["T", ...] */
+  const char *constraints[4]; /* `<T : Base>` (OOP 5d) or NULL */
 } generic_fn_tmpl_t;
 
 DEF_VARR (generic_fn_tmpl_t);
@@ -1952,6 +1954,7 @@ typedef struct {
   node_t func_node;            /* N_FUNC_DEF template from the class body */
   int n_type_params;           /* method type params only (U, not class T) */
   const char *type_params[4];
+  const char *constraints[4];  /* `<U : Base>` (OOP 5d) or NULL */
   int is_static;               /* 1 = no implicit this */
   int da_ignore_p;             /* trailing __attribute__((da_ignore)) on template */
 } generic_method_tmpl_t;
@@ -1972,6 +1975,12 @@ typedef struct {
   const char *name; /* interface name, e.g. "Greeter" */
   node_t node;      /* N_INTERFACE: id(0), member_list(1 = N_LIST of N_MEMBER) */
 } iface_t;
+
+static const char *parse_type_param_constraint (c2m_ctx_t c2m_ctx);
+static int type_args_meet_constraints_p (c2m_ctx_t c2m_ctx, const char *kind, const char *name,
+                                         int n, const char *const *tps,
+                                         const char *const *cons, node_t *args, pos_t pos);
+static void check_constraint_names (c2m_ctx_t c2m_ctx, const char **cons, pos_t pos);
 
 DEF_VARR (iface_t);
 
@@ -2044,6 +2053,7 @@ struct parse_ctx {
   int curr_member_vkind;
   int last_member_prop_p;
   VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
+  VARR (cstr_t) * failed_specs; /* Name<Args> rejected by a constraint: check stays quiet */
   /* Member lists of classes whose constructors run the field initializers
      (gen then skips its own initializer stores when it calls a constructor). */
   VARR (node_t) * ctor_init_classes;
@@ -3717,6 +3727,13 @@ static node_t get_or_create_specialization (c2m_ctx_t c2m_ctx,
            base_name, tmpl->n_type_params, n_args);
     return build_id (c2m_ctx, base_name, pos);
   }
+  if (!type_args_meet_constraints_p (c2m_ctx, "class", base_name, n_args, tmpl->type_params,
+                                     tmpl->constraints, args, pos)) {
+    /* An undefined name check won't report again (failed_spec_p). */
+    const char *bad = mangle_generic_name (c2m_ctx, base_name, n_args, args);
+    VARR_PUSH (cstr_t, parse_ctx->failed_specs, bad);
+    return build_id (c2m_ctx, bad, pos);
+  }
   /* Incomplete template: either still only `class Name<T>;`, or mid-parse
      body.  Do not error — return a mangled placeholder and queue the concrete
      args so the specialization is created once the body is registered.
@@ -4055,6 +4072,9 @@ static node_t get_or_create_generic_fn_specialization (c2m_ctx_t c2m_ctx,
            base_name);
     return build_id (c2m_ctx, base_name, pos);
   }
+  if (!type_args_meet_constraints_p (c2m_ctx, "function", base_name, n_args, tmpl->type_params,
+                                     tmpl->constraints, args, pos))
+    return NULL; /* the caller replaces the call */
 
   const char *spec_name = mangle_generic_fn_name (c2m_ctx, base_name, n_args, args);
 
@@ -4238,6 +4258,9 @@ static node_t get_or_create_generic_method_specialization (
   if (mt == NULL || mt->func_node == NULL) return NULL;
   ctmpl = get_generic_template (c2m_ctx, class_name);
   if (ctmpl == NULL) return NULL;
+  if (!type_args_meet_constraints_p (c2m_ctx, "method", mt->method_name, n_margs, mt->type_params,
+                                     mt->constraints, margs, pos))
+    return NULL;
 
   spec_name = mangle_generic_method_name (c2m_ctx, class_name, n_cargs, cargs,
                                           mt->method_name, n_margs, margs);
@@ -6493,11 +6516,12 @@ D (class_member_declaration_1) {
          while the body is parsed. */
       int meth_n_tp = 0;
       const char *meth_tps[4] = {NULL, NULL, NULL, NULL};
+      const char *meth_cons[4] = {NULL, NULL, NULL, NULL};
       if (decl->attr != NULL) {
         int *carrier = (int *) decl->attr;
         meth_n_tp = carrier[0];
         const char **carr_tps = (const char **) (carrier + 1);
-        for (int i = 0; i < 4; i++) meth_tps[i] = carr_tps[i];
+        for (int i = 0; i < 4; i++) meth_tps[i] = carr_tps[i], meth_cons[i] = carr_tps[4 + i];
         decl->attr = NULL;
       }
       int saved_mtp = n_method_type_params;
@@ -6527,7 +6551,8 @@ D (class_member_declaration_1) {
           mt.method_name = mid->u.s.s;
           mt.func_node = fdef;
           mt.n_type_params = meth_n_tp;
-          for (int i = 0; i < 4; i++) mt.type_params[i] = meth_tps[i];
+          for (int i = 0; i < 4; i++) mt.type_params[i] = meth_tps[i], mt.constraints[i] = meth_cons[i];
+          check_constraint_names (c2m_ctx, mt.constraints, POS (mid));
           mt.is_static = is_static_method;
           mt.da_ignore_p = method_da_ignore;
           VARR_PUSH (generic_method_tmpl_t, generic_method_templates, mt);
@@ -7043,6 +7068,7 @@ DA (type_spec) {
        Detect <T,...> after the class name and register type params as temp typedefs. */
     int n_type_params = 0;
     const char *type_params[4] = {NULL, NULL, NULL, NULL};
+    const char *type_constraints[4] = {NULL, NULL, NULL, NULL};
     /* Index into generic_templates for the pre-registration done before body parsing.
        (size_t)-1 means no pre-registration was done. */
     size_t generic_tmpl_preidx = (size_t)-1;
@@ -7061,6 +7087,7 @@ DA (type_spec) {
         if (!C (T_ID)) break;
         node_t tp_id; MN (T_ID, tp_id);
         if (n_type_params < 4) {
+          type_constraints[n_type_params] = parse_type_param_constraint (c2m_ctx);
           type_params[n_type_params++] = tp_id->u.s.s;
           /* Register as a temporary typedef so the class body can reference it */
           tpname_add (c2m_ctx, tp_id, curr_scope, TRUE);
@@ -7136,7 +7163,7 @@ DA (type_spec) {
                 /* Completing a forward declaration: reuse the slot, refresh
                    type-param names from this definition. */
                 for (int _i = 0; _i < 4; _i++)
-                  exist->type_params[_i] = type_params[_i];
+                  exist->type_params[_i] = type_params[_i], exist->constraints[_i] = type_constraints[_i];
                 exist->n_type_params = n_type_params;
                 generic_tmpl_preidx = exist_i;
               }
@@ -7145,7 +7172,8 @@ DA (type_spec) {
               pre.name        = op1->u.s.s;
               pre.class_node  = NULL; /* back-filled after body is parsed */
               pre.n_type_params = n_type_params;
-              for (int _i = 0; _i < 4; _i++) pre.type_params[_i] = type_params[_i];
+              for (int _i = 0; _i < 4; _i++)
+            pre.type_params[_i] = type_params[_i], pre.constraints[_i] = type_constraints[_i];
               VARR_PUSH (generic_tmpl_t, generic_templates, pre);
               generic_tmpl_preidx = VARR_LENGTH (generic_tmpl_t, generic_templates) - 1;
             }
@@ -7210,7 +7238,8 @@ DA (type_spec) {
           tmpl.name = op1->u.s.s;
           tmpl.class_node = NULL; /* incomplete until body definition */
           tmpl.n_type_params = n_type_params;
-          for (int _i = 0; _i < 4; _i++) tmpl.type_params[_i] = type_params[_i];
+          for (int _i = 0; _i < 4; _i++)
+            tmpl.type_params[_i] = type_params[_i], tmpl.constraints[_i] = type_constraints[_i];
           VARR_PUSH (generic_tmpl_t, generic_templates, tmpl);
         }
       }
@@ -7283,7 +7312,8 @@ DA (type_spec) {
             tmpl.name = op1->u.s.s;
             tmpl.class_node = r;
             tmpl.n_type_params = n_type_params;
-            for (int _i = 0; _i < 4; _i++) tmpl.type_params[_i] = type_params[_i];
+            for (int _i = 0; _i < 4; _i++)
+            tmpl.type_params[_i] = type_params[_i], tmpl.constraints[_i] = type_constraints[_i];
             VARR_PUSH (generic_tmpl_t, generic_templates, tmpl);
           } else {
             generic_tmpl_t *exist
@@ -7588,12 +7618,23 @@ D (direct_declarator) {
       pos_t g_pos = curr_token->pos;
       int n_tp = 0;
       const char *tps[4] = {NULL, NULL, NULL, NULL};
+      const char *tcons[4] = {NULL, NULL, NULL, NULL};
       M (T_CMP); /* consume '<' */
       int ok = 1;
       do {
         node_t tp_id;
         if (!MN (T_ID, tp_id)) { ok = 0; break; }
         if (n_tp < 4) {
+          /* `T : Base` -- a speculative parse: a ':' here can only be a
+             constraint (no expression continues `< id :`). */
+          if (C (':')) {
+            M (':');
+            if (C (T_ID)) {
+              node_t cn;
+              MN (T_ID, cn);
+              tcons[n_tp] = cn->u.s.s;
+            }
+          }
           tps[n_tp++] = tp_id->u.s.s;
           /* Register as a temporary typedef so the function signature and body
              can reference the type parameter by name. */
@@ -7610,10 +7651,10 @@ D (direct_declarator) {
           record_stop (c2m_ctx, g_mark, FALSE);
           /* Allocate a small carrier struct in reg-memory so it survives until
              transl_unit reads it.  Layout: { int n; const char *tps[4]; }. */
-          int *carrier = reg_malloc (c2m_ctx, sizeof (int) + 4 * sizeof (const char *));
+          int *carrier = reg_malloc (c2m_ctx, sizeof (int) + 8 * sizeof (const char *));
           carrier[0] = n_tp;
           const char **carr_tps = (const char **) (carrier + 1);
-          for (int i = 0; i < 4; i++) carr_tps[i] = tps[i];
+          for (int i = 0; i < 4; i++) carr_tps[i] = tps[i], carr_tps[4 + i] = tcons[i];
           res->attr = carrier;
           (void) g_pos;
         } else {
@@ -8649,6 +8690,136 @@ static node_t find_interface (c2m_ctx_t c2m_ctx, const char *name) {
     if (strcmp (VARR_GET (iface_t, interfaces, i).name, name) == 0)
       return VARR_GET (iface_t, interfaces, i).node;
   return NULL;
+}
+
+/* ───────────────────── Generic constraints (OOP 5d) ──────────────────────── */
+
+/* After a type parameter name: an optional `: Name`, where Name is a class
+   or an interface.  Returns the name or NULL. */
+static const char *parse_type_param_constraint (c2m_ctx_t c2m_ctx) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t cn;
+  if (!C (':')) return NULL;
+  M (':');
+  if (!C (T_ID)) {
+    error (c2m_ctx, curr_token->pos, "expected a class or interface name after ':'");
+    return NULL;
+  }
+  MN (T_ID, cn);
+  if (find_class_def_by_name (c2m_ctx, cn->u.s.s) == NULL && find_interface (c2m_ctx, cn->u.s.s) == NULL) {
+    error (c2m_ctx, POS (cn), "constraint %s is not a class or an interface", cn->u.s.s);
+    return NULL;
+  }
+  return cn->u.s.s;
+}
+
+/* Constraints of a generic function / method (parsed speculatively, so not
+   checked then): each must name a class or an interface; an unknown one is
+   dropped after the error. */
+static void check_constraint_names (c2m_ctx_t c2m_ctx, const char **cons, pos_t pos) {
+  for (int i = 0; i < 4; i++)
+    if (cons[i] != NULL && find_class_def_by_name (c2m_ctx, cons[i]) == NULL
+        && find_interface (c2m_ctx, cons[i]) == NULL) {
+      error (c2m_ctx, pos, "constraint %s is not a class or an interface", cons[i]);
+      cons[i] = NULL;
+    }
+}
+
+/* Does class C (or a base of it) have a method or property NAME? */
+static int class_has_member_named_p (c2m_ctx_t c2m_ctx, node_t c, const char *name) {
+  for (int depth = 0; c != NULL && depth < 64; c = class_base_of (c2m_ctx, c), depth++) {
+    node_t ml = TAG_MEMBER_LIST (c);
+    if (ml == NULL || ml->code != N_LIST) continue;
+    for (node_t m = NL_HEAD (ml->u.ops); m != NULL; m = NL_NEXT (m)) {
+      const char *fn = class_func_def_name (m);
+      if (fn == NULL && m->code == N_MEMBER) {
+        node_t d = NL_EL (m->u.ops, 1);
+        node_t id = d != NULL && d->code == N_DECL ? NL_HEAD (d->u.ops) : NULL;
+        fn = id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+      }
+      if (fn != NULL && strcmp (fn, name) == 0) return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/* Does type argument ARG (a parse-time type node: C, C*, int, ...) meet
+   constraint CONS?  A class constraint: ARG is that class or derives from
+   it.  An interface constraint: ARG is a class with every method the
+   interface names (by name -- the full structural check is the one Ref<I>
+   and `impl` do).  Either way one level of pointer is allowed.  On failure
+   *WHY gets the reason. */
+static int type_arg_meets_constraint_p (c2m_ctx_t c2m_ctx, node_t arg, const char *cons,
+                                        const char **why) {
+  node_t a = arg, cls = NULL, target, iface;
+  const char *nm = NULL;
+  if (a != NULL && a->code == N_POINTER) a = NL_HEAD (a->u.ops);
+  if (a != NULL && a->code == N_ID) nm = a->u.s.s;
+  else if (a != NULL && a->code == N_CLASS && TAG_ID (a) != NULL && TAG_ID (a)->code == N_ID)
+    nm = TAG_ID (a)->u.s.s;
+  if (nm != NULL) cls = find_class_def_by_name (c2m_ctx, nm);
+  if (cls == NULL) {
+    *why = "is not a class";
+    return FALSE;
+  }
+  if ((target = find_class_def_by_name (c2m_ctx, cons)) != NULL) {
+    for (int depth = 0; cls != NULL && depth < 64; cls = class_base_of (c2m_ctx, cls), depth++) {
+      node_t id = TAG_ID (cls);
+      if (cls == target || (id != NULL && id->code == N_ID && strcmp (id->u.s.s, cons) == 0))
+        return TRUE;
+    }
+    {
+      static char buf[300];
+      snprintf (buf, sizeof (buf), "does not derive from %s", cons);
+      *why = buf;
+    }
+    return FALSE;
+  }
+  if ((iface = find_interface (c2m_ctx, cons)) != NULL) {
+    node_t members = TAG_MEMBER_LIST (iface);
+    for (node_t m = members != NULL ? NL_HEAD (members->u.ops) : NULL; m != NULL; m = NL_NEXT (m)) {
+      node_t d, id;
+      if (m->code != N_MEMBER || (d = NL_EL (m->u.ops, 1)) == NULL || d->code != N_DECL) continue;
+      id = NL_HEAD (d->u.ops);
+      if (id == NULL || id->code != N_ID || class_has_member_named_p (c2m_ctx, cls, id->u.s.s))
+        continue;
+      {
+        static char buf[300];
+        const char *mn = id->u.s.s;
+        if (strncmp (mn, "__get_", 6) == 0 || strncmp (mn, "__set_", 6) == 0)
+          snprintf (buf, sizeof (buf), "has no property %s with %s (needed by %s)", mn + 6,
+                    mn[2] == 'g' ? "get" : "set", cons);
+        else
+          snprintf (buf, sizeof (buf), "has no method %s (needed by %s)", mn, cons);
+        *why = buf;
+      }
+      return FALSE;
+    }
+    return TRUE;
+  }
+  return TRUE; /* unknown constraint: already reported at the declaration */
+}
+
+/* Check the type arguments of an instantiation of generic KIND NAME against
+   its constraints; one error per unmet constraint, at the use. */
+static int type_args_meet_constraints_p (c2m_ctx_t c2m_ctx, const char *kind, const char *name,
+                                         int n, const char *const *tps,
+                                         const char *const *cons, node_t *args, pos_t pos) {
+  int ok = TRUE;
+  for (int i = 0; i < n && i < 4; i++) {
+    const char *why = NULL;
+    char sig[400];
+    size_t len = 0;
+    if (cons[i] == NULL || args[i] == NULL) continue;
+    if (type_arg_meets_constraint_p (c2m_ctx, args[i], cons[i], &why)) continue;
+    for (int j = 0; j < n && j < 4 && len < sizeof (sig); j++)
+      len += snprintf (sig + len, sizeof (sig) - len, "%s%s%s%s", j == 0 ? "" : ", ", tps[j],
+                       cons[j] != NULL ? " : " : "", cons[j] != NULL ? cons[j] : "");
+    error (c2m_ctx, pos, "%s %s<%s>: %s %s", kind, name, sig,
+           type_arg_reflection_name (c2m_ctx, args[i], FALSE), why);
+    ok = FALSE;
+  }
+  return ok;
 }
 
 /* ───────────────────── Any<I> erased-handle synthesis (Phase 2) ──────────── */
@@ -10106,11 +10277,12 @@ D (transl_unit) {
          is an ordinary function. */
       int fn_n_tp = 0;
       const char *fn_tps[4] = {NULL, NULL, NULL, NULL};
+      const char *fn_cons[4] = {NULL, NULL, NULL, NULL};
       if (d->attr != NULL) {
         int *carrier = (int *) d->attr;
         fn_n_tp = carrier[0];
         const char **carr_tps = (const char **) (carrier + 1);
-        for (int i = 0; i < 4; i++) fn_tps[i] = carr_tps[i];
+        for (int i = 0; i < 4; i++) fn_tps[i] = carr_tps[i], fn_cons[i] = carr_tps[4 + i];
         d->attr = NULL; /* clear the carrier before check sets the real attr */
       }
       dl = new_node (c2m_ctx, N_LIST);
@@ -10180,7 +10352,8 @@ D (transl_unit) {
           tmpl.name = fn_name;
           tmpl.func_node = r;
           tmpl.n_type_params = fn_n_tp;
-          for (int i = 0; i < 4; i++) tmpl.type_params[i] = fn_tps[i];
+          for (int i = 0; i < 4; i++) tmpl.type_params[i] = fn_tps[i], tmpl.constraints[i] = fn_cons[i];
+          check_constraint_names (c2m_ctx, tmpl.constraints, POS (fn_id));
           VARR_PUSH (generic_fn_tmpl_t, generic_fn_templates, tmpl);
           r->attr = (void *)((intptr_t)-1); /* sentinel: template, not a real function */
         }
@@ -10319,6 +10492,7 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   parse_ctx->curr_member_vkind = 0;
   parse_ctx->last_member_prop_p = FALSE;
   VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
+  VARR_CREATE (cstr_t, parse_ctx->failed_specs, alloc, 4);
   VARR_CREATE (node_t, parse_ctx->ctor_init_classes, alloc, 16);
   parse_ctx->curr_class_base = NULL;
   parse_ctx->catch_depth = 0;
@@ -10566,6 +10740,9 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->class_bases != NULL) VARR_DESTROY (node_t, parse_ctx->class_bases);
     if (parse_ctx->class_vslots != NULL) VARR_DESTROY (node_t, parse_ctx->class_vslots);
     if (parse_ctx->curr_vmeths != NULL) VARR_DESTROY (node_t, parse_ctx->curr_vmeths);
+    if (parse_ctx->prop_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->prop_names);
+    if (parse_ctx->failed_specs != NULL) VARR_DESTROY (cstr_t, parse_ctx->failed_specs);
+    if (parse_ctx->ctor_init_classes != NULL) VARR_DESTROY (node_t, parse_ctx->ctor_init_classes);
     if (generic_crossrefs != NULL)
       VARR_DESTROY (generic_crossref_t, generic_crossrefs);
     if (generic_deferred_specs != NULL)

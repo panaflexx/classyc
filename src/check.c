@@ -2445,7 +2445,12 @@ static struct decl_spec check_decl_spec (c2m_ctx_t c2m_ctx, node_t r, node_t dec
         def = find_def (c2m_ctx, S_TAG, n, skip_struct_scopes (curr_scope), NULL);
       }
       if (def == NULL) {
-        error (c2m_ctx, POS (n), "unknown type %s", n->u.s.s);
+        int failed_spec_p = FALSE;
+        for (size_t fi = 0; fi < VARR_LENGTH (cstr_t, c2m_ctx->parse_ctx->failed_specs); fi++)
+          if (strcmp (VARR_GET (cstr_t, c2m_ctx->parse_ctx->failed_specs, fi), n->u.s.s) == 0)
+            failed_spec_p = TRUE;
+        if (!failed_spec_p) /* else: a constraint error was reported at the use */
+          error (c2m_ctx, POS (n), "unknown type %s", n->u.s.s);
         init_type (type);
         type->mode = TM_BASIC;
         type->u.basic_type = TP_INT;
@@ -6982,13 +6987,22 @@ static node_t build_seq_type_arg (c2m_ctx_t c2m_ctx, struct type *el, pos_t pos)
   int ptr_depth = 0;
   node_t base = NULL;
 
-  /* Peel pointer levels, but keep String intact (it is a basic type). */
-  while (el != NULL && el->mode == TM_PTR && el->u.ptr_type != NULL && !string_type_p (el)) {
+  /* Peel pointer levels.  (string_type_p is true for every pointer, so it
+     must not decide this: a Dog* argument used to come back as String.) */
+  int char_ptr_p = 0;
+  while (el != NULL && el->mode == TM_PTR && el->u.ptr_type != NULL) {
+    struct type *pt = el->u.ptr_type;
+    if (pt->mode == TM_BASIC
+        && (pt->u.basic_type == TP_CHAR || pt->u.basic_type == TP_SCHAR
+            || pt->u.basic_type == TP_UCHAR)) {
+      char_ptr_p = 1; /* char* (a string literal): String */
+      break;
+    }
     ptr_depth++;
-    el = el->u.ptr_type;
+    el = pt;
   }
   if (el == NULL) return NULL;
-  if (string_type_p (el)) {
+  if (char_ptr_p || builtin_string_type_p (el)) {
     base = new_pos_node (c2m_ctx, N_STRING, pos);
   } else if (el->mode == TM_BASIC) {
     switch (el->u.basic_type) {
@@ -7016,6 +7030,47 @@ static node_t build_seq_type_arg (c2m_ctx_t c2m_ctx, struct type *el, pos_t pos)
   if (base == NULL) return NULL;
   for (int i = 0; i < ptr_depth; i++) base = new_pos_node1 (c2m_ctx, N_POINTER, pos, base);
   return base;
+}
+
+/* Bind the type parameters TPS of generic template FUNC_NODE from the call
+   arguments ARG_LIST (already checked) wherever a parameter is declared as a
+   bare `U x` or `U *x`; OUT[i] stays as it is for a parameter not found that
+   way (or already set).  Used for generic methods (OOP 5d). */
+static void infer_bare_type_params (c2m_ctx_t c2m_ctx, node_t func_node, int n_tp,
+                                    const char *const *tps, node_t arg_list, node_t *out,
+                                    pos_t pos) {
+  node_t tdecl = FUNC_DEF_DECL (func_node), dl = DECL_LIST (tdecl), tfunc;
+  tfunc = dl != NULL ? NL_HEAD (dl->u.ops) : NULL;
+  while (tfunc != NULL && tfunc->code != N_FUNC) tfunc = NL_NEXT (tfunc);
+  if (tfunc == NULL) return;
+  node_t tp = NL_HEAD (NL_HEAD (tfunc->u.ops)->u.ops), ca = NL_HEAD (arg_list->u.ops);
+  for (; tp != NULL && ca != NULL; tp = NL_NEXT (tp), ca = NL_NEXT (ca)) {
+    node_t specs, tdeclr, only;
+    struct expr *ae = ca->attr;
+    struct type *bind_t;
+    int pi = -1, bad = 0;
+    if ((tp->code != N_SPEC_DECL && tp->code != N_TYPE) || ae == NULL || ae->type == NULL)
+      continue;
+    specs = NL_HEAD (tp->u.ops);
+    tdeclr = NL_EL (tp->u.ops, 1);
+    if (specs != NULL && specs->code == N_SHARE) specs = NL_HEAD (specs->u.ops);
+    if (specs == NULL || specs->code != N_LIST) continue;
+    only = NL_HEAD (specs->u.ops);
+    if (only == NULL || only->code != N_ID || NL_NEXT (only) != NULL) continue;
+    for (int i = 0; i < n_tp; i++)
+      if (tps[i] != NULL && strcmp (only->u.s.s, tps[i]) == 0) pi = i;
+    if (pi < 0 || out[pi] != NULL) continue;
+    bind_t = ae->type;
+    if (tdeclr != NULL && tdeclr->code == N_DECL && DECL_LIST (tdeclr) != NULL)
+      for (node_t d = NL_HEAD (DECL_LIST (tdeclr)->u.ops); d != NULL && !bad; d = NL_NEXT (d)) {
+        if (d->code == N_FUNC) bad = 1; /* a function pointer: not a bare U */
+        else if (d->code != N_POINTER) continue;
+        else if (bind_t->mode == TM_PTR) bind_t = bind_t->u.ptr_type;
+        else if (bind_t->mode == TM_ARR) bind_t = bind_t->u.arr_type->el_type;
+        else bad = 1;
+      }
+    if (!bad) out[pi] = build_seq_type_arg (c2m_ctx, bind_t, pos);
+  }
 }
 
 /* Locate the array-view constructor of a (specialized) List class: the unique
@@ -12487,7 +12542,20 @@ if (base != NULL && base->code == N_ID) {
                    pointers (handled above). */
                 if (has_func_decl) continue;
                 if (inferred[pi] != NULL) continue;
-                node_t targ = build_seq_type_arg (c2m_ctx, ae->type, POS (op1));
+                /* `T *x`: T is the argument type minus the declarator's
+                   pointer levels. */
+                struct type *bind_t = ae->type;
+                if (tdeclr != NULL && tdeclr->code == N_DECL && DECL_LIST (tdeclr) != NULL) {
+                  int bad = 0;
+                  for (node_t d = NL_HEAD (DECL_LIST (tdeclr)->u.ops); d != NULL; d = NL_NEXT (d)) {
+                    if (d->code != N_POINTER) continue;
+                    if (bind_t != NULL && bind_t->mode == TM_PTR) bind_t = bind_t->u.ptr_type;
+                    else if (bind_t != NULL && bind_t->mode == TM_ARR) bind_t = bind_t->u.arr_type->el_type;
+                    else { bad = 1; break; }
+                  }
+                  if (bad) continue;
+                }
+                node_t targ = build_seq_type_arg (c2m_ctx, bind_t, POS (op1));
                 if (targ == NULL) continue;
                 inferred[pi] = targ;
                 if (pi + 1 > n_inferred) n_inferred = pi + 1;
@@ -12510,6 +12578,17 @@ if (base != NULL && base->code == N_ID) {
             size_t pend_mark = VARR_LENGTH (node_t, pending_lambdas);
             node_t spec_id = get_or_create_generic_fn_specialization (
               c2m_ctx, op1->u.s.s, n_inferred, inferred, POS (op1));
+            if (spec_id == NULL) {
+              /* A constraint error (reported): the call becomes 0, rather
+                 than an implicit declaration of the template's name. */
+              node_t zero = new_i_node (c2m_ctx, 0, POS (r));
+              DLIST_LINK (node_t) saved_link = r->op_link;
+              check (c2m_ctx, zero, NULL);
+              *r = *zero;
+              r->op_link = saved_link;
+              e = r->attr;
+              break;
+            }
             materialize_pending_specs (c2m_ctx, pend_mark);
             if (spec_id != NULL && spec_id->code == N_ID) {
               /* Rewrite the callee N_ID in place so the normal call-resolution
@@ -13011,18 +13090,17 @@ if (base != NULL && base->code == N_ID) {
 		                            && ft->u.ptr_type->mode == TM_FUNC) {
 		                          struct type *rt = ft->u.ptr_type->u.func_type->ret_type;
 		                          node_t ta = build_seq_type_arg (c2m_ctx, rt, POS (r));
-		                          if (ta != NULL) margs[n_margs++] = ta;
-		                          else infer_ok = 0;
-		                        } else {
-		                          infer_ok = 0;
+		                          if (ta != NULL) margs[0] = ta;
 		                        }
-		                      } else {
-		                        infer_ok = 0;
 		                      }
+		                      /* Else from parameters declared `U x` / `U *x`. */
+		                      infer_bare_type_params (c2m_ctx, mt->func_node, mt->n_type_params,
+		                                              mt->type_params, arg_list, margs, POS (r));
+		                      if (margs[0] == NULL) infer_ok = 0;
 		                      /* Pad remaining method type params with int fallback. */
-		                      while (n_margs < mt->n_type_params)
-		                        margs[n_margs++]
-		                          = new_pos_node (c2m_ctx, N_INT, POS (r));
+		                      for (n_margs = 0; n_margs < mt->n_type_params; n_margs++)
+		                        if (margs[n_margs] == NULL)
+		                          margs[n_margs] = new_pos_node (c2m_ctx, N_INT, POS (r));
 		                    }
 		                    if (n_margs < mt->n_type_params) {
 		                      error (c2m_ctx, POS (r),
@@ -13041,10 +13119,12 @@ if (base != NULL && base->code == N_ID) {
 		                    {
 		                                      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
 		                                      size_t pend_mark = VARR_LENGTH (node_t, pending_lambdas);
+		                                      unsigned gm_errs = n_errors;
 		                                      node_t spec_id = get_or_create_generic_method_specialization (
 		                        c2m_ctx, base, cn, gsp->n_args, gsp->args, mt, n_margs, margs,
 		                        POS (r));
 		                      materialize_pending_specs (c2m_ctx, pend_mark);
+		                      if (spec_id == NULL && n_errors != gm_errs) break; /* a constraint error */
 		                      if (spec_id == NULL || spec_id->code != N_ID) {
 		                        error (c2m_ctx, POS (r),
 		                               "failed to specialize generic method '%s'",

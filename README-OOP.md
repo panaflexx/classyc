@@ -285,7 +285,10 @@ Cage<Rock> c;    // error at the use: Rock does not derive from Animal
 
 A constraint (a base class or an interface) is checked where the generic
 is instantiated, so a wrong type argument gets one error at the use
-instead of errors inside the expanded body.
+instead of errors inside the expanded body. `Cage<Dog*>` and `Cage<Dog>`
+both meet `T : Animal`. The body is still checked per instantiation (it
+is monomorphized), so a constraint documents and enforces the contract
+but doesn't limit what the body may call.
 
 ### Diagnostics
 
@@ -544,7 +547,18 @@ Each stage stands on its own and leaves existing programs working.
         `sketch/oop-5b-properties-errors.cy` (11 errors),
         `cy-validate/val-068-properties.cy`, `cy-bench/bench-oop-properties.cy`.
   - [ ] **5c. `[[reflect]]` method tables and `Invoke`.**
-  - [ ] **5d. Generic constraints.** `<T : Base>` (see above).
+  - [x] **5d. Generic constraints.** `<T : Base>` / `<T : I>` on generic
+        classes, functions and methods (see above). Checked when the
+        generic is instantiated, from the type argument nodes: a class
+        constraint walks the base chain, an interface constraint checks
+        that each of its methods / properties exists by name (one level of
+        pointer allowed either way). A failure is one error at the use and
+        nothing is expanded. Fixed on the way: generic function inference
+        turned every pointer argument into `String` (a `Dog*` gave
+        `T = String`) and ignored `T *x` parameters; generic methods only
+        inferred from a function-pointer argument. Tests:
+        `sketch/oop-5d-constraints.cy`, `sketch/oop-5d-constraints-errors.cy`
+        (9 errors), `cy-validate/val-070-generic-constraints.cy`.
 
 ---
 
