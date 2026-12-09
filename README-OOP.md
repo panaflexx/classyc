@@ -618,9 +618,18 @@ Each stage stands on its own and leaves existing programs working.
         so it stays copyable. Tests: `sketch/oop-values.cy` (heap flat over
         100,000 rounds), `sketch/oop-values-errors.cy` (5 errors),
         `cy-validate/val-073-value-semantics.cy`.
-  - [ ] **6b. Last-use moves.** midopt turns a copy whose source is never
-        used again into a move (drop flags where the last use is
-        conditional), and `x` after `move x` becomes an error.
+  - [x] **6b. Last-use moves.** A pass right after check
+        (`src/values.c`) walks each function over its class-value locals
+        and by-value parameters: a forward "maybe moved" analysis reports
+        a read after `move x` (also a `move` that runs again on a loop's
+        next pass), and a backward liveness analysis marks each
+        `__copy (x)` whose x is dead afterwards and appears once in the
+        statement, so gen moves the bytes instead. Loops iterate whole
+        passes to a fixpoint. Everything moved out of gets a drop flag in
+        gen (cleared by the move, set again by assignment) that guards its
+        scope-exit destroy. Functions with goto / labels / try, and
+        templates, are left alone. Tests: `sketch/oop-moves-errors.cy`
+        (5 errors), `cy-validate/val-074-last-use-moves.cy`.
   - [ ] **6c. `-Wcopy`.** Report the deep copies that remain.
 
 ---

@@ -4566,6 +4566,49 @@ static void gen_value_destroy (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type *t)
   gen_class_string_members_drop (c2m_ctx, addr, t);
 }
 
+/* Drop flags (OOP 6b): a class value something moves out of (decl->moved_p,
+   set by values.c) gets a register that is 1 while it holds a value. */
+static decl_t gen_value_decl (node_t n) {
+  struct expr *e;
+  while (n != NULL && n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+  if (n == NULL || n->code != N_ID || (e = n->attr) == NULL || e->u.lvalue_node == NULL
+      || e->u.lvalue_node->code != N_SPEC_DECL)
+    return NULL;
+  return e->u.lvalue_node->attr;
+}
+
+static void gen_drop_flag_set (c2m_ctx_t c2m_ctx, decl_t d, int v) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  if (d != NULL && d->drop_flag != 0)
+    emit2 (c2m_ctx, MIR_MOV, MIR_new_reg_op (ctx, d->drop_flag), MIR_new_int_op (ctx, v));
+}
+
+/* D now holds a value: give it a drop flag if anything moves out of it. */
+static void gen_drop_flag_init (c2m_ctx_t c2m_ctx, decl_t d) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  if (d == NULL || !d->moved_p) return;
+  if (d->drop_flag == 0) {
+    op_t f = get_new_temp (c2m_ctx, MIR_T_I64);
+    d->drop_flag = f.mir_op.u.reg;
+    MIR_prepend_insn (ctx, curr_func, MIR_new_insn (ctx, MIR_MOV, f.mir_op, MIR_new_int_op (ctx, 0)));
+  }
+  gen_drop_flag_set (c2m_ctx, d, 1);
+}
+
+/* Destroy the value of D at ADDR, if its drop flag says it holds one. */
+static void gen_value_destroy_flagged (c2m_ctx_t c2m_ctx, decl_t d, MIR_op_t addr, struct type *t) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_label_t skip = NULL;
+  if (d != NULL && d->drop_flag != 0) {
+    skip = MIR_new_label (ctx);
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, skip), MIR_new_reg_op (ctx, d->drop_flag));
+  }
+  gen_value_destroy (c2m_ctx, addr, t);
+  if (skip != NULL) MIR_append_insn (ctx, curr_func, skip);
+}
+
 /* The class value of type T at ADDR is a byte copy of another one: give it
    its own Strings, Func environments and class fields (deep copy). */
 static void gen_value_copy_fields (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type *t) {
@@ -7377,7 +7420,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       if (((struct expr *) r->attr)->destroy_old_p) {
         /* Class value assignment (gotcha 10): the right side is already an
            owned value (a copy, a move, a call result); destroy the old one. */
-        gen_value_destroy (c2m_ctx, mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
+        decl_t ld = gen_value_decl (NL_HEAD (r->u.ops));
+        gen_value_destroy_flagged (c2m_ctx, ld, mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
+        block_move (c2m_ctx, var, val, size);
+        gen_drop_flag_set (c2m_ctx, ld, 1);
+        break;
       } else if (class_is_move_only_collection_p (c2m_ctx, at)
           && NL_EL (r->u.ops, 1) != NULL
           && (NL_EL (r->u.ops, 1)->code == N_MOVE
@@ -8434,7 +8481,16 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         gen_frame_temp (c2m_ctx, addr, sz);
         res = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, addr.mir_op.u.reg, 0, 1));
         if (sz > 0) block_move (c2m_ctx, res, src, sz);
-        gen_value_copy_fields (c2m_ctx, addr.mir_op, call_expr->type);
+        if (call_expr->last_use_p) {
+          /* x is never read again (values.c): take its value instead of
+             copying, and clear its drop flag. */
+          decl_t sd = gen_value_decl (carg);
+          if (sd != NULL && sd->drop_flag != 0) gen_drop_flag_set (c2m_ctx, sd, 0);
+          else if (src.mir_op.mode == MIR_OP_MEM && sz > 0)
+            gen_memset (c2m_ctx, 0, mem_to_address (c2m_ctx, src, TRUE).mir_op.u.reg, sz);
+        } else {
+          gen_value_copy_fields (c2m_ctx, addr.mir_op, call_expr->type);
+        }
         break;
       }
       if (func->u.s.s[2] == 'a') {
@@ -8446,7 +8502,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       if (class_value_destroy_p (c2m_ctx, ct, 0)) {
         op_t lv = gen (c2m_ctx, carg, NULL, NULL, FALSE, NULL, NULL);
-        gen_value_destroy (c2m_ctx, mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
+        gen_value_destroy_flagged (c2m_ctx, gen_value_decl (carg),
+                                   mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
         break;
       }
     }
@@ -9900,8 +9957,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
            for an array), after the initializer ran -- LIFO with the other
            defers, and also unwound on return / break / continue. */
         gen_value_temps_flush (c2m_ctx, decl_tmark);
-        if (decl->dtor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p)
+        if (decl->dtor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p) {
+          gen_drop_flag_init (c2m_ctx, decl);
           VARR_PUSH (node_t, defer_stmts, decl->dtor_call);
+        }
         /* Managed-ownership (`owned`/`move`) and -fauto-release: register the
            synthesized scope-exit release for this binding.  Done here — after
            the whole initializer if/else chain — so it fires for BOTH
@@ -10331,7 +10390,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           decl_t pd = pn->code == N_SPEC_DECL ? pn->attr : NULL;
           if (pd == NULL || !pd->param_copy_p) continue;
           if (pd->ctor_call != NULL) gen (c2m_ctx, pd->ctor_call, NULL, NULL, FALSE, NULL, NULL);
-          if (pd->dtor_call != NULL) VARR_PUSH (node_t, defer_stmts, pd->dtor_call);
+          if (pd->dtor_call != NULL) {
+            gen_drop_flag_init (c2m_ctx, pd);
+            VARR_PUSH (node_t, defer_stmts, pd->dtor_call);
+          }
         }
     }
     gen (c2m_ctx, NL_EL (r->u.ops, 1), NULL, NULL, FALSE, NULL, NULL);
@@ -11614,6 +11676,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           op_t saddr = mem_to_address (c2m_ctx, src_lv, TRUE);
           gen_memset (c2m_ctx, 0, saddr.mir_op.u.reg, csize);
         }
+        gen_drop_flag_set (c2m_ctx, gen_value_decl (inner), 0);
       }
       break;
     }

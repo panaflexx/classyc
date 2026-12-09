@@ -1423,6 +1423,10 @@ static int top_level_getc (c2m_ctx_t c2m_ctx) { return c_getc (c_getc_data); }
    See src/midopt.c and GEN-OPT.md Phases A/B. */
 #include "midopt.c"
 
+/* Class value flow (OOP 6b): use-after-move errors, last-use moves, drop
+   flags.  Runs right after check.  See src/values.c. */
+#include "values.c"
+
 int c2mir_compile (MIR_context_t ctx, struct c2mir_options *ops, int (*getc_func) (void *),
                    void *getc_data, const char *source_name, FILE *output_file) {
   struct c2m_ctx *c2m_ctx = *c2m_ctx_loc (ctx);
@@ -1467,6 +1471,7 @@ int c2mir_compile (MIR_context_t ctx, struct c2mir_options *ops, int (*getc_func
     if (!c2m_options->syntax_only_p) {
       n_error_before = n_errors;
       do_context (c2m_ctx, r);
+      if (n_errors == n_error_before) values_run (c2m_ctx, r);
       t_check = stage_time (&prev_time);
       if (c2m_options->debug_p) {
           symbol_dump(c2m_ctx, stderr); /* -d: dump all symbols */

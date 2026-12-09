@@ -759,10 +759,10 @@ struct expr {
   unsigned int elide_div_ovf_p : 1;
   /* Class values (gotcha 10).  temp_destroy_p: this call's class result is a
      temporary nobody keeps -- destroyed at the end of the full expression.
-     deep_copy_p (N_ASSIGN / N_RETURN): the class value comes from an lvalue,
-     so the target's owned fields are deep-copied.  destroy_old_p (N_ASSIGN):
+     last_use_p (a `__copy (x)` call): x is never used again, so values.c
+     made this copy a move.  destroy_old_p (N_ASSIGN):
      destroy the target's old value first (a variable or field target). */
-  unsigned int temp_destroy_p : 1, deep_copy_p : 1, destroy_old_p : 1;
+  unsigned int temp_destroy_p : 1, last_use_p : 1, destroy_old_p : 1;
   union {
     node_t lvalue_node;       /* for id, str, field, deref field, ind, deref, compound literal */
     node_t label_addr_target; /* for label address */
@@ -890,6 +890,13 @@ struct decl {
      (it owns some); param_copy_p -- the function changes it, so it gets its
      own copy on entry (ctor_call) and destroys it at exit (dtor_call). */
   unsigned param_value_p : 1, borrowed_p : 1, param_copy_p : 1;
+  /* moved_p: something moves out of this class value (`move x`, or a copy
+     values.c turned into a move), so gen gives it a drop flag (drop_flag,
+     0 = none): its scope-exit destroy runs only if it still holds a value.
+     value_idx: values.c's index for it while analyzing a function (+1). */
+  unsigned moved_p : 1;
+  MIR_reg_t drop_flag;
+  int value_idx;
   /* Auto-synthesized `free(p)` (or release-fn) N_CALL deferred at scope exit.
      Populated by src/ownership.c when -fauto-release proves the binding leaks
      on every reachable function exit. NULL otherwise.  Registered alongside
@@ -8661,7 +8668,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       decl->bit_offset = -1;
       decl->param_args_start = decl->param_args_num = 0;
       decl->ctor_call = decl->dtor_call = NULL;
-      decl->param_value_p = decl->borrowed_p = decl->param_copy_p = FALSE;
+      decl->param_value_p = decl->borrowed_p = decl->param_copy_p = decl->moved_p = FALSE;
+      decl->drop_flag = 0;
+      decl->value_idx = 0;
       decl->auto_release_call = NULL;
       decl->auto_defer_p = FALSE;
       decl->unowned_p = FALSE;
@@ -9255,7 +9264,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->elide_div0_p = FALSE;
       e->elide_shift_p = FALSE;
       e->elide_div_ovf_p = FALSE;
-      e->temp_destroy_p = e->deep_copy_p = e->destroy_old_p = FALSE;
+      e->temp_destroy_p = e->last_use_p = e->destroy_old_p = FALSE;
       e->bind_p = e->lenient_p = FALSE;
       e->own_deref_class = DEREF_GUARD_DEFAULT;
       e->mut_sub_p = 0;

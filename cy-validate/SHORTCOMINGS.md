@@ -233,9 +233,14 @@ Class values are values now (see "Copying class values" in README.md), but
 a few places still don't clean up:
 - A call result used in an `if` / `while` / `for` condition
   (`if (make ().Age > 3)`) leaks what it owns. Put it in a local first.
-- A moved-from value still runs its destructor at scope exit, on zeroed
-  fields (`Handle b = move a;` runs `~Handle` for `a` too). Write
-  destructors that do nothing for a zeroed object.
+- `move` out of a field or through a pointer (`move obj.Port`) zeroes
+  it, and its destructor still runs on the zeroed fields later. (A local
+  that was moved from is skipped.) Write destructors that do nothing for
+  a zeroed object.
+- In a function with `goto`, a label or `try`, or in a template, copies
+  are never turned into moves and use after `move` isn't reported.
+- `c ? move a : b` with a class value is rejected ("incompatible types
+  in true and false parts"). Use an `if`.
 - A store through a pointer or an index (`*p = v;`, `arr[i] = v;`) copies
   `v` but doesn't destroy the value that was there.
 - Neither runs across a `throw`, as with the RAII destructors in gotcha 9.
@@ -248,6 +253,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A moved-from local still ran its destructor, and every copy was
+  deep.** `Handle b = move a;` ran `~Handle` for `a` on zeroed fields;
+  `P b = a;` copied `a`'s Strings even when `a` was never used again.
+  Now a moved-from local is skipped (drop flag), a copy from a dead local
+  is a move, and using a value after `move` is an error.
+  `val-074-last-use-moves.cy`, `sketch/oop-moves-errors.cy`.
 - **Copying a class value shared its Strings, and stack values leaked.**
   `P b = a;` copied bytes, so `a` and `b` shared String buffers (changing
   one through a field reassignment freed the other's); a class value on the

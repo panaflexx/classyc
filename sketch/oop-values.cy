@@ -3,7 +3,7 @@
  *   Copy:     P b = a;  b = a;            b gets its own Strings (deep copy)
  *   Destroy:  at scope exit a class value runs its destructor, then frees its
  *             String fields, then destroys its by-value class fields
- *   Move:     returning a local moves it; `move a` empties a
+ *   Move:     returning a local moves it; `move a` hands a's value over
  *   Borrow:   passing by value doesn't copy; a callee that changes its
  *             parameter gets its own copy
  *   Temps:    a class value nobody keeps is destroyed at the end of the
@@ -67,7 +67,7 @@ int main() {
     m.Name = "other";
     check(strcmp(keep.Name, "person7") == 0, "stored parameter is a copy");
     Person mv = move m;
-    check(strcmp(mv.Name, "other") == 0 && m.Name == 0, "move empties the source");
+    check(strcmp(mv.Name, "other") == 0, "move hands the value over");
 
     /* temporaries */
     check(strcmp(make(3).Name, "person3") == 0, "temporary's field");

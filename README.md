@@ -482,7 +482,10 @@ b.Name = "bob";        // a.Name is still "ann"
    result moves into the variable it initializes. A by-value parameter
    borrows the caller's value; a function that changes the parameter
    (or calls a method on it) gets its own copy first. A move-only
-   parameter belongs to the function, which destroys it.
+   parameter belongs to the function, which destroys it. A copy from a
+   local that is never read again is a move too, so `P b = a;` as `a`'s
+   last use costs nothing. After `move a`, using `a` is an error until
+   it is assigned again.
 4. **Everything is destroyed at the end of its scope**: the destructor,
    then `String` / `Func` / `Event` fields, then by-value class fields.
    A call result nobody keeps (`make ().Name`, `f (make ())`) is
@@ -865,7 +868,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (75 programs):
+**[`cy-validate/`](cy-validate/)** (76 programs):
 
 ```bash
 sh cy-validate/run-validate.sh
