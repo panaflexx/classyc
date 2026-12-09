@@ -1,15 +1,39 @@
 #!/bin/sh
-# cy-bench/run-bench.sh — run the Phase H benchmark suite.
-# Usage: sh cy-bench/run-bench.sh [path-to-classyc]
+# cy-bench/run-bench.sh — run the benchmark suite.
+# Usage: sh cy-bench/run-bench.sh [path-to-classyc] [core|oop|all]
+#
+#   core  Phase H: List pipeline, Map probes
+#   oop   OOP features: dispatch (with and without -fno-devirt), Func and
+#         closures, Events, String ownership, exceptions
+#   all   both (default)
 #
 # Prints per-phase timings.  For A/B comparisons of header/compiler changes,
 # interleave runs (see GEN-OPT-FINDINGS.md "Phase H") — absolute numbers are
-# load-sensitive; ratios from interleaved runs are not.
+# load-sensitive; ratios from interleaved runs are not.  The String and
+# exception rows mostly time the runtime linked into classyc itself, so build
+# classyc optimized (CMAKE_BUILD_TYPE=RelWithDebInfo or Release) first.
 
 CLASSYC=${1:-./bin/classyc}
+WHICH=${2:-all}
 set -e
 
-for b in cy-bench/bench-list-pipeline.cy cy-bench/bench-map-probes.cy; do
-    echo "########## $b"
-    "$CLASSYC" -I include "$b" -eg
-done
+run() {
+    echo "########## $*"
+    "$CLASSYC" -I include -O2 "$@" -eg
+}
+
+if [ "$WHICH" = core ] || [ "$WHICH" = all ]; then
+    for b in cy-bench/bench-list-pipeline.cy cy-bench/bench-map-probes.cy; do
+        echo "########## $b"
+        "$CLASSYC" -I include "$b" -eg
+    done
+fi
+
+if [ "$WHICH" = oop ] || [ "$WHICH" = all ]; then
+    run cy-bench/bench-oop-dispatch.cy
+    run -fno-devirt cy-bench/bench-oop-dispatch.cy
+    run cy-bench/bench-oop-funcs.cy
+    run cy-bench/bench-oop-events.cy
+    run cy-bench/bench-oop-strings.cy
+    run cy-bench/bench-oop-exceptions.cy
+fi
