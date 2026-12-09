@@ -12655,10 +12655,18 @@ if (base != NULL && base->code == N_ID) {
              && n->code != N_SPEC_DECL;
              n_spec_index--)
           ;
-        if (n_spec_index < (int) VARR_LENGTH (node_t, context_stack) - 1
-            && (n_spec_index < 0
-                || !get_compound_literal (VARR_GET (node_t, context_stack, n_spec_index + 1), &addr_p)
-                || addr_p))
+        /* A declaration whose initializer is this literal checks its list
+           (check_initializer unwraps it), so it is skipped here.  Anything
+           else checks it now: no declaration was found (the search stopped
+           at a statement's NULL context: `t = (S) { .zz = 1 };`), the literal
+           is nested in the initializer or its address is taken, or it is a
+           class value that owns something -- then it is copied (`__copy`,
+           gotcha 10) and the declaration never sees it. */
+        if (n_spec_index < 0 || VARR_GET (node_t, context_stack, n_spec_index) == NULL
+            || (class_value_type_p (t1) && class_value_owns_p (c2m_ctx, t1, 0))
+            || (n_spec_index < (int) VARR_LENGTH (node_t, context_stack) - 1
+                && (!get_compound_literal (VARR_GET (node_t, context_stack, n_spec_index + 1), &addr_p)
+                    || addr_p)))
           check_initializer (c2m_ctx, NULL, &t1, list,
                              curr_scope == top_scope || decl->decl_spec.static_p
                                || decl->decl_spec.thread_local_p,
