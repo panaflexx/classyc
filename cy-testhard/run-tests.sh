@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-tests.sh — run all 100 test cases in cy-testhard directory
+# run-tests.sh — run all test cases in cy-testhard directory
 #
 # Usage:  sh cy-testhard/run-tests.sh [path/to/classyc]
 
@@ -42,8 +42,8 @@ run_test() {
 
 # ── tests ───────────────────────────────────────────────────────────
 
-# Generate and run all test cases (0-134)
-for i in $(seq -f "%03g" 0 134); do
+# Generate and run all test cases (0-185)
+for i in $(seq -f "%03g" 0 185); do
     file="cy-$i.cy"
 
     if [ -f "$DIR/$file" ]; then
