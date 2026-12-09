@@ -63,6 +63,23 @@ int main() {
     auto un = a->Union(b);
     check(un.Count() == 6,       "Union cardinality");
 
+    /* Remove under churn: swap-remove must repoint the moved element's
+       slot, not the tombstone it collides with (a removed key used to
+       survive and then be added twice: 172 instead of 171 here) */
+    auto churn = Set<String>();
+    for (int i = 0; i < 5000; i++) {
+        String k = f"k{i % 257}";
+        churn.Add(k);
+        if (i % 3 == 0) churn.Remove(k);
+    }
+    int listed = 0;
+    for (auto k in churn) listed++;
+    check(churn.Count() == 171 && listed == 171 && !churn.Contains("k106"),
+          "Remove under churn keeps the table consistent");
+    auto ints = Set<int>();
+    for (int i = 0; i < 100000; i++) { ints.Add(i); ints.Remove(i); }
+    check(ints.Count() == 0 && ints.table_cap <= 64, "Add / Remove churn doesn't grow the table");
+
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;
 }

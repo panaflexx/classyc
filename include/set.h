@@ -120,7 +120,9 @@ class Set<T> {
         int old_cap = this->table_cap;
         int* old = this->table;
 
-        this->table_cap = old_cap ? old_cap * 2 : 16;
+        /* Double only when live entries need it; a table full of tombstones
+         * (repeated Add / Remove) is rehashed at the same size. */
+        this->table_cap = old_cap == 0 ? 16 : (this->count + 1) * 10 < old_cap * 7 / 2 ? old_cap : old_cap * 2;
         this->table = (int*)malloc(sizeof(int) * this->table_cap);
         for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;
 
@@ -177,14 +179,15 @@ class Set<T> {
      * is_pointer<T>() is a compiler intrinsic that returns 1 if T is a pointer
      * type. Combined with the _owns_ptrs flag (set via owns()), this deletes
      * owned pointer elements automatically. */
+    /* Destroy element i: delete an owned pointer, else free what a by-value
+     * element owns. */
+    void destroy_at(int i) {
+        if (this->_owns_ptrs && is_pointer<T>()) delete *(this->dense + i);
+        else __destroy(*(this->dense + i));
+    }
+
     ~Set() {
-        for (int i = 0; i < this->count; i++) {
-            if (this->_owns_ptrs && is_pointer<T>()) {
-                delete this->dense[i];  /* delete owned pointer elements */
-            } else {
-                __destroy(this->dense[i]);  /* by-value or non-owned */
-            }
-        }
+        for (int i = 0; i < this->count; i++) this->destroy_at(i);
         if (this->dense) free((void*)this->dense);
         if (this->table) free((void*)this->table);
     }
@@ -221,7 +224,8 @@ class Set<T> {
             this->dense = (T*)realloc((void*)this->dense, sizeof(T) * this->capacity);
         }
         int idx = this->count;
-        this->dense[idx] = item;
+        *(this->dense + idx) = move item;
+        __adopt(*(this->dense + idx));
         this->count++;
 
         this->table[slot] = idx;
@@ -246,13 +250,27 @@ class Set<T> {
         int idx = this->table[slot];
         if (idx < 0) return 0;
 
-        /* Swap-remove from dense and repoint the moved element's slot. */
+        this->destroy_at(idx);
+
+        /* Swap-remove from dense and repoint the moved element's slot.
+         * Probe for the dense index `last` rather than by key: once
+         * dense[idx] holds the moved element, find_slot would stop at `slot`
+         * (about to become a tombstone) and the survivor's real slot would
+         * keep pointing past the end. */
         int last = this->count - 1;
         if (idx != last) {
-            this->dense[idx] = this->dense[last];
-            int slot2 = this->find_slot(this->dense[last]);
-            this->table[slot2] = idx;
+            *(this->dense + idx) = move *(this->dense + last);
+            uint64_t h = SET_HASH(*(this->dense + idx));
+            int mask = this->table_cap - 1;
+            int i = (int)(h & (uint64_t)mask);
+            int step = 1;
+            while (this->table[i] != last) {
+                i = (i + step) & mask;
+                step++;
+            }
+            this->table[i] = idx;
         }
+        memset((void*)(this->dense + last), 0, sizeof(T));
         this->count--;
 
         this->table[slot] = -2;   /* tombstone */
@@ -264,6 +282,8 @@ class Set<T> {
     T Last()  const { return this->dense[this->count - 1]; }
 
     void Clear() {
+        for (int i = 0; i < this->count; i++) this->destroy_at(i);
+        if (this->dense && this->count > 0) memset((void*)this->dense, 0, sizeof(T) * this->count);
         this->count = 0;
         this->used  = 0;
         for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;

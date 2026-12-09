@@ -258,6 +258,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`Set.Remove` could lose an element's slot.** Swap-remove copied the
+  last element into the hole, then looked it up by key -- and found the
+  hole first, so the survivor's real slot kept pointing past the end; a
+  removed key could reappear and be added twice. It also never destroyed
+  what it removed, and a table full of tombstones doubled forever (Map
+  too). `val-008-set.cy`, `cy-testhard/cy-161.cy`.
 - **A value whose address a call kept could be moved.** `poke (&x);
   P y = x;` (and `Func f = x.Method; P y = x;`) turned the copy into a
   move, since any `&x` passed first to a call counted as a method's

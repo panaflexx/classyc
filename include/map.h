@@ -197,7 +197,9 @@ class Map<K, V> {
         int old_cap = this->table_cap;
         int* old = this->table;
 
-        this->table_cap = old_cap ? old_cap * 2 : 16;
+        /* Double only when live entries need it; a table full of tombstones
+         * (repeated Add / Remove) is rehashed at the same size. */
+        this->table_cap = old_cap == 0 ? 16 : (this->count + 1) * 10 < old_cap * 7 / 2 ? old_cap : old_cap * 2;
         this->table = (int*)malloc(sizeof(int) * this->table_cap);
         for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;
 
