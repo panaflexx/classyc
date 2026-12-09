@@ -2058,6 +2058,8 @@ struct parse_ctx {
   VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
   VARR (cstr_t) * failed_specs; /* Name<Args> rejected by a constraint: check stays quiet */
   VARR (cstr_t) * sealed_classes;   /* `sealed class Name` */
+  VARR (node_t) * is_bindings; /* `x is C v` in the current if / while condition: (C, v) id pairs */
+  int is_bind_ok;              /* parsing an if / while condition */
   VARR (cstr_t) * abstract_classes; /* `abstract class Name` */
   VARR (cstr_t) * file_class_names; /* every file-scope `class Name` (pre_register_class_tpnames) */
   VARR (cstr_t) * file_tparam_names; /* every generic type parameter name in the file */
@@ -5238,10 +5240,52 @@ D (rel_expr) {
       node_t cid;
       pos = curr_token->pos;
       M (T_ID);
+      if (C (T_ID) && curr_token->repr != NULL && find_class_def_by_name (c2m_ctx, curr_token->repr) == NULL
+          && find_interface (c2m_ctx, curr_token->repr) != NULL) {
+        /* x is I / x as I: an interface needs a run-time itable lookup,
+           which TypeInfo doesn't record yet. */
+        record_stop (c2m_ctx, mk, FALSE);
+        error (c2m_ctx, pos,
+               "'%s %s': run-time interface tests aren't supported yet; test for an implementing "
+               "class (`is SomeClass`), or convert statically (`Ref<%s> v = obj;`)",
+               as_p ? "as" : "is", curr_token->repr, curr_token->repr);
+        M (T_ID);
+        if (!as_p && C (T_ID)) M (T_ID); /* `is I v` */
+        r = new_i_node (c2m_ctx, 0, pos);
+        continue;
+      }
       if (C (T_ID) && curr_token->repr != NULL
           && find_class_def_by_name (c2m_ctx, curr_token->repr) != NULL) {
         record_stop (c2m_ctx, mk, FALSE);
         MN (T_ID, cid);
+        if (!as_p && C (T_ID)) {
+          /* `x is C v` (test and bind): `(v = x as C) != 0`, with `C *v;`
+             declared around the if / while (see stmt). */
+          node_t vid;
+          pos_t vpos = curr_token->pos;
+          MN (T_ID, vid);
+          if (!parse_ctx->is_bind_ok) {
+            error (c2m_ctx, vpos, "`is %s %s` binds a variable only in an if or while condition",
+                   cid->u.s.s, vid->u.s.s);
+            r = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__is", pos),
+                               new_node1 (c2m_ctx, N_LIST, cid), new_node1 (c2m_ctx, N_LIST, r));
+            continue;
+          } else {
+            int dup = FALSE;
+            for (size_t bi = 0; bi + 1 < VARR_LENGTH (node_t, parse_ctx->is_bindings); bi += 2)
+              if (strcmp (VARR_GET (node_t, parse_ctx->is_bindings, bi + 1)->u.s.s, vid->u.s.s) == 0)
+                dup = TRUE; /* a re-parse after backtracking, or the same name again */
+            if (!dup) {
+              VARR_PUSH (node_t, parse_ctx->is_bindings, build_id (c2m_ctx, cid->u.s.s, pos));
+              VARR_PUSH (node_t, parse_ctx->is_bindings, build_id (c2m_ctx, vid->u.s.s, vpos));
+            }
+          }
+          r = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__as", pos),
+                             new_node1 (c2m_ctx, N_LIST, cid), new_node1 (c2m_ctx, N_LIST, r));
+          r = new_pos_node2 (c2m_ctx, N_ASSIGN, pos, vid, r);
+          r = new_pos_node2 (c2m_ctx, N_NE, pos, r, new_i_node (c2m_ctx, 0, pos));
+          continue;
+        }
         r = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, as_p ? "__as" : "__is", pos),
                            new_node1 (c2m_ctx, N_LIST, cid), new_node1 (c2m_ctx, N_LIST, r));
       } else {
@@ -8187,6 +8231,40 @@ D (label) {
   return r;
 }
 
+
+/* `if (x is C v)` / `while (...)`: the condition's `is` bindings become
+   `C *v;` declarations in a block around the statement (v is NULL when
+   the test fails). */
+static size_t is_cond_start (c2m_ctx_t c2m_ctx) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  parse_ctx->is_bind_ok++;
+  return VARR_LENGTH (node_t, parse_ctx->is_bindings);
+}
+
+static void is_cond_end (c2m_ctx_t c2m_ctx) { c2m_ctx->parse_ctx->is_bind_ok--; }
+
+static node_t is_cond_wrap (c2m_ctx_t c2m_ctx, size_t mark, pos_t pos, node_t labels, node_t st) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t items;
+  if (VARR_LENGTH (node_t, parse_ctx->is_bindings) <= mark) return st;
+  items = new_node (c2m_ctx, N_LIST);
+  for (size_t i = mark; i + 1 < VARR_LENGTH (node_t, parse_ctx->is_bindings); i += 2) {
+    node_t cid = VARR_GET (node_t, parse_ctx->is_bindings, i);
+    node_t vid = VARR_GET (node_t, parse_ctx->is_bindings, i + 1);
+    node_t ptr = new_pos_node1 (c2m_ctx, N_POINTER, pos, new_node (c2m_ctx, N_LIST));
+    node_t declr = new_pos_node2 (c2m_ctx, N_DECL, POS (vid), vid, new_node1 (c2m_ctx, N_LIST, ptr));
+    node_t sd = build_spec_decl (c2m_ctx, POS (vid), new_node1 (c2m_ctx, N_LIST, cid), declr, NULL,
+                                 NULL, new_i_node (c2m_ctx, 0, pos));
+    op_append (c2m_ctx, items, sd);
+  }
+  VARR_TRUNC (node_t, parse_ctx->is_bindings, mark);
+  /* the statement's labels move to the block */
+  NL_REMOVE (st->u.ops, labels);
+  NL_PREPEND (st->u.ops, new_node (c2m_ctx, N_LIST));
+  op_append (c2m_ctx, items, st);
+  return new_pos_node2 (c2m_ctx, N_BLOCK, pos, labels, items);
+}
+
 D (stmt) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t l, n, op1, op2, op3, r;
@@ -8331,9 +8409,12 @@ D (stmt) {
       NL_PREPEND (r->u.ops, l);
     }
   } else if (MP (T_IF, pos)) { /* selection-statement */
+    size_t bind_mark;
     PT ('(');
+    bind_mark = is_cond_start (c2m_ctx);
     P (expr);
     op1 = r;
+    is_cond_end (c2m_ctx);
     PT (')');
     P (stmt);
     op2 = r;
@@ -8342,7 +8423,7 @@ D (stmt) {
     } else {
       P (stmt);
     }
-    r = new_pos_node4 (c2m_ctx, N_IF, pos, l, op1, op2, r);
+    r = is_cond_wrap (c2m_ctx, bind_mark, pos, l, new_pos_node4 (c2m_ctx, N_IF, pos, l, op1, op2, r));
   } else if (MP (T_SWITCH, pos)) { /* selection-statement */
     PT ('(');
     P (expr);
@@ -8351,12 +8432,15 @@ D (stmt) {
     P (stmt);
     r = new_pos_node3 (c2m_ctx, N_SWITCH, pos, l, op1, r);
   } else if (MP (T_WHILE, pos)) { /* iteration-statement */
+    size_t bind_mark;
     PT ('(');
+    bind_mark = is_cond_start (c2m_ctx);
     P (expr);
     op1 = r;
+    is_cond_end (c2m_ctx);
     PT (')');
     P (stmt);
-    r = new_pos_node3 (c2m_ctx, N_WHILE, pos, l, op1, r);
+    r = is_cond_wrap (c2m_ctx, bind_mark, pos, l, new_pos_node3 (c2m_ctx, N_WHILE, pos, l, op1, r));
   } else if (M (T_DO)) { /* iteration-statement */
     P (stmt);
     op1 = r;
@@ -10627,6 +10711,8 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->failed_specs, alloc, 4);
   VARR_CREATE (cstr_t, parse_ctx->sealed_classes, alloc, 4);
+  VARR_CREATE (node_t, parse_ctx->is_bindings, alloc, 4);
+  parse_ctx->is_bind_ok = 0;
   VARR_CREATE (cstr_t, parse_ctx->abstract_classes, alloc, 4);
   VARR_CREATE (cstr_t, parse_ctx->file_class_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->file_tparam_names, alloc, 16);
@@ -10955,6 +11041,7 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->prop_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->prop_names);
     if (parse_ctx->failed_specs != NULL) VARR_DESTROY (cstr_t, parse_ctx->failed_specs);
     if (parse_ctx->sealed_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->sealed_classes);
+    if (parse_ctx->is_bindings != NULL) VARR_DESTROY (node_t, parse_ctx->is_bindings);
     if (parse_ctx->abstract_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->abstract_classes);
     if (parse_ctx->file_class_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_class_names);
     if (parse_ctx->file_tparam_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_tparam_names);

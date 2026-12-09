@@ -120,6 +120,14 @@ int main() {
     check(lb.Size() == 7 && lf.Size() == 7 && strcmp(lb.Label, "leaf") == 0 && dp->X == 4,
           "abstract and sealed classes");
     check(sealed == 2 && abstract(2) == 6, "sealed / abstract stay usable as names");
+    int heads = 0, sum = 0;
+    for (NodeP n in doc) {
+        if (n is Heading hd && hd.Level == 1) heads++;     /* test and bind */
+        else if (n is Para pa) sum += pa.Weight();
+    }
+    Node *walk = h;
+    while (walk is Heading wh) { sum += 100; walk = NULL; }
+    check(heads == 1 && sum == 102, "x is C v binds v in if / else if / while");
     delete lb; delete lf;
 
     delete doc; delete s; delete a; delete b; delete cc; delete bb;

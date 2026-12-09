@@ -505,8 +505,11 @@ Each stage stands on its own and leaves existing programs working.
       downcasts without virtual methods are errors.  `obj.GetType ()`
       returns the header on polymorphic objects, else the static
       `typeinfo<C> ()` (a user-defined `GetType` wins).  New prelude
-      methods `TypeInfo.Is (t)` and `TypeInfo.Cast`.
-      Tests: `sketch/oop-3c-typetests*.cy`.
+      methods `TypeInfo.Is (t)` and `TypeInfo.Cast`. `if (x is C v)` /
+      `while (x is C v)` binds `C *v` (NULL when the test fails) for the
+      statement. `x is I` / `x as I` for an interface I is an error until
+      TypeInfo records interfaces.
+      Tests: `sketch/oop-3c-typetests*.cy`, `cy-validate/val-067-devirt.cy`.
 - [x] **3d. Built-in exceptions as classes.** Prelude `Exception`
       (`Message`, `File`, `Line`, `Inner`, virtual `ToString`) and nine
       subclasses; runtime guards raise objects through a per-program
