@@ -248,6 +248,14 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **At -O3 (the AOT default), locals read in a `catch` could be stale or
+  garbage.** MIR-gen's GVN kept the value of a stack slot whose address
+  never escapes in a register across calls, including `_setjmp`, so after
+  a throw the catch block saw the register, not the memory the try body
+  had updated (`caught++` in ten catches printed 1990092177). A function
+  that calls `setjmp` / `_setjmp` / `sigsetjmp` now counts its frame as
+  escaped (ext/mir `compute_full_escape`). Covers plain C `setjmp` code
+  too. `val-071-reflect.cy` (under AOT).
 - **Class field initializers were ignored** (`int Lim = 100;` read 0
   after `new`, a constructor call or a plain declaration; only arrays of
   class values used them), and a String field initializer crashed (the

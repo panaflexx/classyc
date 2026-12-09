@@ -189,8 +189,10 @@ for (int i = 0; i < t.NFields; i++)
 t.Field ("age").Offset;
 
 TypeInfo *d = u.GetType ();                     // dynamic, polymorphic classes (Stage 3)
-t.Field ("age").Set (u, 37);
-String s = (String) t.Method ("Greet").Invoke (u, { "Grace" });
+for (int i = 0; i < t.NMethods; i++)            // [[reflect]] only (5c)
+    printf ("%s/%d -> %s\n", t.Methods[i].Name, t.Methods[i].NParams,
+            t.Methods[i].Return.Name);
+String s = (String) t.Method ("Greet").Invoke (u, "Grace");   // 5c
 
 String js = json (u);                           // any class/struct (done, 2c)
 User   u2 = (User) json (js);                   // existing typed binding
@@ -201,6 +203,27 @@ intrinsics (`typeof<T> ()` already returns T's name as a string, so it
 is not reused). Field tables exist for every type that asks for one. Method tables (and
 `Invoke`) need `[[reflect]]`, because they keep methods alive that
 midopt would otherwise prune.
+
+`MethodInfo` has `Name`, `DeclaringType`, `Return`, `Params` / `NParams`
+(TypeInfos, `this` not counted) and `Static`. `t.Method ("N")` looks in
+`t`, then its bases. Constructors, destructors and property accessors
+aren't listed.
+
+`Invoke` is typed at the call site: the compiler passes each argument
+with the TypeInfo of its static type, and the cast around the call picks
+the result type (`(int) m.Invoke (...)`; with no cast the result is
+ignored, and using it is an error). At run time the arguments are
+converted to the parameter types: integers to any integer or floating
+type, floats to floating types, String / `char *` to String, a pointer to
+the same type, `void *`, a base, or a derived class when the object's
+dynamic type is one (null converts to any class pointer). The object
+must be of the method's class: polymorphic objects are checked by their
+dynamic type. Failures throw `ArgumentException` ("Account.Deposit:
+argument 1 is String, expected long"); a null object throws
+`NullException`. Structs, unions and class values by value, arrays and
+`long double` can't cross `Invoke`: such arguments and casts are compile
+errors, and such methods are listed but throw when invoked. A dict-based
+`InvokeJson` may come later.
 
 ### Storable closures
 
@@ -546,7 +569,23 @@ Each stage stands on its own and leaves existing programs working.
         calls were never MIR-inlined. Tests: `sketch/oop-5b-properties.cy`,
         `sketch/oop-5b-properties-errors.cy` (11 errors),
         `cy-validate/val-068-properties.cy`, `cy-bench/bench-oop-properties.cy`.
-  - [ ] **5c. `[[reflect]]` method tables and `Invoke`.**
+  - [x] **5c. `[[reflect]]` method tables and `Invoke`.** (See
+        Reflection above.) For a `[[reflect]]` class, check emits one
+        thunk per method (`__rinv_<C>_<k>`: converts each boxed argument
+        to its parameter type, calls the method, converts the result) and
+        a `MethodInfo` table on its TypeInfo. Each `Invoke` call is
+        rewritten to a helper (`__rcall_...`) that boxes its arguments as
+        (TypeInfo, address) pairs and calls the shared runtime
+        (`__cy_refl_dispatch` / `__cy_refl_convert`), synthesized once,
+        after the prelude, only in programs with a `[[reflect]]` class.
+        TypeInfo gained `Methods` / `NMethods` and `Header` (offset of a
+        polymorphic object's type header, + 1), used for downcasts and
+        the object check. The prelude gained `ArgumentException`. Fixed on
+        the way: at -O3 (the AOT default) MIR-gen's GVN kept a non-escaping
+        local in a register across `_setjmp`, so a `catch` could read a
+        stale value; a function that calls setjmp now counts as escaped.
+        Tests: `sketch/oop-5c-reflect.cy`, `sketch/oop-5c-reflect-errors.cy`
+        (4 errors), `cy-validate/val-071-reflect.cy`.
   - [x] **5d. Generic constraints.** `<T : Base>` / `<T : I>` on generic
         classes, functions and methods (see above). Checked when the
         generic is instantiated, from the type argument nodes: a class

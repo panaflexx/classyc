@@ -557,6 +557,33 @@ A type parameter of a generic class, function or method can name a base
 class or an interface. A type argument that doesn't meet it is one error
 at the use, instead of errors from inside the expanded body.
 
+### Reflection
+
+```c
+[[reflect]]
+class Account {
+    String Owner; long Balance;
+    long Deposit (long amount) { Balance += amount; return Balance; }
+    String Summary (String prefix) { return f"{prefix}{Owner}: {Balance}"; }
+};
+
+TypeInfo *t = typeinfo<Account> ();          // any type: Name, Size, Fields, ...
+for (int i = 0; i < t.NMethods; i++)          // [[reflect]] classes: methods too
+    printf ("%s/%d\n", t.Methods[i].Name, t.Methods[i].NParams);
+
+long b   = (long) t.Method ("Deposit").Invoke (acct, 5);
+String s = (String) t.Method ("Summary").Invoke (acct, "> ");
+```
+
+`Invoke` takes the object (0 for a static method) and the arguments, each
+passed with its static type; the cast says what result you want. Numbers
+widen, and a pointer converts to a base, or to a derived class if the
+object really is one. Anything else (wrong count, wrong type, wrong kind
+of object) throws `ArgumentException`; a null object throws
+`NullException`. Arguments and results can be numbers, `bool`, enums,
+`String` and pointers. A method that takes or returns a struct by value
+is listed but can't be invoked.
+
 ---
 
 ## Exceptions
@@ -798,7 +825,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (72 programs):
+**[`cy-validate/`](cy-validate/)** (73 programs):
 
 ```bash
 sh cy-validate/run-validate.sh

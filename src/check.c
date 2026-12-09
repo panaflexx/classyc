@@ -93,6 +93,8 @@ struct check_ctx {
      functions (defer-cleanup thunks, ensure_defer_thunk). */
   node_t module_items_root;
   node_t ti_anchor; /* last module item holding synthesized TypeInfo data */
+  struct type *invoke_cast_type; /* `(T) m.Invoke (...)`: T, for the Invoke rewrite (OOP 5c) */
+  int prelude_seen_p;            /* the top-level walk has reached the prelude */
   /* When non-zero (set across the module's first check pass), method bodies
      of class members are queued in `pending_method_bodies` instead of being
      checked immediately.  Restoring 0 around the drain prevents recursive
@@ -124,6 +126,8 @@ struct check_ctx {
 #define curr_module_item check_ctx->curr_module_item
 #define module_items_root check_ctx->module_items_root
 #define ti_anchor check_ctx->ti_anchor
+#define invoke_cast_type check_ctx->invoke_cast_type
+#define prelude_seen_p check_ctx->prelude_seen_p
 #define curr_lambda_def check_ctx->curr_lambda_def
 #define in_unowned_p check_ctx->in_unowned_p
 #define in_owned_p check_ctx->in_owned_p
@@ -3629,6 +3633,23 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       }
     }
 
+    /* Insert synthesized function items before the module item being checked
+       and check them (they may use anything declared before it). */
+    static void inject_items_before_current (c2m_ctx_t c2m_ctx, node_t items) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      if (items != NULL && module_item_list != NULL && curr_module_item != NULL) {
+        node_t arr[64];
+        int n = 0;
+        for (node_t it = NL_HEAD (items->u.ops); it != NULL && n < 64; it = NL_NEXT (it))
+          arr[n++] = it;
+        for (int k = 0; k < n; k++) {
+          NL_REMOVE (items->u.ops, arr[k]);
+          DLIST_INSERT_BEFORE (node_t, module_item_list->u.ops, curr_module_item, arr[k]);
+          check_lambda_func_def (c2m_ctx, arr[k]);
+        }
+      }
+    }
+
     static void inject_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
                                    const char *any_struct_name, node_t class_tag,
                                    const char *cname, const char **factory_name_out) {
@@ -3951,6 +3972,10 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       return TRUE;
     }
 
+    static int refl_class_p (c2m_ctx_t c2m_ctx, node_t tag);
+    static int refl_emit_methods (c2m_ctx_t c2m_ctx, struct type *t, const char *sym,
+                                  VARR (char) * fwd, VARR (char) * defs);
+
     static void ti_emit (c2m_ctx_t c2m_ctx, struct type *t, VARR (char) * fwd, VARR (char) * defs) {
       const char *sym, *fname;
       struct type *elem = NULL;
@@ -4019,6 +4044,10 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       if (t->mode == TM_CLASS && t->u.tag_type != NULL
           && class_vslots_of (c2m_ctx, t->u.tag_type) != NULL)
         vt_p = ti_emit_vtable (c2m_ctx, t, sym, defs);
+      /* [[reflect]] (OOP 5c): thunks and MethodInfo records, before the record */
+      int nmeth = 0;
+      if (t->mode == TM_CLASS && t->u.tag_type != NULL && refl_class_p (c2m_ctx, t->u.tag_type))
+        nmeth = refl_emit_methods (c2m_ctx, t, sym, fwd, defs);
       fname = ti_name (c2m_ctx, t);
       snprintf (buf, sizeof (buf), "static TypeInfo %s = { \"%s\", %lu, %d, ", sym, fname,
                 (unsigned long) (t->mode == TM_FUNC || incomplete_type_p (c2m_ctx, t)
@@ -4045,15 +4074,31 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       if (vt_p) {
         snprintf (buf, sizeof (buf), ", __vt_%s, (void *) __vfree_%s", sym + 5, sym + 5);
         varr_str_push (defs, buf);
+      } else {
+        varr_str_push (defs, ", 0, 0");
+      }
+      if (nmeth > 0) snprintf (buf, sizeof (buf), ", __timp_%s, %d", sym + 5, nmeth);
+      else snprintf (buf, sizeof (buf), ", 0, 0");
+      varr_str_push (defs, buf);
+      {
+        long hdr = -1, vtoff;
+        if (t->mode == TM_CLASS && t->u.tag_type != NULL
+            && !vheader_offsets (c2m_ctx, t->u.tag_type, "VTable", &hdr, &vtoff))
+          hdr = -1;
+        snprintf (buf, sizeof (buf), ", %ld", hdr + 1);
+        varr_str_push (defs, buf);
       }
       varr_str_push (defs, " };\n");
     }
 
     /* Make __ti_<key> for T (and its reachable types) exist; return its name. */
+    static void ensure_reflect_runtime (c2m_ctx_t c2m_ctx);
+
     static const char *inject_typeinfo (c2m_ctx_t c2m_ctx, struct type *t) {
       VARR (char) * fwd, *defs;
       const char *sym = ti_sym (c2m_ctx, t);
       if (ti_registered_p (c2m_ctx, sym)) return sym;
+
       VARR_CREATE (char, fwd, c2m_alloc (c2m_ctx), 512);
       VARR_CREATE (char, defs, c2m_alloc (c2m_ctx), 1024);
       ti_emit (c2m_ctx, t, fwd, defs);
@@ -4067,6 +4112,488 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       VARR_DESTROY (char, fwd);
       VARR_DESTROY (char, defs);
       return sym;
+    }
+
+    /* ── [[reflect]] method tables and Invoke (OOP 5c) ──────────────────────
+       A [[reflect]] class's TypeInfo gets Methods: one MethodInfo per method
+       it declares (not constructors, destructors or accessors), each with a
+       thunk
+         String __rinv_<C>_<k> (MethodInfo *m, void *obj, TypeInfo *rt,
+                                void *res, TypeInfo **ty, void **v)
+       that converts every argument (v[i], of type ty[i]) to its parameter
+       type, calls the method and converts the result to RT (a String result
+       is returned, so the arena hands it to the caller; anything else is
+       stored at RES).  `(T) m.Invoke (obj, a, b)` becomes a call of a helper
+       per argument / result signature that boxes the arguments by address and
+       calls __cy_refl_dispatch.  The dispatch and conversion code is
+       synthesized once, only in programs that use reflection. */
+    static int refl_class_p (c2m_ctx_t c2m_ctx, node_t tag) {
+      class_type_meta_t *m = class_type_meta_find_ctx (c2m_ctx, tag);
+      return m != NULL && m->reflect_p;
+    }
+
+    static struct type *refl_basic_type (c2m_ctx_t c2m_ctx, enum basic_type bt) {
+      struct type *t = create_type (c2m_ctx, NULL);
+      t->mode = TM_BASIC;
+      t->u.basic_type = bt;
+      return t;
+    }
+
+    /* Source text for type T as a declaration prefix (`unsigned long`,
+       `User *`, `struct S **`), or FALSE when Invoke can't box or convert T:
+       class / struct / union values, arrays, functions, long double. */
+    static int refl_type_text (struct type *t, char *buf, size_t n) {
+      int ptrs = 0;
+      const char *base;
+      char tmp[300];
+      node_t id;
+      while (t != NULL && t->mode == TM_PTR) { ptrs++; t = t->u.ptr_type; }
+      if (t == NULL) return FALSE;
+      switch (t->mode) {
+      case TM_BASIC:
+        if (t->u.basic_type == TP_LDOUBLE || (t->u.basic_type == TP_VOID && ptrs == 0))
+          return FALSE;
+        base = ti_basic_name (t->u.basic_type);
+        if (strcmp (base, "?") == 0) return FALSE;
+        break;
+      case TM_CLASS: case TM_STRUCT: case TM_UNION: case TM_ENUM:
+        id = t->u.tag_type != NULL ? TAG_ID (t->u.tag_type) : NULL;
+        if (id == NULL || id->code != N_ID || (ptrs == 0 && t->mode != TM_ENUM)) return FALSE;
+        snprintf (tmp, sizeof (tmp), "%s%s",
+                  t->mode == TM_STRUCT ? "struct " : t->mode == TM_UNION ? "union "
+                  : t->mode == TM_ENUM ? "enum " : "", id->u.s.s);
+        base = tmp;
+        break;
+      default: return FALSE;
+      }
+      if (strlen (base) + ptrs + 2 >= n) return FALSE;
+      snprintf (buf, n, "%s ", base);
+      for (int i = 0; i < ptrs; i++) strcat (buf, "*");
+      return TRUE;
+    }
+
+    /* Stringish for the thunk's result path: String or char*. */
+    static int refl_stringish_p (struct type *t) {
+      return t != NULL
+             && ((t->mode == TM_BASIC && t->u.basic_type == TP_STRING)
+                 || (t->mode == TM_PTR && t->u.ptr_type->mode == TM_BASIC
+                     && (t->u.ptr_type->u.basic_type == TP_CHAR
+                         || t->u.ptr_type->u.basic_type == TP_SCHAR
+                         || t->u.ptr_type->u.basic_type == TP_UCHAR)));
+    }
+
+    static void inject_typeinfo_items (c2m_ctx_t c2m_ctx, node_t items);
+
+    /* The dispatch / conversion runtime, synthesized once. */
+    static void ensure_reflect_runtime (c2m_ctx_t c2m_ctx) {
+      /* (No f-strings: synthesized text can't use them; messages are built
+         in a char buffer.) */
+      static const char *const text =
+        "static void __cy_refl_put (char *b, int *n, const char *s) {\n"
+        "  if (s == 0) s = \"?\";\n"
+        "  while (*s != 0 && *n < 250) b[(*n)++] = *s++;\n"
+        "  b[*n] = 0;\n"
+        "}\n"
+        "static void __cy_refl_putn (char *b, int *n, long v) {\n"
+        "  char d[24]; int k = 0;\n"
+        "  if (v < 0) { __cy_refl_put (b, n, \"-\"); v = -v; }\n"
+        "  do { d[k++] = (char) ('0' + v % 10); v /= 10; } while (v > 0);\n"
+        "  while (k > 0 && *n < 250) b[(*n)++] = d[--k];\n"
+        "  b[*n] = 0;\n"
+        "}\n"
+        /* "<Class>.<Method>" + A [+ number N + B] [+ type names T1, T2 ...] */
+        "static void __cy_refl_fail (int null_p, MethodInfo *m, const char *a, long num, const char *b2,\n"
+        "                            const char *t1, const char *c, const char *t2, long num2) {\n"
+        "  char b[256]; int n = 0;\n"
+        "  __cy_refl_put (b, &n, m.DeclaringType.Name); __cy_refl_put (b, &n, \".\");\n"
+        "  __cy_refl_put (b, &n, m.Name); __cy_refl_put (b, &n, a);\n"
+        "  if (num >= 0) __cy_refl_putn (b, &n, num);\n"
+        "  if (b2 != 0) __cy_refl_put (b, &n, b2);\n"
+        "  if (t1 != 0) __cy_refl_put (b, &n, t1);\n"
+        "  if (c != 0) __cy_refl_put (b, &n, c);\n"
+        "  if (t2 != 0) __cy_refl_put (b, &n, t2);\n"
+        "  if (num2 >= 0) __cy_refl_putn (b, &n, num2);\n"
+        "  if (null_p) throw new NullException (b);\n"
+        "  throw new ArgumentException (b);\n"
+        "}\n"
+        /* 1 integer (bool, char, enum too), 2 floating, 0 neither */
+        "static int __cy_refl_numkind (TypeInfo *t) {\n"
+        "  if (t == 0) return 0;\n"
+        "  if (t.Kind == 5) return 1;\n"
+        "  if (t.Kind != 1) return 0;\n"
+        "  const char *n = t.Name;\n"
+        "  if (n[0] == 'f' || n[0] == 'd' || (n[0] == 'l' && n[5] == 'd')) return 2;\n"
+        "  if (n[0] == 'S' || n[0] == 'v') return 0;\n"
+        "  return 1;\n"
+        "}\n"
+        "static long __cy_refl_loadint (TypeInfo *t, void *p) {\n"
+        "  int u = t.Name[0] == 'u' || (t.Name[0] == 'b' && t.Name[1] == 'o');\n"
+        "  if (t.Size == 1) return u ? (long) *(unsigned char *) p : (long) *(signed char *) p;\n"
+        "  if (t.Size == 2) return u ? (long) *(unsigned short *) p : (long) *(short *) p;\n"
+        "  if (t.Size == 4) return u ? (long) *(unsigned int *) p : (long) *(int *) p;\n"
+        "  return *(long *) p;\n"
+        "}\n"
+        "static int __cy_refl_stringish (TypeInfo *t) {\n"
+        "  return t != 0 && ((t.Kind == 1 && t.Name[0] == 'S')\n"
+        "                    || (t.Kind == 2 && t.Elem != 0 && t.Elem.Kind == 1 && t.Elem.Size == 1));\n"
+        "}\n"
+        /* Store the value at SRC (type ST) into DST (type DT): integer ->
+           integer / floating, floating -> floating, String / char* (as an
+           argument) -> String / char*, a pointer to the same pointer type, to
+           void*, or a class pointer to a base class pointer.  I: the
+           argument index, or -1 for the result. */
+        "static void __cy_refl_convert (TypeInfo *dt, void *dst, TypeInfo *st, void *src,\n"
+        "                               MethodInfo *m, int i) {\n"
+        "  int dk = __cy_refl_numkind (dt), sk = __cy_refl_numkind (st);\n"
+        "  if (dk == 1 && sk == 1) {\n"
+        "    long x = __cy_refl_loadint (st, src);\n"
+        "    if (dt.Name[0] == 'b' && dt.Name[1] == 'o') x = x != 0;\n"
+        "    if (dt.Size == 1) *(char *) dst = (char) x;\n"
+        "    else if (dt.Size == 2) *(short *) dst = (short) x;\n"
+        "    else if (dt.Size == 4) *(int *) dst = (int) x;\n"
+        "    else *(long *) dst = x;\n"
+        "    return;\n"
+        "  }\n"
+        "  if (dk == 2 && sk != 0) {\n"
+        "    double d = sk == 1 ? (double) __cy_refl_loadint (st, src)\n"
+        "               : st.Size == 4 ? (double) *(float *) src : *(double *) src;\n"
+        "    if (dt.Size == 4) *(float *) dst = (float) d; else *(double *) dst = d;\n"
+        "    return;\n"
+        "  }\n"
+        "  if (__cy_refl_stringish (dt) && __cy_refl_stringish (st) && (i >= 0 || st.Kind == 2)) {\n"
+        "    *(char **) dst = *(char **) src;\n"
+        "    return;\n"
+        "  }\n"
+        "  if (dt != 0 && st != 0 && dt.Kind == 2 && st.Kind == 2) {\n"
+        "    void *p = *(void **) src;\n"
+        "    int ok = dt == st || (dt.Elem != 0 && dt.Elem.Kind == 1 && dt.Elem.Name[0] == 'v')\n"
+        "             || (dt.Elem != 0 && st.Elem != 0 && st.Elem.Is (dt.Elem));\n"
+        /* a null class pointer, or a downcast the object's dynamic type allows */
+        "    if (!ok && dt.Elem != 0 && dt.Elem.Kind == 4 && st.Elem != 0 && st.Elem.Kind == 4) {\n"
+        "      if (p == 0) ok = 1;\n"
+        "      else if (st.Elem.Header > 0)\n"
+        "        ok = (*(TypeInfo **) ((char *) p + st.Elem.Header - 1)).Is (dt.Elem);\n"
+        "    }\n"
+        "    if (ok) { *(void **) dst = p; return; }\n"
+        "  }\n"
+        "  if (i < 0) __cy_refl_fail (0, m, \" returns \", -1, 0, st.Name, \", not \", dt.Name, -1);\n"
+        "  __cy_refl_fail (0, m, \": argument \", i + 1, \" is \", st.Name, \", expected \", dt.Name, -1);\n"
+        "}\n"
+        "static String __cy_refl_dispatch (MethodInfo *m, void *obj, TypeInfo *ot, TypeInfo *rt,\n"
+        "                                  void *res, int n, TypeInfo **ty, void **v) {\n"
+        "  if (m.Call == 0)\n"
+        "    __cy_refl_fail (0, m, \" can't be called through Invoke (a parameter or the result has a type Invoke can't convert)\", -1, 0, 0, 0, 0, -1);\n"
+        "  if (m.Static == 0) {\n"
+        "    if (obj == 0) __cy_refl_fail (1, m, \": Invoke on a null object\", -1, 0, 0, 0, 0, -1);\n"
+        /* a polymorphic object: check its dynamic type; otherwise the static
+           type, trusting a downcast that can't be checked */
+        "    if (ot != 0 && ot.Header > 0) ot = *(TypeInfo **) ((char *) obj + ot.Header - 1);\n"
+        "    if (ot != 0 && ot.Is (m.DeclaringType) == 0\n"
+        "        && (ot.Header > 0 || m.DeclaringType.Is (ot) == 0))\n"
+        "      __cy_refl_fail (0, m, \" invoked on a \", -1, 0, ot.Name, 0, 0, -1);\n"
+        "  }\n"
+        "  if (n != m.NParams)\n"
+        "    __cy_refl_fail (0, m, \" takes \", m.NParams, \" argument(s), got \", 0, 0, 0, n);\n"
+        "  if (n != m.NParams) return \"\";\n"
+        "  String (*f) (MethodInfo *, void *, TypeInfo *, void *, TypeInfo **, void **)\n"
+        "    = (String (*) (MethodInfo *, void *, TypeInfo *, void *, TypeInfo **, void **)) m.Call;\n"
+        "  return f (m, obj, rt, res, ty, v);\n"
+        "}\n"
+        ";\n";
+      if (ti_registered_p (c2m_ctx, "__cy_refl_rt")) return;
+      ti_register (c2m_ctx, "__cy_refl_rt");
+      inject_typeinfo_items (c2m_ctx, parse_synth_items (c2m_ctx, text));
+    }
+
+    /* Method table of [[reflect]] class T (TypeInfo symbol SYM): thunks and
+       MethodInfo records into DEFS (records of the types they use into
+       FWD / DEFS via ti_emit).  Returns the number of methods. */
+    static int refl_emit_methods (c2m_ctx_t c2m_ctx, struct type *t, const char *sym,
+                                  VARR (char) * fwd, VARR (char) * defs) {
+      node_t tag = t->u.tag_type, ml = TAG_MEMBER_LIST (tag), cid = TAG_ID (tag);
+      const char *cname = cid != NULL && cid->code == N_ID ? cid->u.s.s : NULL;
+      struct type *str_t = refl_basic_type (c2m_ctx, TP_STRING);
+      struct type *void_t = refl_basic_type (c2m_ctx, TP_VOID);
+      char buf[1024], tt[320];
+      int k = 0;
+      VARR (char) * ptrs;
+      if (ml == NULL || ml->code != N_LIST || cname == NULL) return 0;
+      ti_emit (c2m_ctx, str_t, fwd, defs);
+      ti_emit (c2m_ctx, void_t, fwd, defs);
+      VARR_CREATE (char, ptrs, c2m_alloc (c2m_ctx), 128);
+      for (node_t m = NL_HEAD (ml->u.ops); m != NULL; m = NL_NEXT (m)) {
+        decl_t d;
+        struct func_type *ft;
+        const char *mname = class_func_def_name (m);
+        node_t p;
+        struct type *ptypes[32], *rt;
+        int np = 0, ok = TRUE, static_p;
+        if (mname == NULL || strncmp (mname, "__", 2) == 0 || m->attr == NULL
+            || m->attr == (void *) (intptr_t) -1)
+          continue;
+        d = m->attr;
+        if (d->decl_spec.type == NULL || d->decl_spec.type->mode != TM_FUNC) continue;
+        ft = d->decl_spec.type->u.func_type;
+        static_p = d->decl_spec.static_p;
+        rt = ft->ret_type;
+        p = NL_HEAD (ft->param_list->u.ops);
+        if (!static_p && p != NULL) p = NL_NEXT (p); /* this */
+        for (; p != NULL; p = NL_NEXT (p)) {
+          struct decl_spec *ps;
+          if ((p->code != N_SPEC_DECL && p->code != N_TYPE) || (ps = get_param_decl_spec (p)) == NULL
+              || ps->type == NULL) { ok = FALSE; break; }
+          if (np == 0 && NL_NEXT (p) == NULL && void_type_p (ps->type)) break; /* (void) */
+          if (np >= 32) { ok = FALSE; break; }
+          ptypes[np++] = ps->type;
+        }
+        if (ft->dots_p) ok = FALSE;
+        for (int i = 0; i < np && ok; i++) ok = refl_type_text (ptypes[i], tt, sizeof (tt));
+        if (ok && !void_type_p (rt)) ok = refl_type_text (rt, tt, sizeof (tt));
+        for (int i = 0; i < np; i++) ti_emit (c2m_ctx, ptypes[i], fwd, defs);
+        ti_emit (c2m_ctx, rt, fwd, defs);
+        /* parameter TypeInfo array */
+        if (np > 0) {
+          snprintf (buf, sizeof (buf), "static TypeInfo *__rip_%s_%d[] = { ", sym + 5, k);
+          varr_str_push (defs, buf);
+          for (int i = 0; i < np; i++) {
+            snprintf (buf, sizeof (buf), "%s&%s", i ? ", " : "", ti_sym (c2m_ctx, ptypes[i]));
+            varr_str_push (defs, buf);
+          }
+          varr_str_push (defs, " };\n");
+        }
+        if (ok) {
+          snprintf (buf, sizeof (buf),
+                    "static String __rinv_%s_%d (MethodInfo *__m, void *__o, TypeInfo *__rt, "
+                    "void *__r, TypeInfo **__ty, void **__v) {\n", sym + 5, k);
+          varr_str_push (defs, buf);
+          for (int i = 0; i < np; i++) {
+            refl_type_text (ptypes[i], tt, sizeof (tt));
+            snprintf (buf, sizeof (buf),
+                      "  %s__a%d = 0; __cy_refl_convert (&%s, (void *) &__a%d, __ty[%d], __v[%d], __m, %d);\n",
+                      tt, i, ti_sym (c2m_ctx, ptypes[i]), i, i, i, i);
+            varr_str_push (defs, buf);
+          }
+          if (void_type_p (rt)) {
+            varr_str_push (defs, "  ");
+          } else {
+            refl_type_text (rt, tt, sizeof (tt));
+            snprintf (buf, sizeof (buf), "  %s__res = ", tt);
+            varr_str_push (defs, buf);
+          }
+          if (static_p) snprintf (buf, sizeof (buf), "%s.%s (", cname, mname);
+          else snprintf (buf, sizeof (buf), "((%s *) __o).%s (", cname, mname);
+          varr_str_push (defs, buf);
+          for (int i = 0; i < np; i++) {
+            snprintf (buf, sizeof (buf), "%s__a%d", i ? ", " : "", i);
+            varr_str_push (defs, buf);
+          }
+          varr_str_push (defs, ");\n  if (__rt == 0) return \"\";\n");
+          if (void_type_p (rt)) {
+            snprintf (buf, sizeof (buf),
+                      "  __cy_refl_convert (__rt, __r, &%s, 0, __m, -1);\n  return \"\";\n}\n",
+                      ti_sym (c2m_ctx, void_t));
+          } else if (refl_stringish_p (rt)) {
+            snprintf (buf, sizeof (buf),
+                      "  if (__rt == &%s) { String __s = __res; return __s; }\n"
+                      "  __cy_refl_convert (__rt, __r, &%s, (void *) &__res, __m, -1);\n  return \"\";\n}\n",
+                      ti_sym (c2m_ctx, str_t), ti_sym (c2m_ctx, rt));
+          } else {
+            snprintf (buf, sizeof (buf),
+                      "  __cy_refl_convert (__rt, __r, &%s, (void *) &__res, __m, -1);\n  return \"\";\n}\n",
+                      ti_sym (c2m_ctx, rt));
+          }
+          varr_str_push (defs, buf);
+        }
+        snprintf (buf, sizeof (buf), "static MethodInfo __tim_%s_%d = { \"%s\", &%s, &%s, ", sym + 5,
+                  k, mname, sym, ti_sym (c2m_ctx, rt));
+        varr_str_push (defs, buf);
+        if (np > 0) snprintf (buf, sizeof (buf), "__rip_%s_%d, %d, %d, ", sym + 5, k, np, static_p);
+        else snprintf (buf, sizeof (buf), "0, 0, %d, ", static_p);
+        varr_str_push (defs, buf);
+        if (ok) snprintf (buf, sizeof (buf), "(void *) __rinv_%s_%d };\n", sym + 5, k);
+        else snprintf (buf, sizeof (buf), "0 };\n");
+        varr_str_push (defs, buf);
+        snprintf (buf, sizeof (buf), "%s&__tim_%s_%d", k ? ", " : "", sym + 5, k);
+        varr_str_push (ptrs, buf);
+        k++;
+      }
+      if (k > 0) {
+        snprintf (buf, sizeof (buf), "static MethodInfo *__timp_%s[] = { ", sym + 5);
+        varr_str_push (defs, buf);
+        VARR_PUSH (char, ptrs, '\0');
+        varr_str_push (defs, VARR_ADDR (char, ptrs));
+        varr_str_push (defs, " };\n");
+      }
+      VARR_DESTROY (char, ptrs);
+      return k;
+    }
+
+    /* Is expression type T MethodInfo (or MethodInfo * when PTR_P)? */
+    static int refl_methodinfo_type_p (struct type *t, int ptr_p) {
+      node_t id;
+      if (t == NULL) return FALSE;
+      if (ptr_p) {
+        if (t->mode != TM_PTR) return FALSE;
+        t = t->u.ptr_type;
+      }
+      if (t->mode != TM_CLASS || t->u.tag_type == NULL) return FALSE;
+      id = TAG_ID (t->u.tag_type);
+      return id != NULL && id->code == N_ID && strcmp (id->u.s.s, "MethodInfo") == 0;
+    }
+
+    static void inject_items_before_current (c2m_ctx_t c2m_ctx, node_t items);
+
+    /* `[(T)] m.Invoke (obj, args...)` with m a MethodInfo: rewrite R into a
+       call of the boxing helper for this signature.  FALSE (R untouched)
+       when the receiver isn't a MethodInfo. */
+    /* After an Invoke error: R becomes 0 (no further errors from it). */
+    static int invoke_error_expr (c2m_ctx_t c2m_ctx, node_t r) {
+      node_t zero = new_i_node (c2m_ctx, 0, POS (r));
+      DLIST_LINK (node_t) saved_link = r->op_link;
+      check (c2m_ctx, zero, NULL);
+      *r = *zero;
+      r->op_link = saved_link;
+      return TRUE;
+    }
+
+    static int try_rewrite_invoke (c2m_ctx_t c2m_ctx, node_t r, node_t context) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t callee = NL_HEAD (r->u.ops), recv = NL_HEAD (callee->u.ops), args = NL_NEXT (callee);
+      node_t rc, ac[33], a, call, nargs;
+      struct type *res_t = invoke_cast_type, *at[33], *ot = NULL;
+      int n = 0, ptr_p = callee->code == N_DEREF_FIELD, str_res, void_res;
+      char name[1024], buf[1024], tt[320];
+      VARR (char) * sb;
+      invoke_cast_type = NULL;
+      if (args == NULL || args->code != N_LIST) return FALSE;
+      /* A MethodInfo comes from a variable, field, index or t.Method ("N").
+         Other calls (f (x) (y) on Func values is f.Invoke (x).Invoke (y))
+         aren't probed: checking a copy of them isn't side-effect free. */
+      if (recv->code == N_CALL) {
+        node_t f = NL_HEAD (recv->u.ops), fname;
+        if (f == NULL || (f->code != N_FIELD && f->code != N_DEREF_FIELD)) return FALSE;
+        fname = NL_EL (f->u.ops, 1);
+        if (fname == NULL || fname->code != N_ID || strcmp (fname->u.s.s, "Method") != 0)
+          return FALSE;
+      }
+      rc = parse_copy_expr (c2m_ctx, recv);
+      check (c2m_ctx, rc, r);
+      if (rc->attr == NULL) return FALSE;
+      if (refl_methodinfo_type_p (((struct expr *) rc->attr)->type, TRUE)) ptr_p = TRUE;
+      else if (!ptr_p && refl_methodinfo_type_p (((struct expr *) rc->attr)->type, FALSE)) ptr_p = FALSE;
+      else return FALSE;
+      for (a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a)) {
+        struct type *t;
+        if (n >= 33) {
+          error (c2m_ctx, POS (r), "Invoke takes at most 32 arguments");
+          return invoke_error_expr (c2m_ctx, r);
+        }
+        ac[n] = parse_copy_expr (c2m_ctx, a);
+        check (c2m_ctx, ac[n], r);
+        t = ac[n]->attr != NULL ? ((struct expr *) ac[n]->attr)->type : NULL;
+        if (t != NULL && t->mode == TM_ARR) t = create_ptr_type (c2m_ctx, t->u.arr_type->el_type);
+        if (t != NULL && refl_stringish_p (t)) t = refl_basic_type (c2m_ctx, TP_STRING);
+        at[n++] = t;
+      }
+      if (n == 0) {
+        error (c2m_ctx, POS (r), "Invoke needs the object to call the method on (0 for a static method)");
+        return invoke_error_expr (c2m_ctx, r);
+      }
+      if (at[0] != NULL && at[0]->mode == TM_PTR && at[0]->u.ptr_type->mode == TM_CLASS)
+        ot = at[0]->u.ptr_type;
+      else if (at[0] == NULL || (at[0]->mode != TM_PTR && !integer_type_p (at[0]))) {
+        error (c2m_ctx, POS (r), "Invoke's first argument must be a pointer to the object (or 0)");
+        return invoke_error_expr (c2m_ctx, r);
+      }
+      for (int i = 1; i < n; i++)
+        if (at[i] == NULL || !refl_type_text (at[i], tt, sizeof (tt))) {
+          error (c2m_ctx, POS (ac[i]),
+                 "Invoke can't pass argument %d (%s): pass numbers, bool, String, enums or pointers",
+                 i, at[i] == NULL ? "?" : type_reflection_name (c2m_ctx, at[i], TRUE));
+          return invoke_error_expr (c2m_ctx, r);
+        }
+      void_res = res_t == NULL || void_type_p (res_t);
+      if (!void_res && !refl_type_text (res_t, tt, sizeof (tt))) {
+        /* (a struct / class value: the cast itself reports it) */
+        if (res_t->mode != TM_STRUCT && res_t->mode != TM_CLASS && res_t->mode != TM_UNION)
+          error (c2m_ctx, POS (r), "Invoke's result can't be cast to %s",
+                 type_reflection_name (c2m_ctx, res_t, TRUE));
+        return invoke_error_expr (c2m_ctx, r);
+      }
+      if (res_t == NULL && context != NULL && context->code != N_EXPR && context->code != N_FOR) {
+        error (c2m_ctx, POS (r),
+               "cast the result of Invoke to the type you expect, e.g. (int) m.Invoke (...)");
+        return invoke_error_expr (c2m_ctx, r);
+      }
+      str_res = !void_res && res_t->mode == TM_BASIC && res_t->u.basic_type == TP_STRING;
+      /* helper name: one per (object type, result type, argument types) */
+      snprintf (name, sizeof (name), "__rcall_%s_%s", ot != NULL ? inject_typeinfo (c2m_ctx, ot) + 5 : "0",
+                void_res ? "v" : inject_typeinfo (c2m_ctx, res_t) + 5);
+      for (int i = 1; i < n; i++) {
+        size_t l = strlen (name);
+        snprintf (name + l, sizeof (name) - l, "_%s", inject_typeinfo (c2m_ctx, at[i]) + 5);
+      }
+      if (!ti_registered_p (c2m_ctx, name)) {
+        ti_register (c2m_ctx, uniq_cstr (c2m_ctx, name).s);
+        VARR_CREATE (char, sb, c2m_alloc (c2m_ctx), 512);
+        if (void_res) strcpy (tt, "void ");
+        else refl_type_text (res_t, tt, sizeof (tt));
+        snprintf (buf, sizeof (buf), "static %s%s (MethodInfo *__m, void *__o", tt, name);
+        varr_str_push (sb, buf);
+        for (int i = 1; i < n; i++) {
+          refl_type_text (at[i], tt, sizeof (tt));
+          snprintf (buf, sizeof (buf), ", %s__a%d", tt, i);
+          varr_str_push (sb, buf);
+        }
+        varr_str_push (sb, ") {\n  TypeInfo *__ty[] = { ");
+        for (int i = 1; i < n; i++) {
+          snprintf (buf, sizeof (buf), "%s&%s", i > 1 ? ", " : "", inject_typeinfo (c2m_ctx, at[i]));
+          varr_str_push (sb, buf);
+        }
+        varr_str_push (sb, n == 1 ? "0 };\n  void *__v[] = { " : " };\n  void *__v[] = { ");
+        for (int i = 1; i < n; i++) {
+          snprintf (buf, sizeof (buf), "%s(void *) &__a%d", i > 1 ? ", " : "", i);
+          varr_str_push (sb, buf);
+        }
+        varr_str_push (sb, n == 1 ? "0 };\n" : " };\n");
+        snprintf (tt, sizeof (tt), "%s%s", ot != NULL ? "&" : "", ot != NULL ? inject_typeinfo (c2m_ctx, ot) : "0");
+        if (void_res) {
+          snprintf (buf, sizeof (buf), "  __cy_refl_dispatch (__m, __o, %s, 0, 0, %d, __ty, __v);\n}\n;\n",
+                    tt, n - 1);
+        } else if (str_res) {
+          snprintf (buf, sizeof (buf),
+                    "  return __cy_refl_dispatch (__m, __o, %s, &%s, 0, %d, __ty, __v);\n}\n;\n", tt,
+                    inject_typeinfo (c2m_ctx, res_t), n - 1);
+        } else {
+          char rtt[320];
+          refl_type_text (res_t, rtt, sizeof (rtt));
+          snprintf (buf, sizeof (buf),
+                    "  %s__res = 0;\n  __cy_refl_dispatch (__m, __o, %s, &%s, (void *) &__res, %d, __ty, __v);\n"
+                    "  return __res;\n}\n;\n",
+                    rtt, tt, inject_typeinfo (c2m_ctx, res_t), n - 1);
+        }
+        varr_str_push (sb, buf);
+        VARR_PUSH (char, sb, '\0');
+        if (c2m_options->debug_p) fprintf (stderr, "=== Invoke helper ===\n%s\n", VARR_ADDR (char, sb));
+        inject_items_before_current (c2m_ctx, parse_synth_items (c2m_ctx, VARR_ADDR (char, sb)));
+        VARR_DESTROY (char, sb);
+      }
+      /* name (&m or m, obj, args...) with the original (unchecked) nodes */
+      nargs = new_node (c2m_ctx, N_LIST);
+      NL_REMOVE (callee->u.ops, recv);
+      op_append (c2m_ctx, nargs, ptr_p ? recv : new_pos_node1 (c2m_ctx, N_ADDR, POS (recv), recv));
+      while ((a = NL_HEAD (args->u.ops)) != NULL) {
+        NL_REMOVE (args->u.ops, a);
+        op_append (c2m_ctx, nargs, a);
+      }
+      call = new_pos_node2 (c2m_ctx, N_CALL, POS (r), build_id (c2m_ctx, name, POS (r)), nargs);
+      {
+        DLIST_LINK (node_t) saved_link = r->op_link;
+        check (c2m_ctx, call, NULL);
+        *r = *call;
+        r->op_link = saved_link;
+      }
+      return TRUE;
     }
 
     /* Resolve a parsed generic type argument (N_POINTER / N_INT ... / N_ID) to a
@@ -8338,6 +8865,18 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       *t2 = (*e2)->type;
     }
 
+    /* `x.Invoke (...)` / `x->Invoke (...)` (syntactically). */
+    static int invoke_call_p (node_t n) {
+      node_t callee, mid;
+      if (n == NULL || n->code != N_CALL || (callee = NL_HEAD (n->u.ops)) == NULL
+          || (callee->code != N_FIELD && callee->code != N_DEREF_FIELD))
+        return FALSE;
+      mid = NL_NEXT (NL_HEAD (callee->u.ops));
+      return mid != NULL && mid->code == N_ID && strcmp (mid->u.s.s, "Invoke") == 0;
+    }
+
+    static int try_rewrite_invoke (c2m_ctx_t c2m_ctx, node_t r, node_t context);
+
     static void process_type_bin_ops (c2m_ctx_t c2m_ctx, node_t r, node_t *op1, node_t *op2,
                                       struct expr **e2, struct type **t2, node_t context) {
       *op1 = NL_HEAD (r->u.ops);
@@ -8345,6 +8884,11 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       check (c2m_ctx, *op1, context);
       if (r->code == N_CAST && (*op1)->attr != NULL)
         func_prime_lambda (c2m_ctx, *op2, ((struct decl_spec *) (*op1)->attr)->type);
+      if (r->code == N_CAST && (*op1)->attr != NULL && invoke_call_p (*op2))
+        {
+          check_ctx_t check_ctx = c2m_ctx->check_ctx;
+          invoke_cast_type = ((struct decl_spec *) (*op1)->attr)->type;
+        }
       check (c2m_ctx, *op2, context);
       *e2 = (*op2)->attr;
       *t2 = (*e2)->type;
@@ -9284,6 +9828,15 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         if (top_list_p) module_items_root = r;
         for (node_t n = NL_HEAD (r->u.ops); n != NULL; n = NL_NEXT (n)) {
           if (top_list_p) curr_module_item = n;
+          /* [[reflect]] (OOP 5c): the Invoke runtime goes in right after the
+             prelude -- before any method table or Invoke helper uses it, and
+             while no TypeInfo batch is being built (it makes records). */
+          if (top_list_p && c2m_ctx->parse_ctx->n_reflect_classes > 0) {
+            const char *fn = POS (n).fname;
+            int in_prelude = fn != NULL && strcmp (fn, "<exception-prelude>") == 0;
+            if (in_prelude) prelude_seen_p = TRUE;
+            else if (prelude_seen_p) ensure_reflect_runtime (c2m_ctx);
+          }
           check (c2m_ctx, n, r);
         }
         if (top_list_p) {
@@ -11740,6 +12293,14 @@ if (base != NULL && base->code == N_ID) {
         int json_p = FALSE;
 
         op1 = NL_HEAD(r->u.ops);
+        /* m.Invoke (obj, args...) on a MethodInfo (OOP 5c) */
+        if (invoke_call_p (r)) {
+          if (try_rewrite_invoke (c2m_ctx, r, context)) {
+            e = r->attr;
+            break;
+          }
+          op1 = NL_HEAD (r->u.ops);
+        }
         /* is_pointer<T>: compiler intrinsic that returns 1 if T is a pointer type,
            0 otherwise. Used by generic collection destructors to conditionally
            delete pointer elements when the collection owns them.

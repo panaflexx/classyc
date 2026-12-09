@@ -2021,6 +2021,7 @@ typedef struct class_type_meta {
   node_t class_node;
   type_kind_t kind;
   unsigned copyable_no_release_p : 1; /* [[copyable_no_release]] on the class */
+  unsigned reflect_p : 1;             /* [[reflect]]: TypeInfo gets a method table (OOP 5c) */
   unsigned kind_valid_p : 1;
   unsigned has_user_dtor_p : 1;
   unsigned dtor_releases_p : 1; /* dtor AST calls free/delete/… */
@@ -2054,6 +2055,7 @@ struct parse_ctx {
   int last_member_prop_p;
   VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
   VARR (cstr_t) * failed_specs; /* Name<Args> rejected by a constraint: check stays quiet */
+  int n_reflect_classes;        /* [[reflect]] classes (OOP 5c): check adds the Invoke runtime */
   /* Member lists of classes whose constructors run the field initializers
      (gen then skips its own initializer stores when it calls a constructor). */
   VARR (node_t) * ctor_init_classes;
@@ -2751,6 +2753,21 @@ static int attr_list_has_da_ignore (node_t attrs) {
             || strcmp (aname->u.s.s, "classyc_da_ignore") == 0))
       return 1;
   }
+  return 0;
+}
+
+/* True if attribute list ATTRS (same shapes as attr_list_has_da_ignore) names
+   attribute NAME. */
+static int attr_list_has_name (node_t attrs, const char *name) {
+  if (attrs == NULL) return 0;
+  if (attrs->code == N_ATTR) {
+    node_t aname = NL_HEAD (attrs->u.ops);
+    return aname != NULL && aname->code == N_ID && aname->u.s.s != NULL
+           && strcmp (aname->u.s.s, name) == 0;
+  }
+  if (attrs->code != N_LIST) return 0;
+  for (node_t aa = NL_HEAD (attrs->u.ops); aa != NULL; aa = NL_NEXT (aa))
+    if (attr_list_has_name (aa, name)) return 1;
   return 0;
 }
 
@@ -5514,8 +5531,12 @@ D (declaration) {
       for (node_t spec_node = NL_HEAD (spec->u.ops); spec_node != NULL;
            spec_node = NL_NEXT (spec_node)) {
         if (spec_node->code == N_CLASS) {
+          class_type_meta_t *cm;
           VARR_PUSH (node_t, parsed_classes, spec_node);
           class_type_meta_register (c2m_ctx, spec_node, marked);
+          if (lead_attrs != NULL && attr_list_has_name (lead_attrs, "reflect")
+              && (cm = class_type_meta_find_ctx (c2m_ctx, spec_node)) != NULL)
+            cm->reflect_p = 1, parse_ctx->n_reflect_classes++;
           break;
         }
       }
@@ -10493,6 +10514,7 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   parse_ctx->last_member_prop_p = FALSE;
   VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->failed_specs, alloc, 4);
+  parse_ctx->n_reflect_classes = 0;
   VARR_CREATE (node_t, parse_ctx->ctor_init_classes, alloc, 16);
   parse_ctx->curr_class_base = NULL;
   parse_ctx->catch_depth = 0;
@@ -10523,11 +10545,25 @@ static const char *const exception_prelude =
      one static TypeInfo record per type, synthesized on first use (check.c,
      inject_typeinfo).  Field order and offsets are the class/struct layout. */
   "class TypeInfo;\n"
+  "class MethodInfo;\n"
   "class FieldInfo { const char *Name; TypeInfo *Type; unsigned long Offset; };\n"
   "class TypeInfo {\n"
   "  const char *Name; unsigned long Size; int Kind; TypeInfo *Elem;\n"
   "  FieldInfo *Fields; int NFields; TypeInfo *Base;\n"
   "  void **VTable; void *Free;\n"
+  /* [[reflect]] classes (OOP 5c): the methods the class declares. */
+  "  MethodInfo **Methods; int NMethods;\n"
+  /* polymorphic classes: offset of the object's TypeInfo header + 1 */
+  "  long Header;\n"
+  "  MethodInfo *Method (const char *name) {\n"
+  "    for (TypeInfo *t = this; t != 0; t = t.Base)\n"
+  "      for (int i = 0; i < t.NMethods; i++) {\n"
+  "        const char *a = t.Methods[i].Name, *b = name;\n"
+  "        while (*a != 0 && *a == *b) { a++; b++; }\n"
+  "        if (*a == *b) return t.Methods[i];\n"
+  "      }\n"
+  "    return 0;\n"
+  "  }\n"
   "  int Is (TypeInfo *t) {\n"
   "    for (TypeInfo *p = this; p != 0; p = p.Base) if (p == t) return 1;\n"
   "    return 0;\n"
@@ -10547,6 +10583,16 @@ static const char *const exception_prelude =
   "    }\n"
   "    return 0;\n"
   "  }\n"
+  "};\n"
+  /* A method of a [[reflect]] class (OOP 5c).  Call is the thunk
+     String (MethodInfo *, void *obj, TypeInfo *rt, void *res, TypeInfo **ty,
+     void **v) synthesized with the table, or 0 when a parameter or the result
+     has a type Invoke can't convert.  `(T) m.Invoke (obj, args...)` is
+     lowered by check (and the dispatch code synthesized) only in programs
+     that use it. */
+  "class MethodInfo {\n"
+  "  const char *Name; TypeInfo *DeclaringType; TypeInfo *Return;\n"
+  "  TypeInfo **Params; int NParams; int Static; void *Call;\n"
   "};\n"
   "enum { TypeKind_Basic = 1, TypeKind_Pointer = 2, TypeKind_Struct = 3, TypeKind_Class = 4,\n"
   "       TypeKind_Enum = 5, TypeKind_Array = 6, TypeKind_Function = 7, TypeKind_Union = 8,\n"
@@ -10583,7 +10629,9 @@ static const char *const exception_prelude =
   "class KeyException : Exception { KeyException () { } KeyException (String m) : base (m) { }\n"
   "  KeyException (String m, Exception *inner) : base (m, inner) { } };\n"
   "class InvalidOperationException : Exception { InvalidOperationException () { } InvalidOperationException (String m) : base (m) { }\n"
-  "  InvalidOperationException (String m, Exception *inner) : base (m, inner) { } };\n";
+  "  InvalidOperationException (String m, Exception *inner) : base (m, inner) { } };\n"
+  "class ArgumentException : Exception { ArgumentException () { } ArgumentException (String m) : base (m) { }\n"
+  "  ArgumentException (String m, Exception *inner) : base (m, inner) { } };\n";
 
 static void add_standard_includes (c2m_ctx_t c2m_ctx) {
   const char *str, *name;
