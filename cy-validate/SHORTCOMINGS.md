@@ -248,6 +248,15 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Generic methods were second-class.** A bare member name in one was
+  "undeclared" (only `this.x` worked); `T Pick<T> (...)` inside a class
+  broke the whole class ("'class' is a reserved keyword"); a generic
+  method of a non-generic class was "not found"; a static one had "no
+  static method"; one declared in a base class had "no member"; a bare
+  recursive call was an unresolved import; `xs.Count ()` inside a method
+  named `Count<T>` called the method itself; `T` wasn't inferred from a
+  `List<T>` argument.
+  `val-072-generic-methods.cy`.
 - **At -O3 (the AOT default), locals read in a `catch` could be stale or
   garbage.** MIR-gen's GVN kept the value of a stack slot whose address
   never escapes in a register across calls, including `_setjmp`, so after

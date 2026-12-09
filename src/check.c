@@ -94,6 +94,7 @@ struct check_ctx {
   node_t module_items_root;
   node_t ti_anchor; /* last module item holding synthesized TypeInfo data */
   struct type *invoke_cast_type; /* `(T) m.Invoke (...)`: T, for the Invoke rewrite (OOP 5c) */
+  node_t implicit_this_class; /* a generic method specialization's class (bare member names) */
   int prelude_seen_p;            /* the top-level walk has reached the prelude */
   /* When non-zero (set across the module's first check pass), method bodies
      of class members are queued in `pending_method_bodies` instead of being
@@ -127,6 +128,7 @@ struct check_ctx {
 #define module_items_root check_ctx->module_items_root
 #define ti_anchor check_ctx->ti_anchor
 #define invoke_cast_type check_ctx->invoke_cast_type
+#define implicit_this_class check_ctx->implicit_this_class
 #define prelude_seen_p check_ctx->prelude_seen_p
 #define curr_lambda_def check_ctx->curr_lambda_def
 #define in_unowned_p check_ctx->in_unowned_p
@@ -5928,7 +5930,27 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def) {
   curr_scope = top_scope;
   curr_class = NULL;
   curr_lambda_def = func_def;
-  check (c2m_ctx, func_def, NULL);
+  {
+    /* A generic method, materialized as a free function with `this` first:
+       bare member names in it mean `this.m`, as in any method. */
+    parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+    node_t saved_itc = implicit_this_class;
+    implicit_this_class = NULL;
+    for (size_t k = 0; generic_method_specs != NULL
+                       && k < VARR_LENGTH (generic_method_spec_t, generic_method_specs);
+         k++) {
+      generic_method_spec_t *ms = &VARR_ADDR (generic_method_spec_t, generic_method_specs)[k];
+      if (ms->fn == func_def && ms->class_name != NULL) {
+        node_t cid = build_id (c2m_ctx, ms->class_name, POS (func_def));
+        node_t tag = find_def (c2m_ctx, S_TAG, cid, top_scope, NULL);
+        if (tag == NULL) tag = find_def (c2m_ctx, S_REGULARS, cid, top_scope, NULL);
+        if (tag != NULL && tag->code == N_CLASS) implicit_this_class = tag;
+        break;
+      }
+    }
+    check (c2m_ctx, func_def, NULL);
+    implicit_this_class = saved_itc;
+  }
   curr_lambda_def = saved_lambda_def;
   VARR_TRUNC (decl_t, func_decls_for_allocation, 0);
   for (i = 0; i < fda_len; i++) VARR_PUSH (decl_t, func_decls_for_allocation, fda_save[i]);
@@ -7563,6 +7585,66 @@ static node_t build_seq_type_arg (c2m_ctx_t c2m_ctx, struct type *el, pos_t pos)
    arguments ARG_LIST (already checked) wherever a parameter is declared as a
    bare `U x` or `U *x`; OUT[i] stays as it is for a parameter not found that
    way (or already set).  Used for generic methods (OOP 5d). */
+/* A parameter `C<..T..> x` / `C<..T..> *x` (TNAME is the template's mangled
+   placeholder, e.g. __generic_List_T) and an argument of type ARG_T (a
+   specialization such as __generic_List_int, after the declarator's pointer
+   levels): bind each type parameter in TNAME from the specialization's
+   arguments.  The slots of C that hold a type parameter are found by trying
+   each assignment until the mangled names agree. */
+/* The generic method template NAME of class TAG or its nearest base that has
+   one; *OWNER (if given) gets the class that declares it. */
+static generic_method_tmpl_t *class_generic_method (c2m_ctx_t c2m_ctx, node_t tag, const char *name,
+                                                    node_t *owner) {
+  for (; tag != NULL; tag = class_base_of (c2m_ctx, tag)) {
+    node_t tid = TAG_ID (tag);
+    const char *cn = (tid != NULL && tid->code == N_ID) ? tid->u.s.s : NULL;
+    generic_spec_t *gsp = (cn != NULL) ? find_generic_spec_by_name (c2m_ctx, cn) : NULL;
+    generic_method_tmpl_t *mt
+      = cn != NULL ? get_generic_method_template (c2m_ctx, gsp != NULL ? gsp->orig_name : cn, name)
+                   : NULL;
+    if (mt != NULL) {
+      if (owner != NULL) *owner = tag;
+      return mt;
+    }
+  }
+  return NULL;
+}
+
+static void infer_from_generic_class_arg (c2m_ctx_t c2m_ctx, const char *tname, node_t tdeclr,
+                                          struct type *arg_t, int n_tp,
+                                          const char *const *tps, node_t *out) {
+  generic_spec_t *gsp;
+  node_t tag, tid, ids[4];
+  int choice[4], n, total = 1;
+
+  if (tdeclr != NULL && tdeclr->code == N_DECL && DECL_LIST (tdeclr) != NULL)
+    for (node_t d = NL_HEAD (DECL_LIST (tdeclr)->u.ops); d != NULL; d = NL_NEXT (d)) {
+      if (d->code != N_POINTER) return;
+      if (arg_t->mode != TM_PTR) return;
+      arg_t = arg_t->u.ptr_type;
+    }
+  if (arg_t->mode != TM_CLASS || (tag = arg_t->u.tag_type) == NULL) return;
+  tid = TAG_ID (tag);
+  if (tid == NULL || tid->code != N_ID) return;
+  if ((gsp = find_generic_spec_by_name (c2m_ctx, tid->u.s.s)) == NULL) return;
+  n = gsp->n_args;
+  if (n <= 0 || n > 4 || n_tp <= 0 || n_tp > 4) return;
+  for (int i = 0; i < n; i++) total *= n_tp + 1;
+  for (int code = 0; code < total; code++) {
+    int c = code;
+    for (int i = 0; i < n; i++) {
+      choice[i] = c % (n_tp + 1) - 1; /* -1: the concrete argument */
+      c /= n_tp + 1;
+      ids[i] = choice[i] < 0 ? gsp->args[i]
+                             : build_id (c2m_ctx, tps[choice[i]], POS (gsp->args[i]));
+    }
+    if (strcmp (mangle_generic_name (c2m_ctx, gsp->orig_name, n, ids), tname) != 0) continue;
+    for (int i = 0; i < n; i++)
+      if (choice[i] >= 0 && out[choice[i]] == NULL) out[choice[i]] = gsp->args[i];
+    return;
+  }
+}
+
 static void infer_bare_type_params (c2m_ctx_t c2m_ctx, node_t func_node, int n_tp,
                                     const char *const *tps, node_t arg_list, node_t *out,
                                     pos_t pos) {
@@ -7584,6 +7666,10 @@ static void infer_bare_type_params (c2m_ctx_t c2m_ctx, node_t func_node, int n_t
     if (specs == NULL || specs->code != N_LIST) continue;
     only = NL_HEAD (specs->u.ops);
     if (only == NULL || only->code != N_ID || NL_NEXT (only) != NULL) continue;
+    if (strncmp (only->u.s.s, "__generic_", 10) == 0) { /* List<T> x / List<T> *x */
+      infer_from_generic_class_arg (c2m_ctx, only->u.s.s, tdeclr, ae->type, n_tp, tps, out);
+      continue;
+    }
     for (int i = 0; i < n_tp; i++)
       if (tps[i] != NULL && strcmp (only->u.s.s, tps[i]) == 0) pi = i;
     if (pi < 0 || out[pi] != NULL) continue;
@@ -9548,17 +9634,44 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       node_t class_tag, this_id, member_id;
       symbol_t sym;
 
-      if (r->code != N_ID || curr_class == NULL) return FALSE;
-      /* Resolve curr_class to the actual N_CLASS tag node. */
-      class_tag = (curr_class->code == N_CLASS) ? curr_class : NULL;
+      node_t cc = curr_class != NULL ? curr_class : implicit_this_class;
+      if (r->code != N_ID || cc == NULL) return FALSE;
+      /* Resolve the class to the actual N_CLASS tag node. */
+      class_tag = (cc->code == N_CLASS) ? cc : NULL;
       if (class_tag == NULL) {
-        node_t cid = NL_HEAD (curr_class->u.ops);
+        node_t cid = NL_HEAD (cc->u.ops);
         if (cid != NULL && cid->code == N_ID) {
           class_tag = find_def (c2m_ctx, S_REGULARS, cid, curr_scope, NULL);
           if (class_tag == NULL) class_tag = find_def (c2m_ctx, S_TAG, cid, curr_scope, NULL);
         }
       }
       if (class_tag == NULL || class_tag->code != N_CLASS) return FALSE;
+      /* A generic method of this class or a base: templates aren't class
+         members, so look them up by name.  Static: `C.m`, else `this.m`. */
+      {
+        node_t owner = NULL;
+        generic_method_tmpl_t *gmt = class_generic_method (c2m_ctx, class_tag, r->u.s.s, &owner);
+        node_t ctid = owner != NULL ? TAG_ID (owner) : NULL;
+        const char *cn = ctid != NULL && ctid->code == N_ID ? ctid->u.s.s : NULL;
+        if (gmt == NULL || cn == NULL) goto not_generic;
+        member_id = new_str_node (c2m_ctx, N_ID, r->u.s, POS (r));
+        if (gmt->is_static) {
+          node_t cls_id = build_id (c2m_ctx, cn, POS (r));
+          r->code = N_FIELD;
+          DLIST_INIT (node_t, r->u.ops);
+          op_append (c2m_ctx, r, cls_id);
+        } else {
+          this_id = build_id (c2m_ctx, "this", POS (r));
+          if (find_def (c2m_ctx, S_REGULARS, this_id, curr_scope, NULL) == NULL) return FALSE;
+          r->code = N_DEREF_FIELD;
+          DLIST_INIT (node_t, r->u.ops);
+          op_append (c2m_ctx, r, this_id);
+        }
+        op_append (c2m_ctx, r, member_id);
+        r->attr = NULL;
+        return TRUE;
+      }
+    not_generic:
       /* `m` must be a data member or method registered in the class scope. */
       if (class_prop_p (c2m_ctx, class_tag, r->u.s.s)) {
         /* a property (OOP 5b): `this.P`, then the member access path */
@@ -11689,14 +11802,7 @@ if (base != NULL && base->code == N_ID) {
         /* Generic method access (Select<U>): placeholder; N_CALL monomorphizes. */
         if (op2 != NULL && op2->code == N_ID && t1->mode == TM_CLASS
             && t1->u.tag_type != NULL) {
-          node_t tid = TAG_ID (t1->u.tag_type);
-          const char *cn = (tid != NULL && tid->code == N_ID) ? tid->u.s.s : NULL;
-          const char *base = NULL;
-          generic_spec_t *gsp = (cn != NULL) ? find_generic_spec_by_name (c2m_ctx, cn) : NULL;
-          if (gsp != NULL) base = gsp->orig_name;
-          else if (cn != NULL) base = cn;
-          if (base != NULL
-              && get_generic_method_template (c2m_ctx, base, op2->u.s.s) != NULL) {
+          if (class_generic_method (c2m_ctx, t1->u.tag_type, op2->u.s.s, NULL) != NULL) {
             e->type->mode = TM_BASIC;
             e->type->u.basic_type = TP_VOID;
             e->u.lvalue_node = NULL;
@@ -13478,6 +13584,53 @@ if (base != NULL && base->code == N_ID) {
 	                if (!func_def)
 	                  func_def = find_def(c2m_ctx, S_REGULARS, method_id, class_node, NULL);
 	                if (!func_def || func_def->code != N_FUNC_DEF) {
+	                  /* A static generic method: C.M<T> (...) or C.M (...) with T
+	                     inferred.  Specialize it and call the free function. */
+	                  generic_method_tmpl_t *smt
+	                    = get_generic_method_template (c2m_ctx, obj->u.s.s, method_id->u.s.s);
+	                  if (smt != NULL && smt->is_static) {
+	                    parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+	                    node_t targs = NL_NEXT (method_id), margs[4] = {NULL, NULL, NULL, NULL};
+	                    node_t spec_id, call;
+	                    int n_margs = 0;
+	                    size_t pend_mark;
+	                    unsigned errs = n_errors;
+	                    DLIST_LINK (node_t) saved_link = r->op_link;
+	                    if (targs != NULL && targs->code == N_LIST) {
+	                      for (node_t ta = NL_HEAD (targs->u.ops); ta != NULL && n_margs < 4;
+	                           ta = NL_NEXT (ta))
+	                        margs[n_margs++] = ta;
+	                    } else {
+	                      infer_bare_type_params (c2m_ctx, smt->func_node, smt->n_type_params,
+	                                              smt->type_params, arg_list, margs, POS (r));
+	                      for (; n_margs < smt->n_type_params && margs[n_margs] != NULL; n_margs++)
+	                        ;
+	                    }
+	                    if (n_margs < smt->n_type_params) {
+	                      error (c2m_ctx, POS (r),
+	                             "cannot infer type arguments for generic method '%s' (use explicit <Type>)",
+	                             method_id->u.s.s);
+	                      break;
+	                    }
+	                    pend_mark = VARR_LENGTH (node_t, pending_lambdas);
+	                    spec_id = get_or_create_generic_method_specialization (
+	                      c2m_ctx, obj->u.s.s, obj->u.s.s, 0, NULL, smt, n_margs, margs, POS (r));
+	                    materialize_pending_specs (c2m_ctx, pend_mark);
+	                    if (spec_id == NULL || spec_id->code != N_ID) {
+	                      if (n_errors == errs)
+	                        error (c2m_ctx, POS (r), "failed to specialize generic method '%s'",
+	                               method_id->u.s.s);
+	                      break;
+	                    }
+	                    NL_REMOVE (r->u.ops, arg_list);
+	                    call = new_pos_node2 (c2m_ctx, N_CALL, POS (r),
+	                                          build_id (c2m_ctx, spec_id->u.s.s, POS (r)), arg_list);
+	                    check (c2m_ctx, call, context);
+	                    *r = *call;
+	                    r->op_link = saved_link;
+	                    e = r->attr;
+	                    break;
+	                  }
 	                  error(c2m_ctx, POS(r), "class %s has no static method %s",
 	                        obj->u.s.s, method_id->u.s.s);
 	                  break;
@@ -13616,16 +13769,31 @@ if (base != NULL && base->code == N_ID) {
 		                   or xs->Select(fn) with U inferred from fn's return type. */
 		                if (method_id != NULL && method_id->code == N_ID) {
 		                  node_t tag = obj_type->u.tag_type;
-		                  node_t tid = (tag != NULL) ? TAG_ID (tag) : NULL;
-		                  const char *cn = (tid != NULL && tid->code == N_ID) ? tid->u.s.s : NULL;
-		                  generic_spec_t *gsp
-		                    = (cn != NULL) ? find_generic_spec_by_name (c2m_ctx, cn) : NULL;
-		                  const char *base = (gsp != NULL) ? gsp->orig_name : cn;
-		                  generic_method_tmpl_t *mt
-		                    = (base != NULL)
-		                        ? get_generic_method_template (c2m_ctx, base, method_id->u.s.s)
-		                        : NULL;
-		                  if (mt != NULL && gsp != NULL) {
+		                  node_t tid;
+		                  const char *cn, *base;
+		                  generic_spec_t *gsp;
+		                  generic_method_tmpl_t *mt;
+		                  /* The object's class, then its bases (an inherited generic
+		                     method: `this` converts to the base pointer). */
+		                  for (;;) {
+		                    tid = (tag != NULL) ? TAG_ID (tag) : NULL;
+		                    cn = (tid != NULL && tid->code == N_ID) ? tid->u.s.s : NULL;
+		                    gsp = (cn != NULL) ? find_generic_spec_by_name (c2m_ctx, cn) : NULL;
+		                    base = (gsp != NULL) ? gsp->orig_name : cn;
+		                    mt = (base != NULL)
+		                           ? get_generic_method_template (c2m_ctx, base, method_id->u.s.s)
+		                           : NULL;
+		                    if (mt != NULL || tag == NULL) break;
+		                    if ((tag = class_base_of (c2m_ctx, tag)) == NULL) {
+		                      tag = obj_type->u.tag_type;
+		                      tid = TAG_ID (tag);
+		                      cn = (tid != NULL && tid->code == N_ID) ? tid->u.s.s : NULL;
+		                      gsp = (cn != NULL) ? find_generic_spec_by_name (c2m_ctx, cn) : NULL;
+		                      base = (gsp != NULL) ? gsp->orig_name : cn;
+		                      break;
+		                    }
+		                  }
+		                  if (mt != NULL) {
 		                    node_t explicit_targs = NL_NEXT (method_id); /* third FIELD child */
 		                    node_t margs[4] = {NULL, NULL, NULL, NULL};
 		                    int n_margs = 0;
@@ -13682,7 +13850,8 @@ if (base != NULL && base->code == N_ID) {
 		                                      size_t pend_mark = VARR_LENGTH (node_t, pending_lambdas);
 		                                      unsigned gm_errs = n_errors;
 		                                      node_t spec_id = get_or_create_generic_method_specialization (
-		                        c2m_ctx, base, cn, gsp->n_args, gsp->args, mt, n_margs, margs,
+		                        c2m_ctx, base, cn, gsp != NULL ? gsp->n_args : 0,
+		                        gsp != NULL ? gsp->args : NULL, mt, n_margs, margs,
 		                        POS (r));
 		                      materialize_pending_specs (c2m_ctx, pend_mark);
 		                      if (spec_id == NULL && n_errors != gm_errs) break; /* a constraint error */

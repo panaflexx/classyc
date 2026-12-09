@@ -557,6 +557,10 @@ A type parameter of a generic class, function or method can name a base
 class or an interface. A type argument that doesn't meet it is one error
 at the use, instead of errors from inside the expanded body.
 
+Generic methods work like any other method: in any class, `static` or
+not, with bare member names (`Offset` for `this.Offset`) and the type
+parameter as the return type (`T Pick<T> (T a, T b)`).
+
 ### Reflection
 
 ```c
@@ -825,7 +829,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (73 programs):
+**[`cy-validate/`](cy-validate/)** (74 programs):
 
 ```bash
 sh cy-validate/run-validate.sh
@@ -865,14 +869,12 @@ monomorphizes.
 
 ## Honest limits
 
-- Generic functions infer type arguments (`Max(3, 5)`).
-  `Max<int>(3, 5)` and signatures like `List<T> Sort<T>(List<T>)` are
-  not there yet.
+- Generic functions and methods infer type arguments (`Max(3, 5)`,
+  also from a `List<T>` argument); explicit type arguments on a call
+  (`Max<int>(3, 5)`) don't parse yet.
 - `dict` cannot be assigned an array literal.
 - JSON bind does not yet fill `Map<K,V>*` fields.
 - `attach` is a reserved statement with no runtime effect.
-- Exception names exist only at compile time; the runtime stores
-  integer ids.
 - This is a working compiler with a validation suite, not a promise
   that every C corner or every collection edge is done. Read
   `SHORTCOMINGS.md` before betting a service on a dark corner.

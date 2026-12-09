@@ -1963,6 +1963,8 @@ DEF_VARR (generic_method_tmpl_t);
 
 typedef struct {
   const char *spec_name;       /* "__genmeth_List_int_Select_String" */
+  node_t fn;                   /* the specialized N_FUNC_DEF */
+  const char *class_name;      /* its class (for implicit `this`), NULL if static */
 } generic_method_spec_t;
 
 DEF_VARR (generic_method_spec_t);
@@ -4273,8 +4275,7 @@ static node_t get_or_create_generic_method_specialization (
   generic_tmpl_t *ctmpl;
 
   if (mt == NULL || mt->func_node == NULL) return NULL;
-  ctmpl = get_generic_template (c2m_ctx, class_name);
-  if (ctmpl == NULL) return NULL;
+  ctmpl = get_generic_template (c2m_ctx, class_name); /* NULL: a plain class */
   if (!type_args_meet_constraints_p (c2m_ctx, "method", mt->method_name, n_margs, mt->type_params,
                                      mt->constraints, margs, pos))
     return NULL;
@@ -4293,7 +4294,7 @@ static node_t get_or_create_generic_method_specialization (
 
   /* Combine class type params + method type params for substitution. */
   n_all = 0;
-  for (i = 0; i < ctmpl->n_type_params && n_all < 8; i++) {
+  for (i = 0; ctmpl != NULL && i < ctmpl->n_type_params && n_all < 8; i++) {
     all_param_names[n_all] = ctmpl->type_params[i];
     all_params_nodes[n_all] = (i < n_cargs) ? cargs[i] : new_pos_node (c2m_ctx, N_INT, pos);
     n_all++;
@@ -4306,8 +4307,15 @@ static node_t get_or_create_generic_method_specialization (
 
   {
     size_t _xref_mark = VARR_LENGTH (generic_crossref_t, generic_crossrefs);
-    node_t spec_fn = specialize_node (c2m_ctx, mt->func_node, mt->method_name, spec_name,
+    /* Rename only the declarator: specialize_node renames every identifier
+       equal to its orig_name, which for a method would also hit member calls
+       of the same name (`xs.Count ()` inside `Count<T>`). */
+    node_t spec_fn = specialize_node (c2m_ctx, mt->func_node, "\001", spec_name,
                                       n_all, all_param_names, all_params_nodes);
+    if (spec_fn != NULL && spec_fn->code == N_FUNC_DEF) {
+      node_t sdecl = NL_EL (spec_fn->u.ops, 1), sid = sdecl != NULL ? NL_HEAD (sdecl->u.ops) : NULL;
+      if (sid != NULL && sid->code == N_ID) sid->u.s = build_id (c2m_ctx, spec_name, pos)->u.s;
+    }
     if (spec_fn == NULL) {
       error (c2m_ctx, pos, "cannot instantiate generic method '%s.%s'",
              class_name, mt->method_name);
@@ -4329,6 +4337,8 @@ static node_t get_or_create_generic_method_specialization (
     {
       generic_method_spec_t ms;
       ms.spec_name = spec_name;
+      ms.fn = spec_fn;
+      ms.class_name = mt->is_static ? NULL : class_spec_name;
       VARR_PUSH (generic_method_spec_t, generic_method_specs, ms);
     }
     VARR_PUSH (node_t, pending_lambdas, spec_fn);
@@ -10711,18 +10721,33 @@ static void pre_register_class_tpnames (c2m_ctx_t c2m_ctx) {
    0 (file scope) and only when the full `<...>(` shape matches, so an ordinary
    comparison `a < b` at file scope (rare, and not followed by `> (`) is left
    alone.  tpname_add is idempotent. */
+/* Also inside class bodies (generic methods: `T Pick<T> (T a, T b)`), and
+   a type parameter may carry a constraint (`<T : Sized>`). */
 static void pre_register_generic_fn_tpnames (c2m_ctx_t c2m_ctx) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   size_t n = VARR_LENGTH (token_t, recorded_tokens);
   int brace_depth = 0;
+  /* class_body[d]: the brace that opened depth d+1 is a class body */
+  char class_body[64];
 
   if (n < 4) return;
   for (size_t i = 0; i < n; i++) {
     token_t t = VARR_GET (token_t, recorded_tokens, i);
     int c = t->code;
-    if (c == '{') { brace_depth++; continue; }
+    if (c == '{') {
+      int cls = 0;
+      /* `class Name [<...>] [: Base, ...] {`: look back to the class keyword */
+      for (size_t k = i; k > 0 && i - k < 32; k--) {
+        int pc = VARR_GET (token_t, recorded_tokens, k - 1)->code;
+        if (pc == T_CLASS) { cls = 1; break; }
+        if (pc == ';' || pc == '{' || pc == '}' || pc == '(' || pc == ')' || pc == '=') break;
+      }
+      if (brace_depth < 64) class_body[brace_depth] = cls;
+      brace_depth++;
+      continue;
+    }
     if (c == '}') { if (brace_depth > 0) brace_depth--; continue; }
-    if (brace_depth != 0) continue;
+    if (brace_depth != 0 && !(brace_depth <= 64 && class_body[brace_depth - 1])) continue;
     /* Need: ID '<' ... '>' '('  with the '<' immediately after an ID. */
     if (c != T_CMP || t->node_code != N_LT) continue;
     if (i == 0) continue;
@@ -10743,6 +10768,11 @@ static void pre_register_generic_fn_tpnames (c2m_ctx_t c2m_ctx) {
       j++;
       if (j >= n) { np = 0; break; }
       token_t nx = VARR_GET (token_t, recorded_tokens, j);
+      if (nx->code == ':' && j + 2 < n
+          && VARR_GET (token_t, recorded_tokens, j + 1)->code == T_ID) { /* `T : Base` */
+        j += 2;
+        nx = VARR_GET (token_t, recorded_tokens, j);
+      }
       if (nx->code == ',') { j++; continue; }
       if (nx->code == T_CMP && nx->node_code == N_GT) { j++; break; }
       np = 0; break;
