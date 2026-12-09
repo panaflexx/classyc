@@ -44,6 +44,7 @@
 #endif
 
 #include <stdlib.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -99,6 +100,7 @@ C2M_STR_API int c2m__str_atexit_registered = 0;
 #ifndef C2M_STR_NO_PTHREAD
 C2M_STR_API pthread_key_t c2m__str_tls_key;
 C2M_STR_API pthread_once_t c2m__str_tls_once = PTHREAD_ONCE_INIT;
+C2M_STR_API _Thread_local int c2m__str_tls_armed = 0;
 C2M_STR_API void c2m_str_cleanup (void);
 /* TSD destructor: sweep the exiting thread's registry.  __thread variables
    are still live while TSD destructors run, so this sees valid state. */
@@ -106,6 +108,7 @@ C2M_STR_API void c2m__str_tls_dtor (void *p) {
   (void) p;
   c2m_str_cleanup ();
   (void) pthread_setspecific (c2m__str_tls_key, NULL); /* disarm: no re-run */
+  c2m__str_tls_armed = 0; /* a later String in this thread's last dtors re-arms */
 }
 C2M_STR_API void c2m__str_tls_init (void) {
   (void) pthread_key_create (&c2m__str_tls_key, c2m__str_tls_dtor);
@@ -129,9 +132,13 @@ C2M_STR_API void *c2m__str_track (void *p) {
     atexit (c2m_str_cleanup); /* sweeps the calling (main) thread's registry */
   }
 #ifndef C2M_STR_NO_PTHREAD
-  /* Arm the per-thread exit sweep (idempotent, cheap). */
-  (void) pthread_once (&c2m__str_tls_once, c2m__str_tls_init);
-  (void) pthread_setspecific (c2m__str_tls_key, (void *) 1);
+  /* Arm the per-thread exit sweep, once per thread (the TSD destructor
+     disarms it, and a thread's registry is empty after its sweep). */
+  if (!c2m__str_tls_armed) {
+    (void) pthread_once (&c2m__str_tls_once, c2m__str_tls_init);
+    (void) pthread_setspecific (c2m__str_tls_key, (void *) 1);
+    c2m__str_tls_armed = 1;
+  }
 #endif
   if (c2m__str_reg_len == c2m__str_reg_cap) {
     size_t ncap = c2m__str_reg_cap == 0 ? 64 : c2m__str_reg_cap * 2;
@@ -200,13 +207,9 @@ C2M_STR_API size_t c2m__u8_seqlen (unsigned char c) {
   return 1;                         /* invalid lead */
 }
 
-/* Byte length of a NUL-terminated string (NULL -> 0). */
-C2M_STR_API size_t c2m__bytelen (const char *s) {
-  size_t n = 0;
-  if (s != NULL)
-    while (s[n] != '\0') n++;
-  return n;
-}
+/* Byte length of a NUL-terminated string (NULL -> 0).  libc strlen: this
+   runtime is compiled natively (driver, AOT runtime), never by classyc. */
+C2M_STR_API size_t c2m__bytelen (const char *s) { return s != NULL ? strlen (s) : 0; }
 
 /* Advance from s by up to `cp` code points, stopping at the terminating NUL.
    Returns a pointer into s (never NULL when s != NULL). */
@@ -237,10 +240,9 @@ C2M_STR_API char *c2m__empty_string (void) {
   return r;
 }
 
-/* Copy `n` bytes from src to dst (no libc memcpy dependency). */
+/* Copy `n` bytes from src to dst (non-overlapping). */
 C2M_STR_API void c2m__copy (char *dst, const char *src, size_t n) {
-  size_t i;
-  for (i = 0; i < n; i++) dst[i] = src[i];
+  if (n != 0) memcpy (dst, src, n);
 }
 
 /* ---- public String runtime API (imported by generated MIR code) ---- */
