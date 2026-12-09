@@ -2718,10 +2718,15 @@ static void exception_ensure_imports (c2m_ctx_t c2m_ctx) {
      records the exception and longjmps to the innermost frame (never returns). */
   rt_import (c2m_ctx, "cy_exc_throw", NULL, &cy_exc_throw_proto, &cy_exc_throw_item, 0,
              "id msg file line");
-  /* int setjmp(void *buf) - libc; emitted inline in the try-containing function
-     so it captures that frame.  Declared to return a 64-bit value (the int
-     result is zero/sign-extended in the return register on supported ABIs). */
-  rt_import (c2m_ctx, "setjmp", "cy_setjmp", &cy_setjmp_proto, &cy_setjmp_item, 1, "buf");
+  /* int _setjmp(void *buf) - libc; emitted inline in the try-containing
+     function so it captures that frame.  Declared to return a 64-bit value
+     (the int result is zero/sign-extended in the return register on
+     supported ABIs).  _setjmp, not setjmp: glibc's setjmp symbol also saves
+     the signal mask (a sigprocmask syscall, ~40x the cost of the rest of a
+     try).  Nothing longjmps out of a signal handler -- null, bounds and
+     div-by-zero errors are explicit checks that call cy_exc_throw -- so
+     there is no mask to restore. */
+  rt_import (c2m_ctx, "_setjmp", "cy_setjmp", &cy_setjmp_proto, &cy_setjmp_item, 1, "buf");
   /* void cy_exc_set_marks(size_t str_mark, size_t obj_mark, size_t defer_mark)
      - bank the String/object/defer-thunk-stack marks for the frame just
      pushed. */

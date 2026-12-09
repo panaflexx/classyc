@@ -355,31 +355,46 @@ C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) 
                                    const char *file, int line) {
   const cy_typeinfo_t *t = (const cy_typeinfo_t *) type;
   const char *msg = NULL;
-  if (obj != NULL && t != NULL)
+  /* Offsets of Message / File / Line / Inner (-1: absent), found by name
+     once per type: the last type thrown is cached, since a program usually
+     throws the same few types over and over. */
+  static const cy_typeinfo_t *off_type;
+  static long off_msg, off_file, off_line, off_inner;
+  if (obj != NULL && t != NULL && t != off_type) {
+    off_msg = off_file = off_line = off_inner = -1;
     for (int i = 0; i < t->NFields; i++) {
       const cy_fieldinfo_t *f = &t->Fields[i];
-      char *p = (char *) obj + f->Offset;
-      if (strcmp (f->Name, "Message") == 0) {
-        msg = *(const char **) p;
-      } else if (strcmp (f->Name, "File") == 0) { /* const char *: throw site */
-        if (*(const char **) p == NULL) *(const char **) p = file;
-        else file = *(const char **) p;
-      } else if (strcmp (f->Name, "Line") == 0) {
-        if (*(int *) p == 0) *(int *) p = line;
-        else line = *(int *) p;
-      } else if (strcmp (f->Name, "Inner") == 0) {
-        /* `throw new E (msg, e)` from a handler: the new object now owns the
-           handled one through Inner (~Exception deletes it), so no handler
-           may release it.  Inner sits at the same offset in every class
-           derived from Exception. */
-        for (void *in = *(void **) p; in != NULL; in = *(void **) ((char *) in + f->Offset))
-          for (size_t h = 0; h < cy__exc_handler_len; h++)
-            if (cy__exc_handlers[h].obj == in) {
-              cy__exc_handlers[h].obj = NULL;
-              cy__exc_handlers[h].free_fn = NULL;
-            }
-      }
+      if (strcmp (f->Name, "Message") == 0) off_msg = (long) f->Offset;
+      else if (strcmp (f->Name, "File") == 0) off_file = (long) f->Offset;
+      else if (strcmp (f->Name, "Line") == 0) off_line = (long) f->Offset;
+      else if (strcmp (f->Name, "Inner") == 0) off_inner = (long) f->Offset;
     }
+    off_type = t;
+  }
+  if (obj != NULL && t != NULL) {
+    char *o = (char *) obj;
+    if (off_msg >= 0) msg = *(const char **) (o + off_msg);
+    if (off_file >= 0) { /* const char *: throw site */
+      if (*(const char **) (o + off_file) == NULL) *(const char **) (o + off_file) = file;
+      else file = *(const char **) (o + off_file);
+    }
+    if (off_line >= 0) {
+      if (*(int *) (o + off_line) == 0) *(int *) (o + off_line) = line;
+      else line = *(int *) (o + off_line);
+    }
+    if (off_inner >= 0 && cy__exc_handler_len > 0)
+      /* `throw new E (msg, e)` from a handler: the new object now owns the
+         handled one through Inner (~Exception deletes it), so no handler
+         may release it.  Inner sits at the same offset in every class
+         derived from Exception. */
+      for (void *in = *(void **) (o + off_inner); in != NULL;
+           in = *(void **) ((char *) in + off_inner))
+        for (size_t h = 0; h < cy__exc_handler_len; h++)
+          if (cy__exc_handlers[h].obj == in) {
+            cy__exc_handlers[h].obj = NULL;
+            cy__exc_handlers[h].free_fn = NULL;
+          }
+  }
   if (cy__exc_current.obj != NULL && cy__exc_current.obj != obj && cy__exc_current.free_fn != NULL)
     cy__exc_current.free_fn (cy__exc_current.obj); /* replaced before any handler took it */
   cy__exc_current.id = CY_EXC_OBJECT;
