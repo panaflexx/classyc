@@ -1,8 +1,9 @@
-/* oop-3b-virtual-errors.cy — EXPECTED TO FAIL compilation (9 errors):
+/* oop-3b-virtual-errors.cy — EXPECTED TO FAIL compilation (12 errors):
  * override without a base virtual, hiding a virtual without override,
  * virtual redeclared in a derived class, overriding a sealed method,
  * sealed on a non-override, overloaded virtual, mismatched override
- * signature, instantiating an abstract class (new and by value).
+ * signature, instantiating an abstract class (new and by value), deriving
+ * from a sealed class, instantiating an `abstract class` (by value, new).
  *   ./bin/classyc -I include sketch/oop-3b-virtual-errors.cy -eg
  */
 class A {
@@ -26,7 +27,12 @@ class D : A {
     override double F() { return 1.5; }
     override int H() { return 7; }
 };
+sealed class S { int X; };
+class T2 : S { int Y; };
+abstract class Abs { int Z; };
 int main() {
+    Abs ab;
+    Abs *abp = new Abs();
     A *a = new A();
     A v;
     D *d = new D();

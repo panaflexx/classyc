@@ -44,7 +44,7 @@ abstract class Shape {
     virtual ~Shape () { printf ("~Shape(%s)\n", name); }   // implied for any polymorphic class
 
     abstract double Area ();
-    virtual String Describe () { return f"{name}: area {Area ():.2f}"; }
+    virtual String Describe () { return f"{name}: area {Area ()}"; }
 };
 
 class Circle : Shape {
@@ -493,8 +493,11 @@ Each stage stands on its own and leaves existing programs working.
       override without a base virtual, hiding a virtual without
       `override`, re-declaring `virtual`, overriding a sealed method,
       overloaded virtuals, signature mismatch, instantiating an abstract
-      class (`new`, by value, `C (...)`). Not yet: generic classes with
-      virtuals, `sealed class`. Tests: `sketch/oop-3b-virtual*.cy`.
+      class (`new`, by value, `C (...)`). `abstract class C` can't be
+      instantiated even without abstract methods; `sealed class C` can't
+      be derived from (both soft keywords, only before `class`). Not yet:
+      generic classes with virtuals. Tests: `sketch/oop-3b-virtual*.cy`,
+      `cy-validate/val-067-devirt.cy`.
 - [x] **3c. Type tests.** `x is C` / `x as C` (soft keywords, relational
       precedence): upcasts and same-class tests are static (only null
       fails); downcasts on a polymorphic class read the header through

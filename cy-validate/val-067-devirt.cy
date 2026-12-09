@@ -57,6 +57,15 @@ class Heading : Node {
 class Shape { abstract double Area(); virtual String Name() { return "shape"; } };
 class Square : Shape { double S; Square(double s) { S = s; } override double Area() { return S * S; } };
 
+/* ---- abstract and sealed classes ---------------------------------- */
+abstract class Base { String Label; Base(String l) { Label = l; } virtual int Size() { return 1; } };
+abstract class Mid : Base { Mid(String l) : base(l) { } };       /* still abstract */
+sealed class Leaf : Mid { Leaf() : base("leaf") { } override int Size() { return 7; } };
+abstract class Data { int X; };                                    /* no virtuals at all */
+class Row : Data { int Y; };
+int sealed = 2;                                                    /* still identifiers */
+int abstract(int x) { return x * 3; }
+
 /* ---- a chain where only the grandchild overrides -------------------- */
 class A { virtual int F() { return 1; } int G() { return F() + 100; } };
 class B : A { };
@@ -103,6 +112,15 @@ int main() {
     B *bb = new C();
     check(a.G() == 101 && b.G() == 101 && cc.G() == 103, "override only in a grandchild (via base method)");
     check(bb.F() == 3, "through B* to the grandchild's F");
+
+    Base *lb = new Leaf();
+    Leaf *lf = new Leaf();
+    Row row; row.X = 4; row.Y = 5;
+    Data *dp = &row;
+    check(lb.Size() == 7 && lf.Size() == 7 && strcmp(lb.Label, "leaf") == 0 && dp->X == 4,
+          "abstract and sealed classes");
+    check(sealed == 2 && abstract(2) == 6, "sealed / abstract stay usable as names");
+    delete lb; delete lf;
 
     delete doc; delete s; delete a; delete b; delete cc; delete bb;
     printf("\n=== %d passed, %d failed ===\n", passed, failed);

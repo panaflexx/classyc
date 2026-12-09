@@ -260,6 +260,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`abstract class` and `sealed class` didn't parse.** README-OOP's
+  tour used both; the parser stopped with "syntax error on { (expected
+  '{')". Now an abstract class can't be instantiated and a sealed one
+  can't be derived from. `val-067-devirt.cy`,
+  `sketch/oop-3b-virtual-errors.cy`, `cy-testhard/cy-146.cy`, `cy-148.cy`.
 - **`?:` couldn't pick class values or a String and a literal.** `c ? a :
   b` with class values, `c ? s : "lit"`, and `c ? a : move b` were
   rejected. They work now: a variable arm is copied, a temporary arm

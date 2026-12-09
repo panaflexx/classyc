@@ -8968,9 +8968,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
               && class_vslots_of (c2m_ctx, decl->decl_spec.type->u.tag_type) != NULL)
             inject_typeinfo (c2m_ctx, decl->decl_spec.type);
           if (decl->decl_spec.type->mode == TM_CLASS
-              && class_abstract_slot (c2m_ctx, decl->decl_spec.type->u.tag_type) != NULL)
-            error (c2m_ctx, POS (id), "cannot create an instance of abstract class %s (%s is abstract)",
-                   cid->u.s.s, class_abstract_slot (c2m_ctx, decl->decl_spec.type->u.tag_type));
+              && class_abstract_why (c2m_ctx, decl->decl_spec.type->u.tag_type, nm, sizeof (nm)) != NULL)
+            error (c2m_ctx, POS (id), "cannot create an instance of abstract class %s (%s)",
+                   cid->u.s.s, nm);
           /* Ban shallow copy-init of List/Map/Set (owning buffer).  Allow
              default/ctor init, `move` from an lvalue, and prvalue bind from a
              call that returns List/Map/Set by value (the first-class idiom). */
@@ -11364,9 +11364,10 @@ static int char_ptr_string_p (struct type *t) {
         }
         class_type = create_class_type (c2m_ctx, class_def);
         set_class_layout (c2m_ctx, class_def, class_type);
-        if (class_abstract_slot (c2m_ctx, class_def) != NULL)
-          error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s is abstract)",
-                 type_id->u.s.s, class_abstract_slot (c2m_ctx, class_def));
+        char why[256];
+        if (class_abstract_why (c2m_ctx, class_def, why, sizeof (why)) != NULL)
+          error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s)",
+                 type_id->u.s.s, why);
         if (class_vslots_of (c2m_ctx, class_def) != NULL) inject_typeinfo (c2m_ctx, class_type);
         e->type->mode = TM_PTR;
         e->type->u.ptr_type = class_type;
@@ -13243,9 +13244,10 @@ if (base != NULL && base->code == N_ID) {
               func_prime_args (c2m_ctx, ctor_sym.defs, ctor_sym.def_node, val_arg_list);
             for (arg = NL_HEAD (val_arg_list->u.ops); arg != NULL; arg = NL_NEXT (arg))
               check (c2m_ctx, arg, r);
-            if (class_abstract_slot (c2m_ctx, class_def) != NULL)
-              error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s is abstract)",
-                     op1->u.s.s, class_abstract_slot (c2m_ctx, class_def));
+            char why[256];
+            if (class_abstract_why (c2m_ctx, class_def, why, sizeof (why)) != NULL)
+              error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s)",
+                     op1->u.s.s, why);
             if (class_vslots_of (c2m_ctx, class_def) != NULL) {
               struct type *vt = create_class_type (c2m_ctx, class_def);
               set_class_layout (c2m_ctx, class_def, vt);

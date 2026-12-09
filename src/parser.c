@@ -2057,6 +2057,8 @@ struct parse_ctx {
   int last_member_prop_p;
   VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
   VARR (cstr_t) * failed_specs; /* Name<Args> rejected by a constraint: check stays quiet */
+  VARR (cstr_t) * sealed_classes;   /* `sealed class Name` */
+  VARR (cstr_t) * abstract_classes; /* `abstract class Name` */
   VARR (cstr_t) * file_class_names; /* every file-scope `class Name` (pre_register_class_tpnames) */
   VARR (cstr_t) * file_tparam_names; /* every generic type parameter name in the file */
   int n_reflect_classes;        /* [[reflect]] classes (OOP 5c): check adds the Invoke runtime */
@@ -6697,12 +6699,32 @@ static int class_vslot_index (c2m_ctx_t c2m_ctx, node_t c, const char *name) {
   return -1;
 }
 
-/* First abstract (unimplemented) slot name of class C, or NULL. */
-static const char *class_abstract_slot (c2m_ctx_t c2m_ctx, node_t c) {
+static int name_in_list_p (VARR (cstr_t) * v, const char *name) {
+  if (v == NULL || name == NULL) return FALSE;
+  for (size_t i = 0; i < VARR_LENGTH (cstr_t, v); i++)
+    if (strcmp (VARR_GET (cstr_t, v, i), name) == 0) return TRUE;
+  return FALSE;
+}
+
+static const char *class_node_name (node_t c) {
+  node_t id = c == NULL ? NULL : NL_HEAD (c->u.ops);
+  return id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+}
+
+/* Why class C can't be instantiated ("Area is abstract", "it is declared
+   abstract"), or NULL.  BUF holds the text. */
+static const char *class_abstract_why (c2m_ctx_t c2m_ctx, node_t c, char *buf, size_t bufsz) {
   node_t slots = class_vslots_of (c2m_ctx, c);
+  if (name_in_list_p (c2m_ctx->parse_ctx->abstract_classes, class_node_name (c))) {
+    snprintf (buf, bufsz, "it is declared abstract");
+    return buf;
+  }
   if (slots == NULL) return NULL;
   for (node_t s = NL_HEAD (slots->u.ops); s != NULL; s = NL_NEXT (s))
-    if ((intptr_t) s->attr & VSLOT_ABSTRACT) return s->u.s.s;
+    if ((intptr_t) s->attr & VSLOT_ABSTRACT) {
+      snprintf (buf, bufsz, "%s is abstract", s->u.s.s);
+      return buf;
+    }
   return NULL;
 }
 
@@ -7265,6 +7287,10 @@ DA (type_spec) {
             if (base_listed && !listed) VARR_PUSH (node_t, parse_ctx->ctor_init_classes, r);
             inherit_from_base (c2m_ctx, op1, base_class, r, pos);
           }
+          if (base_class != NULL
+              && name_in_list_p (parse_ctx->sealed_classes, class_node_name (base_class)))
+            error (c2m_ctx, pos, "%s cannot derive from %s: %s is sealed", op1->u.s.s,
+                   class_node_name (base_class), class_node_name (base_class));
           if (r != NULL && r->code == N_LIST) check_property_name_clashes (c2m_ctx, r);
           if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0)
             vslots = setup_virtuals (c2m_ctx, op1, base_class, r, vm_start, pos);
@@ -10600,6 +10626,8 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   parse_ctx->last_member_prop_p = FALSE;
   VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->failed_specs, alloc, 4);
+  VARR_CREATE (cstr_t, parse_ctx->sealed_classes, alloc, 4);
+  VARR_CREATE (cstr_t, parse_ctx->abstract_classes, alloc, 4);
   VARR_CREATE (cstr_t, parse_ctx->file_class_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->file_tparam_names, alloc, 16);
   parse_ctx->n_reflect_classes = 0;
@@ -10775,6 +10803,26 @@ static void pre_register_class_tpnames (c2m_ctx_t c2m_ctx) {
   int brace_depth = 0;
 
   if (n < 2) return;
+  /* `sealed class Name` / `abstract class Name`: remember the modifier and
+     drop its token, so the class parses as usual. */
+  {
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+      token_t t = VARR_GET (token_t, recorded_tokens, i);
+      if (t->code == T_ID && t->node != NULL && i + 2 < n
+          && VARR_GET (token_t, recorded_tokens, i + 1)->code == T_CLASS
+          && VARR_GET (token_t, recorded_tokens, i + 2)->code == T_ID
+          && (strcmp (t->node->u.s.s, "sealed") == 0 || strcmp (t->node->u.s.s, "abstract") == 0)) {
+        VARR_PUSH (cstr_t,
+                   t->node->u.s.s[0] == 's' ? parse_ctx->sealed_classes : parse_ctx->abstract_classes,
+                   VARR_GET (token_t, recorded_tokens, i + 2)->node->u.s.s);
+        continue;
+      }
+      VARR_SET (token_t, recorded_tokens, w++, t);
+    }
+    VARR_TRUNC (token_t, recorded_tokens, w);
+    n = w;
+  }
   for (size_t i = 0; i + 1 < n; i++) {
     token_t t = VARR_GET (token_t, recorded_tokens, i);
     int c = t->code;
@@ -10906,6 +10954,8 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->curr_vmeths != NULL) VARR_DESTROY (node_t, parse_ctx->curr_vmeths);
     if (parse_ctx->prop_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->prop_names);
     if (parse_ctx->failed_specs != NULL) VARR_DESTROY (cstr_t, parse_ctx->failed_specs);
+    if (parse_ctx->sealed_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->sealed_classes);
+    if (parse_ctx->abstract_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->abstract_classes);
     if (parse_ctx->file_class_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_class_names);
     if (parse_ctx->file_tparam_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_tparam_names);
     if (parse_ctx->ctor_init_classes != NULL) VARR_DESTROY (node_t, parse_ctx->ctor_init_classes);
