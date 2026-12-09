@@ -454,6 +454,59 @@ brace-init (`new List<int>{1, 2, 3}`, which calls `Add`).
 `defer` is the cleanup you write. Heap **Strings** are not your
 problem; objects you `new` are, unless you mark them `owned`.
 
+Field initializers (`int Limit = 100;`) run in every constructor, before
+its body, like C#.
+
+### Inheritance and virtual methods
+
+```c
+class Shape {
+    String Label = "shape";
+    abstract double Area ();
+    virtual String Kind () { return "shape"; }
+};
+class Rect : Shape {
+    double W, H;
+    Rect (double w, double h) : base () { W = w; H = h; }
+    override double Area () { return W * H; }
+    sealed override String Kind () { return "rect"; }
+};
+
+Shape *s = new Rect (2, 3);
+s.Area ();                         // 6, through the vtable
+if (s is Rect) { Rect *r = s as Rect; }
+```
+
+Single inheritance. `virtual`, `override`, `abstract` and `sealed` work as
+in C#. A call to a method that nothing below the receiver's type
+overrides is a direct (inlinable) call; `-fno-devirt` turns that off.
+
+### Properties
+
+```c
+class Temperature {
+    double celsius;
+    double Fahrenheit {
+        get { return celsius * 9 / 5 + 32; }
+        set { celsius = (value - 32) * 5 / 9; }
+    }
+    double Kelvin => celsius + 273.15;     // read-only, computed
+    int Samples { get; set; } = 0;         // auto-property
+    String Site { get; }                   // set only in a constructor
+    Temperature (String site) { Site = site; }
+};
+
+t.Fahrenheit = 212;   t.Samples++;   t.Samples += 2;
+```
+
+C# syntax, no keyword. Accessors can be `virtual` / `override` /
+`abstract` / `sealed`, and interfaces can declare properties
+(`double Area { get; }`). Simple getters and setters are inlined, so an
+auto-property costs what a field does. There are no access modifiers:
+for a value that is read-only outside the class, use a field and
+`T P => field;`. An assignment to a property has no value (no `a = o.P = 1`),
+and you can't take a property's address.
+
 ---
 
 ## `auto` and `for-in`
@@ -487,8 +540,9 @@ class Circle impl Drawable { /* ... */ };
 Any<Drawable> d = any<Drawable> (new Circle ());
 ```
 
-There is no `extends` / `virtual`. Structural `interface` + `impl` +
-`Any<I>` is the dispatch story.
+An interface is a contract checked at compile time; `Ref<I>` (a
+borrowed view) and `Any<I>` (an owning box) dispatch through it, with no
+inheritance needed between the classes.
 
 ---
 
@@ -731,7 +785,7 @@ The rest of `examples/` is fair game. From the repo root:
 ```
 
 Behavior claimed here is supposed to stay true in
-**[`cy-validate/`](cy-validate/)** (67 programs):
+**[`cy-validate/`](cy-validate/)** (70 programs):
 
 ```bash
 sh cy-validate/run-validate.sh

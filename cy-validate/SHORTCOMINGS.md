@@ -236,6 +236,14 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Class field initializers were ignored** (`int Lim = 100;` read 0
+  after `new`, a constructor call or a plain declaration; only arrays of
+  class values used them), and a String field initializer crashed (the
+  literal was stored as if owned). They now run in every constructor
+  before its body, once per object. `val-068-properties.cy`.
+- **Direct method calls were never MIR-inlined**, even when midopt marked
+  the method; only plain function calls were. `cy-bench/bench-oop-properties.cy`.
+
 - **A String read from a field, or stored in a global, dangled** (were
   gotchas 10 and 11) — `String from = obj.Field;` shared the field's
   buffer, which the next `obj.Field = ...` freed; a global assigned a

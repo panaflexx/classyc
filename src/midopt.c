@@ -3796,7 +3796,9 @@ static int midopt_should_inline_p (c2m_ctx_t c2m_ctx, node_t func_def) {
      marked `inline` if it wanted MIR_INLINE.  Auto-marking them on a C
      amalgamation multiplied MIR_link inlines; MIR now caps expansion, but
      still do not pile extra stamps on compiler internals. */
-  if (nm[0] == '_' && nm[1] == '_') return 0;
+  if (nm[0] == '_' && nm[1] == '_' && strncmp (nm, "__get_", 6) != 0
+      && strncmp (nm, "__set_", 6) != 0) /* property accessors (OOP 5b) are user code */
+    return 0;
   if (midopt_always_inline_name_p (nm)) return 1;
   if (midopt_ptr_into_this_ret_p (func_def)) return 0;
   /* C17: recursive functions must keep a MIR body; MIR_INLINE of self is unsafe. */

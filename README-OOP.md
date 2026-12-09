@@ -264,13 +264,16 @@ class Temperature {
         get { return celsius * 9 / 5 + 32; }
         set { celsius = (value - 32) * 5 / 9; }
     }
-    int Samples { get; private set; }        // auto-property
+    int Samples { get; set; } = 0;           // auto-property
+    String Site { get; }                     // assignable only in constructors
     double Kelvin => celsius + 273.15;       // read-only, expression-bodied
 };
 ```
 
-C# syntax, no keyword: a member whose declarator is followed by `{ get`
-/ `{ set` (or `=>`) is a property.
+C# syntax, no keyword: a member whose declarator is followed by `{` (with
+`get` / `set` inside) or `=>` is a property. There are no access
+modifiers (`private set`): for a value read-only outside the class, use
+a field and `T P => field;`.
 
 ### Generic constraints
 
@@ -527,7 +530,16 @@ Each stage stands on its own and leaves existing programs working.
         a derived class with an empty body (`class B : A { };`) now
         inherits the virtual slots, so a class below it can override.
         Tests: `sketch/oop-5a-devirt.cy`, `cy-validate/val-067-devirt.cy`.
-  - [ ] **5b. Properties.** C# syntax (see Properties above).
+  - [x] **5b. Properties.** C# syntax, no keyword, no access modifiers
+        (see Properties above). Accessors lower to methods `__get_P` /
+        `__set_P` (auto-properties get a field `__prop_P`, shown as `P` by
+        TypeInfo and `json`), so inheritance, virtual / abstract / sealed,
+        interfaces and `Ref<I>` come with them. Fixed on the way: field
+        initializers were ignored except in arrays (they now run in every
+        constructor); a String field initializer crashed; direct method
+        calls were never MIR-inlined. Tests: `sketch/oop-5b-properties.cy`,
+        `sketch/oop-5b-properties-errors.cy` (11 errors),
+        `cy-validate/val-068-properties.cy`, `cy-bench/bench-oop-properties.cy`.
   - [ ] **5c. `[[reflect]]` method tables and `Invoke`.**
   - [ ] **5d. Generic constraints.** `<T : Base>` (see above).
 

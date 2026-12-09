@@ -2038,6 +2038,15 @@ struct parse_ctx {
   VARR (node_t) * class_vslots;
   VARR (node_t) * curr_vmeths;
   int catch_depth; /* > 0 inside a catch handler: `throw;` allowed (OOP 3d) */
+  /* Properties (OOP 5b): modifier bits of the member being parsed (so a
+     `virtual` / `abstract` property can pass them to its accessors), and
+     whether the last member parsed was a property (an N_LIST of members). */
+  int curr_member_vkind;
+  int last_member_prop_p;
+  VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
+  /* Member lists of classes whose constructors run the field initializers
+     (gen then skips its own initializer stores when it calls a constructor). */
+  VARR (node_t) * ctor_init_classes;
   HTAB (tpname_t) * tpname_tab;
   VARR (node_t) * pending_lambdas; /* lambda N_FUNC_DEFs waiting for module injection */
   unsigned lambda_uid;             /* counter for unique lambda names */
@@ -6015,6 +6024,281 @@ static void inherit_from_base (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_
   }
 }
 
+/* ── Properties (OOP 5b) ─────────────────────────────────────────────────
+   C# syntax, no keyword.  A data-member declarator followed by `{` or `=>`:
+
+     T P { get { ... } set { ... } }     accessors with bodies (`value` in set)
+     T P { get => e; set => s; }         expression-bodied accessors
+     T P { get; set; } [= init;]         auto-property: hidden field __prop_P
+     T P { get; } [= init;]              read-only auto: assignable only in
+                                         the class's own constructors
+     T P => e;                           read-only, computed
+
+   lowers to ordinary methods `T __get_P ()` and `void __set_P (T value)` (plus
+   the field for auto-properties).  check turns `obj.P` / `P` into calls of
+   them; inheritance, virtual / override / abstract / sealed and
+   devirtualization come with the methods.  There are no access modifiers. */
+
+#define PROP_GET_PREFIX "__get_"
+#define PROP_SET_PREFIX "__set_"
+#define PROP_FIELD_PREFIX "__prop_"
+
+static int prop_accessor_name_p (const char *n) {
+  return n != NULL
+         && (strncmp (n, PROP_GET_PREFIX, 6) == 0 || strncmp (n, PROP_SET_PREFIX, 6) == 0);
+}
+
+/* A declarator that names a plain data member: an identifier with only
+   pointer parts (no function or array parts). */
+static int prop_declarator_p (node_t decl) {
+  node_t id, list;
+  if (decl == NULL || decl->code != N_DECL || (id = NL_HEAD (decl->u.ops)) == NULL
+      || id->code != N_ID || (list = NL_NEXT (id)) == NULL || list->code != N_LIST)
+    return FALSE;
+  for (node_t d = NL_HEAD (list->u.ops); d != NULL; d = NL_NEXT (d))
+    if (d->code != N_POINTER) return FALSE;
+  return TRUE;
+}
+
+static node_t prop_block (c2m_ctx_t c2m_ctx, pos_t pos, node_t stmt) {
+  node_t list = new_node (c2m_ctx, N_LIST);
+  if (stmt != NULL) op_append (c2m_ctx, list, stmt);
+  return new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST), list);
+}
+
+/* Declarator NAME with the pointer parts of property declarator DECL, after
+   PREFIX (an N_FUNC for accessors), all copied. */
+static node_t prop_build_declarator (c2m_ctx_t c2m_ctx, pos_t pos, const char *name, node_t decl,
+                                     node_t prefix) {
+  node_t list = new_node (c2m_ctx, N_LIST);
+  if (prefix != NULL) op_append (c2m_ctx, list, prefix);
+  for (node_t d = NL_HEAD (NL_NEXT (NL_HEAD (decl->u.ops))->u.ops); d != NULL; d = NL_NEXT (d))
+    op_append (c2m_ctx, list, parse_copy_expr (c2m_ctx, d));
+  return new_pos_node2 (c2m_ctx, N_DECL, pos, build_id (c2m_ctx, name, pos), list);
+}
+
+/* { throw new InvalidOperationException ("abstract method C.M called"); } */
+static node_t prop_abstract_body (c2m_ctx_t c2m_ctx, pos_t pos, const char *what) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  char text[400];
+  snprintf (text, sizeof (text), "abstract property %s.%s called", parse_ctx->curr_class->u.s.s,
+            what);
+  node_t msg = new_str_node (c2m_ctx, N_STR, uniq_cstr (c2m_ctx, text), pos);
+  node_t nw = new_pos_node2 (c2m_ctx, N_NEW, pos,
+                             build_id (c2m_ctx, "InvalidOperationException", pos),
+                             new_node1 (c2m_ctx, N_LIST, msg));
+  return prop_block (c2m_ctx, pos,
+                     new_pos_node3 (c2m_ctx, N_THROW, pos, new_node (c2m_ctx, N_LIST), nw,
+                                    new_node (c2m_ctx, N_IGNORE)));
+}
+
+/* Parse the rest of a property after its declarator (at `{` or `=>`).
+   Returns an N_LIST of members: [backing field,] getter[, setter]. */
+/* Class C (or a base of C) has data member NAME. */
+static node_t class_base_of (c2m_ctx_t c2m_ctx, node_t c);
+static int class_has_data_member_p (c2m_ctx_t c2m_ctx, node_t c, const char *name) {
+  for (; c != NULL; c = class_base_of (c2m_ctx, c)) {
+    node_t ml = TAG_MEMBER_LIST (c);
+    if (ml == NULL || ml->code != N_LIST) continue;
+    for (node_t m = NL_HEAD (ml->u.ops); m != NULL; m = NL_NEXT (m)) {
+      node_t d = m->code == N_MEMBER ? MEMBER_DECL (m) : NULL, id;
+      if (d != NULL && d->code == N_DECL && (id = NL_HEAD (d->u.ops)) != NULL && id->code == N_ID
+          && strcmp (id->u.s.s, name) == 0)
+        return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static node_t parse_property (c2m_ctx_t c2m_ctx, node_t spec, node_t decl) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t id = NL_HEAD (decl->u.ops), r, members = new_node (c2m_ctx, N_LIST);
+  node_t get_body = NULL, set_body = NULL, init = NULL;
+  int has_get = FALSE, has_set = FALSE, get_auto = FALSE, set_auto = FALSE;
+  int abstract_p = (parse_ctx->curr_member_vkind & 4) != 0; /* VK_ABSTRACT */
+  int in_braces = FALSE, closed = FALSE;
+  const char *pname = id->u.s.s;
+  pos_t pos = POS (decl), gpos = pos, spos = pos;
+  char nm[320];
+
+  parse_ctx->last_member_prop_p = TRUE;
+  {
+    size_t i;
+    for (i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->prop_names); i++)
+      if (strcmp (VARR_GET (cstr_t, parse_ctx->prop_names, i), pname) == 0) break;
+    if (i == VARR_LENGTH (cstr_t, parse_ctx->prop_names))
+      VARR_PUSH (cstr_t, parse_ctx->prop_names, pname);
+  }
+  if (M (T_FAT_ARROW)) { /* T P => e; */
+    r = assign_expr (c2m_ctx, FALSE);
+    if (r == err_node) goto fail;
+    get_body = prop_block (c2m_ctx, POS (r),
+                           new_pos_node2 (c2m_ctx, N_RETURN, POS (r), new_node (c2m_ctx, N_LIST), r));
+    has_get = TRUE;
+    if (!M (';')) {
+      syntax_error (c2m_ctx, "expected ';' after the property's expression");
+      goto fail;
+    }
+  } else {
+    M ('{');
+    in_braces = TRUE;
+    while (!C ('}') && !C (T_EOFILE)) {
+      pos_t apos = curr_token->pos;
+      int get_p;
+      node_t body = NULL;
+      if (C_SOFT ("get")) get_p = TRUE;
+      else if (C_SOFT ("set")) get_p = FALSE;
+      else {
+        if (C_SOFT ("private") || C_SOFT ("protected") || C_SOFT ("public") || C_SOFT ("init"))
+          error (c2m_ctx, apos,
+                 "%s: ClassyC has no access modifiers; for a property read-only outside the "
+                 "class, use a field and `T %s => field;`",
+                 curr_token->repr, pname);
+        else
+          syntax_error (c2m_ctx, "expected get or set in a property");
+        goto fail;
+      }
+      M (T_ID);
+      if ((get_p && has_get) || (!get_p && has_set)) {
+        error (c2m_ctx, apos, "property %s: duplicate %s accessor", pname, get_p ? "get" : "set");
+        goto fail;
+      }
+      if (M (';')) {
+        /* auto accessor */
+      } else if (M (T_FAT_ARROW)) {
+        r = assign_expr (c2m_ctx, FALSE);
+        if (r == err_node) goto fail;
+        if (!M (';')) {
+          syntax_error (c2m_ctx, "expected ';' after the accessor's expression");
+          goto fail;
+        }
+        body = prop_block (c2m_ctx, POS (r),
+                           get_p ? new_pos_node2 (c2m_ctx, N_RETURN, POS (r),
+                                                  new_node (c2m_ctx, N_LIST), r)
+                                 : new_pos_node2 (c2m_ctx, N_EXPR, POS (r),
+                                                  new_node (c2m_ctx, N_LIST), r));
+      } else if (C ('{')) {
+        body = compound_stmt (c2m_ctx, FALSE);
+        if (body == err_node) goto fail;
+      } else {
+        syntax_error (c2m_ctx, "expected ';', '=>' or '{' after get / set");
+        goto fail;
+      }
+      if (get_p) { has_get = TRUE; get_body = body; get_auto = body == NULL; gpos = apos; }
+      else { has_set = TRUE; set_body = body; set_auto = body == NULL; spos = apos; }
+    }
+    if (!M ('}')) {
+      syntax_error (c2m_ctx, "expected '}' at the end of the property");
+      goto fail;
+    }
+    in_braces = FALSE;
+    closed = TRUE;
+    if (!has_get) {
+      error (c2m_ctx, pos, "property %s needs a get accessor", pname);
+      goto fail;
+    }
+    if (!abstract_p && has_set && get_auto != set_auto) {
+      error (c2m_ctx, pos,
+             "property %s: give both accessors bodies, or neither ({ get; set; })", pname);
+      goto fail;
+    }
+    if (C ('=')) {
+      if (!get_auto || abstract_p) {
+        error (c2m_ctx, pos, "only an auto-property ({ get; } or { get; set; }) has an initializer");
+        goto fail;
+      }
+      M ('=');
+      r = initializer (c2m_ctx, FALSE);
+      if (r == err_node) goto fail;
+      init = r;
+      if (!M (';')) {
+        syntax_error (c2m_ctx, "expected ';' after the property's initializer");
+        goto fail;
+      }
+    }
+  }
+
+  /* Backing field of an auto-property (an override of an inherited
+     auto-property keeps using the base's field). */
+  if (get_auto && !abstract_p) {
+    snprintf (nm, sizeof (nm), PROP_FIELD_PREFIX "%s", pname);
+    if (!class_has_data_member_p (c2m_ctx, parse_ctx->curr_class_base, nm))
+    op_append (c2m_ctx, members,
+               build_shared_member (c2m_ctx, pos, spec,
+                                    prop_build_declarator (c2m_ctx, pos, nm, decl, NULL), NULL,
+                                    NULL, init != NULL ? init : new_node (c2m_ctx, N_IGNORE)));
+    snprintf (nm, sizeof (nm), PROP_FIELD_PREFIX "%s", pname);
+    if (get_body == NULL)
+      get_body = prop_block (c2m_ctx, gpos,
+                             new_pos_node2 (c2m_ctx, N_RETURN, gpos, new_node (c2m_ctx, N_LIST),
+                                            build_id (c2m_ctx, nm, gpos)));
+    if (has_set && set_body == NULL)
+      set_body = prop_block (c2m_ctx, spos,
+                             new_pos_node2 (c2m_ctx, N_EXPR, spos, new_node (c2m_ctx, N_LIST),
+                                            new_pos_node2 (c2m_ctx, N_ASSIGN, spos,
+                                                           build_id (c2m_ctx, nm, spos),
+                                                           build_id (c2m_ctx, "value", spos))));
+  }
+  if (abstract_p) {
+    snprintf (nm, sizeof (nm), "%s (get)", pname);
+    get_body = prop_abstract_body (c2m_ctx, gpos, nm);
+    if (has_set) {
+      snprintf (nm, sizeof (nm), "%s (set)", pname);
+      set_body = prop_abstract_body (c2m_ctx, spos, nm);
+    }
+  }
+
+  /* T __get_P () { ... } */
+  snprintf (nm, sizeof (nm), PROP_GET_PREFIX "%s", pname);
+  op_append (c2m_ctx, members,
+             build_func_def (c2m_ctx, gpos, parse_copy_expr (c2m_ctx, spec),
+                             prop_build_declarator (c2m_ctx, gpos, nm, decl,
+                                                    new_pos_node1 (c2m_ctx, N_FUNC, gpos,
+                                                                   new_node (c2m_ctx, N_LIST))),
+                             new_node (c2m_ctx, N_LIST), get_body));
+  /* void __set_P (T value) { ... } */
+  if (has_set) {
+    node_t param
+      = new_pos_node5 (c2m_ctx, N_SPEC_DECL, spos, parse_copy_expr (c2m_ctx, spec),
+                       prop_build_declarator (c2m_ctx, spos, "value", decl, NULL),
+                       new_node (c2m_ctx, N_IGNORE), new_node (c2m_ctx, N_IGNORE),
+                       new_node (c2m_ctx, N_IGNORE));
+    node_t fdecl
+      = new_pos_node2 (c2m_ctx, N_DECL, spos,
+                       build_id (c2m_ctx, (snprintf (nm, sizeof (nm), PROP_SET_PREFIX "%s", pname), nm), spos),
+                       new_node1 (c2m_ctx, N_LIST,
+                                  new_pos_node1 (c2m_ctx, N_FUNC, spos,
+                                                 new_node1 (c2m_ctx, N_LIST, param))));
+    op_append (c2m_ctx, members,
+               build_func_def (c2m_ctx, spos,
+                               new_node1 (c2m_ctx, N_LIST, new_pos_node (c2m_ctx, N_VOID, spos)),
+                               fdecl, new_node (c2m_ctx, N_LIST), set_body));
+  }
+  return members;
+
+fail:
+  /* Recover: skip the rest of the property (to its closing brace, or to the
+     `;` ending `=> e;` / an initializer) and drop it. */
+  if (closed && !C ('=')) return new_node (c2m_ctx, N_LIST); /* nothing left to skip */
+  {
+    int depth = in_braces ? 1 : 0;
+    while (!C (T_EOFILE)) {
+      if (depth == 0 && M (';')) break;
+      if (C ('{')) depth++;
+      else if (C ('}')) {
+        if (depth == 0) break; /* the class's own '}' */
+        if (--depth == 0) {
+          M ('}');
+          if (!C ('=')) break;
+          continue;
+        }
+      }
+      M (curr_token->code);
+    }
+  }
+  return new_node (c2m_ctx, N_LIST);
+}
+
 D (class_member_declaration_1) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r, spec, decl;
@@ -6192,6 +6476,16 @@ D (class_member_declaration_1) {
       }
     }
 
+    /* Property (OOP 5b): `T P { get ... }` or `T P => e;`. */
+    if (parse_ctx->curr_class != NULL && prop_declarator_p (decl) && (C ('{') || C (T_FAT_ARROW))) {
+      r = parse_property (c2m_ctx, spec, decl);
+      if (is_static_method) {
+        error (c2m_ctx, POS (decl), "static properties are not supported yet");
+        return new_node (c2m_ctx, N_LIST);
+      }
+      return r;
+    }
+
     // Check if this is a function definition (has a compound statement)
     if (C('{')) {
       /* Recover method-level type params (Select<U>) stashed on the declarator
@@ -6360,6 +6654,70 @@ static int base_ctor_call_stmt_p (node_t stmt) {
   return mid != NULL && mid->code == N_ID && strncmp (mid->u.s.s, "__ctor_", 7) == 0;
 }
 
+/* Field initializers (`int Lim = 100;`, and auto-property initializers):
+   like C#, they run in every constructor of the class that declares them,
+   after the base constructor and before the body.  Called on the class's own
+   members, before inherit_from_base adds the base's (whose initializers the
+   base constructor runs).  Synthesizes C () when there is no constructor.
+   Brace initializers (declarative dict members) and static members are
+   left alone. */
+static void inject_member_inits (c2m_ctx_t c2m_ctx, node_t cid, node_t members, pos_t pos) {
+  node_t inits = new_node (c2m_ctx, N_LIST);
+  char nm[320];
+  int has_ctor = FALSE;
+
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    node_t spec, declr, mid, init;
+    int static_p = FALSE;
+    if (m->code != N_MEMBER || (init = MEMBER_INIT (m)) == NULL || init->code == N_IGNORE
+        || init->code == N_LIST)
+      continue;
+    spec = MEMBER_SPECS (m);
+    if (spec != NULL && spec->code == N_SHARE) spec = NL_HEAD (spec->u.ops);
+    if (spec != NULL && spec->code == N_LIST)
+      for (node_t sp = NL_HEAD (spec->u.ops); sp != NULL; sp = NL_NEXT (sp))
+        if (sp->code == N_STATIC || sp->code == N_TYPEDEF) static_p = TRUE;
+    declr = MEMBER_DECL (m);
+    if (static_p || declr == NULL || declr->code != N_DECL || (mid = NL_HEAD (declr->u.ops)) == NULL
+        || mid->code != N_ID)
+      continue;
+    node_t fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (init), build_id (c2m_ctx, "this", POS (init)),
+                                build_id (c2m_ctx, mid->u.s.s, POS (init)));
+    op_append (c2m_ctx, inits,
+               new_pos_node2 (c2m_ctx, N_EXPR, POS (init), new_node (c2m_ctx, N_LIST),
+                              new_pos_node2 (c2m_ctx, N_ASSIGN, POS (init), fld,
+                                             parse_copy_expr (c2m_ctx, init))));
+  }
+  if (NL_HEAD (inits->u.ops) == NULL) return;
+  VARR_PUSH (node_t, c2m_ctx->parse_ctx->ctor_init_classes, members);
+  snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    const char *fn = class_func_def_name (m);
+    if (fn != NULL && strcmp (fn, nm) == 0) has_ctor = TRUE;
+  }
+  if (!has_ctor) {
+    node_t blk = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST),
+                                new_node (c2m_ctx, N_LIST));
+    chain_base_ctor (c2m_ctx, blk, NULL, pos);
+    op_append (c2m_ctx, members,
+               build_ctor_dtor_def (c2m_ctx, nm, new_node (c2m_ctx, N_LIST), blk, pos, pos));
+  }
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    const char *fn = class_func_def_name (m);
+    node_t blk, items, at;
+    if (fn == NULL || strcmp (fn, nm) != 0) continue;
+    blk = NL_EL (m->u.ops, 3);
+    if (blk == NULL || blk->code != N_BLOCK || (items = NL_EL (blk->u.ops, 1)) == NULL) continue;
+    at = NL_HEAD (items->u.ops);
+    if (base_ctor_call_stmt_p (at)) at = NL_NEXT (at);
+    for (node_t st = NL_HEAD (inits->u.ops); st != NULL; st = NL_NEXT (st)) {
+      node_t cp = parse_copy_expr (c2m_ctx, st);
+      if (at != NULL) DLIST_INSERT_BEFORE (node_t, items->u.ops, at, cp);
+      else op_append (c2m_ctx, items, cp);
+    }
+  }
+}
+
 /* After the members of class CID (base BASE or NULL) are parsed: assign
    vtable slots from the modifiers in curr_vmeths[VM_START..], add the header
    and the constructor stores.  Returns the slot list, NULL if the class is not
@@ -6378,6 +6736,7 @@ static node_t setup_virtuals (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_t
       cp->attr = s->attr;
       op_append (c2m_ctx, slots, cp);
     }
+  const char *err_prop = NULL;
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
     const char *mname = class_func_def_name (m);
     int kind = 0;
@@ -6392,47 +6751,60 @@ static node_t setup_virtuals (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_t
       if (kind & VK_VIRTUAL) vdtor = TRUE;
       continue;
     }
-    if (strncmp (mname, "__", 2) == 0) continue;
+    if (strncmp (mname, "__", 2) == 0 && !prop_accessor_name_p (mname)) continue;
+    /* Property accessors (OOP 5b) are reported as the property, once. */
+    const char *what = "method", *shown = mname;
+    if (prop_accessor_name_p (mname)) {
+      what = "property";
+      shown = mname + 6;
+    }
+#define VERR(...)                                                                         \
+  do {                                                                                    \
+    if (what[0] == 'p' && err_prop != NULL && strcmp (err_prop, shown) == 0) break;       \
+    if (what[0] == 'p') err_prop = shown;                                                 \
+    error (c2m_ctx, POS (m), __VA_ARGS__);                                                \
+  } while (0)
     slot = vslot_find (slots, mname);
     if (kind == 0) {
       if (slot != NULL && !func_def_static_p (m))
-        error (c2m_ctx, POS (m), "%s hides virtual method %s; declare it override", mname,
-               mname);
+        VERR ("%s hides virtual %s %s; declare it override", shown, what, shown);
       continue;
     }
     for (node_t m2 = NL_HEAD (members->u.ops); m2 != m; m2 = NL_NEXT (m2)) {
       const char *n2 = class_func_def_name (m2);
       if (n2 != NULL && strcmp (n2, mname) == 0) {
-        error (c2m_ctx, POS (m), "virtual method %s cannot be overloaded", mname);
+        VERR ("virtual %s %s cannot be overloaded", what, shown);
         kind = 0;
         break;
       }
     }
     if (kind == 0) continue;
     if (func_def_static_p (m)) {
-      error (c2m_ctx, POS (m), "static method %s cannot be virtual", mname);
+      VERR ("static %s %s cannot be virtual", what, shown);
     } else if (kind & VK_OVERRIDE) {
       if (kind & VK_VIRTUAL)
-        error (c2m_ctx, POS (m), "%s: use either virtual or override, not both", mname);
+        VERR ("%s: use either virtual or override, not both", shown);
       else if (slot == NULL)
-        error (c2m_ctx, POS (m), "%s: no virtual method %s in a base class to override", mname,
-               mname);
+        VERR (what[0] == 'p' && mname[2] == 's'
+                ? "%s: no virtual %s %s with a set accessor in a base class to override"
+                : "%s: no virtual %s %s in a base class to override",
+              shown, what, shown);
       else if ((intptr_t) slot->attr & VSLOT_SEALED)
-        error (c2m_ctx, POS (m), "%s: cannot override a sealed method", mname);
+        VERR ("%s: cannot override a sealed %s", shown, what);
       else
         slot->attr = (void *) (((kind & VK_SEALED) ? VSLOT_SEALED : 0)
                                | ((kind & VK_ABSTRACT) ? VSLOT_ABSTRACT : 0));
     } else if (kind & VK_SEALED) {
-      error (c2m_ctx, POS (m), "%s: sealed applies to override methods", mname);
+      VERR ("%s: sealed applies to override %ss", shown, what);
     } else if (slot != NULL) {
-      error (c2m_ctx, POS (m), "%s is already virtual in a base class; declare it override",
-             mname);
+      VERR ("%s is already virtual in a base class; declare it override", shown);
     } else {
       slot = build_id (c2m_ctx, mname, POS (m));
       slot->attr = (void *) ((kind & VK_ABSTRACT) ? VSLOT_ABSTRACT : 0);
       op_append (c2m_ctx, slots, slot);
     }
   }
+#undef VERR
   VARR_TRUNC (node_t, parse_ctx->curr_vmeths, vm_start);
   if (NL_HEAD (slots->u.ops) == NULL && bslots == NULL && !vdtor) return NULL;
 
@@ -6517,7 +6889,24 @@ D (class_member_declaration) {
       if (vkind & (1 << k)) error (c2m_ctx, vpos, "duplicate %s", kws[k]);
       vkind |= 1 << k;
     }
-  P (class_member_declaration_1);
+  parse_ctx->curr_member_vkind = vkind;
+  parse_ctx->last_member_prop_p = FALSE;
+  r = class_member_declaration_1 (c2m_ctx, FALSE);
+  parse_ctx->curr_member_vkind = 0;
+  if (r == err_node) return r;
+  if (parse_ctx->last_member_prop_p) { /* a property: modifiers go to each accessor */
+    parse_ctx->last_member_prop_p = FALSE;
+    if (vkind != 0 && r != NULL && r->code == N_LIST) {
+      if ((vkind & VK_ABSTRACT) && (vkind & VK_OVERRIDE) == 0 && (vkind & VK_VIRTUAL) != 0)
+        error (c2m_ctx, vpos, "use either virtual or abstract, not both");
+      for (node_t m = NL_HEAD (r->u.ops); m != NULL; m = NL_NEXT (m))
+        if (m->code == N_FUNC_DEF) {
+          VARR_PUSH (node_t, parse_ctx->curr_vmeths, m);
+          VARR_PUSH (node_t, parse_ctx->curr_vmeths, (node_t) (intptr_t) vkind);
+        }
+    }
+    return r;
+  }
   if (vkind == 0) return r;
   if ((vkind & VK_ABSTRACT) && r != NULL && r->code == N_LIST && NL_HEAD (r->u.ops) != NULL
       && NL_NEXT (NL_HEAD (r->u.ops)) == NULL) {
@@ -6747,8 +7136,20 @@ DA (type_spec) {
           }
           size_t vm_start = VARR_LENGTH (node_t, parse_ctx->curr_vmeths);
           P (class_member_list);
-          if (base_class != NULL && r != NULL && r->code == N_LIST)
+          if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0)
+            inject_member_inits (c2m_ctx, op1, r, pos);
+          if (base_class != NULL && r != NULL && r->code == N_LIST) {
+            node_t bml = TAG_MEMBER_LIST (base_class);
+            int listed = FALSE, base_listed = FALSE;
+            for (size_t ci = 0; ci < VARR_LENGTH (node_t, parse_ctx->ctor_init_classes); ci++) {
+              node_t c = VARR_GET (node_t, parse_ctx->ctor_init_classes, ci);
+              if (c == r) listed = TRUE;
+              if (c == bml) base_listed = TRUE;
+            }
+            /* the base constructor runs the inherited initializers */
+            if (base_listed && !listed) VARR_PUSH (node_t, parse_ctx->ctor_init_classes, r);
             inherit_from_base (c2m_ctx, op1, base_class, r, pos);
+          }
           if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0)
             vslots = setup_virtuals (c2m_ctx, op1, base_class, r, vm_start, pos);
           else if (VARR_LENGTH (node_t, parse_ctx->curr_vmeths) > vm_start) {
@@ -9555,6 +9956,71 @@ static node_t synthesize_defer_thunk_items (c2m_ctx_t c2m_ctx,
   return items;
 }
 
+/* `{ get; [set;] }` of an interface property: r = N_I node whose value has
+   bit 0 set for get and bit 1 for set. */
+D (iface_property) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  pos_t pos = curr_token->pos;
+  int bits = 0;
+  PT ('{');
+  while (!C ('}') && !C (T_EOFILE)) {
+    int b = C_SOFT ("get") ? 1 : C_SOFT ("set") ? 2 : 0;
+    if (b == 0 || (bits & b)) {
+      syntax_error (c2m_ctx, "expected `get;` or `set;` in an interface property");
+      return err_node;
+    }
+    M (T_ID);
+    if (!C (';')) {
+      syntax_error (c2m_ctx, "an interface property's accessors have no bodies: `get;` / `set;`");
+      return err_node;
+    }
+    PT (';');
+    bits |= b;
+  }
+  PT ('}');
+  if (!(bits & 1)) error (c2m_ctx, pos, "a property needs a get accessor");
+  return new_i_node (c2m_ctx, bits, pos);
+}
+
+/* Prototype members for interface property DECL (type SPEC), accessors BITS. */
+static node_t iface_property_members (c2m_ctx_t c2m_ctx, node_t spec, node_t decl, node_t bits) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  node_t res = new_node (c2m_ctx, N_LIST);
+  const char *pname = NL_HEAD (decl->u.ops)->u.s.s;
+  pos_t pos = POS (decl);
+  char nm[320];
+  size_t i;
+  for (i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->prop_names); i++)
+    if (strcmp (VARR_GET (cstr_t, parse_ctx->prop_names, i), pname) == 0) break;
+  if (i == VARR_LENGTH (cstr_t, parse_ctx->prop_names))
+    VARR_PUSH (cstr_t, parse_ctx->prop_names, pname);
+  snprintf (nm, sizeof (nm), PROP_GET_PREFIX "%s", pname);
+  op_append (c2m_ctx, res,
+             build_shared_member (c2m_ctx, pos, parse_copy_expr (c2m_ctx, spec),
+                                  prop_build_declarator (c2m_ctx, pos, nm, decl,
+                                                         new_pos_node1 (c2m_ctx, N_FUNC, pos,
+                                                                        new_node (c2m_ctx, N_LIST))),
+                                  NULL, NULL, new_node (c2m_ctx, N_IGNORE)));
+  if (bits != NULL && bits->code == N_I && (bits->u.l & 2)) {
+    node_t param
+      = new_pos_node5 (c2m_ctx, N_SPEC_DECL, pos, parse_copy_expr (c2m_ctx, spec),
+                       prop_build_declarator (c2m_ctx, pos, "value", decl, NULL),
+                       new_node (c2m_ctx, N_IGNORE), new_node (c2m_ctx, N_IGNORE),
+                       new_node (c2m_ctx, N_IGNORE));
+    snprintf (nm, sizeof (nm), PROP_SET_PREFIX "%s", pname);
+    op_append (c2m_ctx, res,
+               build_shared_member (c2m_ctx, pos,
+                                    new_node1 (c2m_ctx, N_LIST, new_pos_node (c2m_ctx, N_VOID, pos)),
+                                    new_pos_node2 (c2m_ctx, N_DECL, pos, build_id (c2m_ctx, nm, pos),
+                                                   new_node1 (c2m_ctx, N_LIST,
+                                                              new_pos_node1 (c2m_ctx, N_FUNC, pos,
+                                                                             new_node1 (c2m_ctx, N_LIST,
+                                                                                        param)))),
+                                    NULL, NULL, new_node (c2m_ctx, N_IGNORE)));
+  }
+  return res;
+}
+
 /* interface Name { ret meth(params); ... }
    Parsed like a struct body (each prototype becomes an N_MEMBER carrying a
    function declarator).  Builds N_INTERFACE { id(0), member_list(1) } and
@@ -9568,11 +10034,22 @@ D (interface_declaration) {
   PTN (T_ID); /* interface name -> r */
   id = r;
   PT ('{');
-  if (C ('}')) {
-    members = new_node (c2m_ctx, N_LIST);
-  } else {
-    P (struct_declaration_list); /* r = N_LIST of N_MEMBER prototypes */
-    members = r;
+  members = new_node (c2m_ctx, N_LIST);
+  while (!C ('}') && !C (T_EOFILE)) {
+    /* Property (OOP 5b): `T P { get; [set;] }` -> prototypes __get_P / __set_P. */
+    size_t mark = record_start (c2m_ctx);
+    node_t pspec = TRY (spec_qual_list), pdecl = err_node;
+    if (pspec != err_node) pdecl = TRY (declarator);
+    if (pdecl != err_node && prop_declarator_p (pdecl) && C ('{')) {
+      record_stop (c2m_ctx, mark, FALSE);
+      P (iface_property);
+      (void) pspec;
+      op_flat_append (c2m_ctx, members, iface_property_members (c2m_ctx, pspec, pdecl, r));
+      continue;
+    }
+    record_stop (c2m_ctx, mark, TRUE);
+    P (struct_declaration); /* N_MEMBER prototype(s) */
+    op_flat_append (c2m_ctx, members, r);
   }
   PT ('}');
   M (';'); /* optional trailing semicolon */
@@ -9820,6 +10297,10 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (node_t, parse_ctx->class_bases, alloc, 16);
   VARR_CREATE (node_t, parse_ctx->class_vslots, alloc, 16);
   VARR_CREATE (node_t, parse_ctx->curr_vmeths, alloc, 16);
+  parse_ctx->curr_member_vkind = 0;
+  parse_ctx->last_member_prop_p = FALSE;
+  VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
+  VARR_CREATE (node_t, parse_ctx->ctor_init_classes, alloc, 16);
   parse_ctx->curr_class_base = NULL;
   parse_ctx->catch_depth = 0;
   VARR_CREATE (generic_crossref_t, generic_crossrefs, alloc, 4);

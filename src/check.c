@@ -770,6 +770,12 @@ struct expr {
   int vslot;
   /* OOP 3b: this is `base` (a direct, non-virtual receiver). */
   unsigned int base_recv_p : 1;
+  /* OOP 5b: this getter call reads property PROP_NAME of class PROP_CLASS;
+     PROP_OBJ is an unchecked copy of the receiver and PROP_CODE the access
+     (N_FIELD or N_DEREF_FIELD), so an assignment can call the setter. */
+  const char *prop_name;
+  node_t prop_obj, prop_class;
+  int prop_code;
 };
 
 struct decl_spec {
@@ -3115,6 +3121,160 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       return tag;
     }
 
+    /* Properties (OOP 5b).  The parser lowers `T P { get ... set ... }` to
+       methods __get_P / __set_P (and a field __prop_P for auto-properties).
+       Accessor PREFIX ("__get_" / "__set_") of property NAME visible from
+       class TAG (declared there or in a base), or NULL. */
+    static node_t class_prop_member (c2m_ctx_t c2m_ctx, node_t tag, const char *prefix,
+                                     const char *name, node_t *owner_out) {
+      char nm[320];
+      symbol_t sym;
+      node_t id;
+      if (tag == NULL || name == NULL) return NULL;
+      snprintf (nm, sizeof (nm), "%s%s", prefix, name);
+      id = build_id (c2m_ctx, nm, no_pos);
+      for (node_t c = tag; c != NULL; c = class_base_of (c2m_ctx, c))
+        if (symbol_find (c2m_ctx, S_REGULARS, id, c, &sym) && sym.def_node != NULL) {
+          if (owner_out != NULL) *owner_out = c;
+          return sym.def_node;
+        }
+      return NULL;
+    }
+
+    /* Some class declares a property named NAME (any class: a cheap pre-test). */
+    static int prop_name_known_p (c2m_ctx_t c2m_ctx, const char *name) {
+      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+      if (name == NULL || parse_ctx == NULL || parse_ctx->prop_names == NULL) return FALSE;
+      for (size_t i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->prop_names); i++)
+        if (strcmp (VARR_GET (cstr_t, parse_ctx->prop_names, i), name) == 0) return TRUE;
+      return FALSE;
+    }
+
+    /* NAME is a property of class TAG (and not also a field or method). */
+    static int class_prop_p (c2m_ctx_t c2m_ctx, node_t tag, const char *name) {
+      symbol_t sym;
+      node_t id, g;
+      if (tag == NULL || name == NULL) return FALSE;
+      id = build_id (c2m_ctx, name, no_pos);
+      if (symbol_find (c2m_ctx, S_REGULARS, id, class_member_owner (c2m_ctx, tag, id), &sym))
+        return FALSE;
+      g = class_prop_member (c2m_ctx, tag, "__get_", name, NULL);
+      return g != NULL && g->code == N_FUNC_DEF;
+    }
+
+    /* Receiver with no side effects (so `obj.P += v`, which reads and then
+       writes, may evaluate it twice): a variable, `this`, a constant, and
+       fields, derefs and subscripts of those. */
+    static int prop_obj_pure_p (node_t n) {
+      if (n == NULL) return FALSE;
+      switch (n->code) {
+      case N_ID: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL: case N_CH:
+        return TRUE;
+      case N_FIELD: case N_DEREF_FIELD: case N_DEREF:
+        return prop_obj_pure_p (NL_HEAD (n->u.ops));
+      case N_IND: /* a[i], list[i] */
+        return prop_obj_pure_p (NL_HEAD (n->u.ops)) && prop_obj_pure_p (NL_EL (n->u.ops, 1));
+      default: return FALSE;
+      }
+    }
+
+    static struct expr *create_expr (c2m_ctx_t c2m_ctx, node_t r);
+    static void prop_error_expr (c2m_ctx_t c2m_ctx, node_t r) {
+      struct expr *e = create_expr (c2m_ctx, r);
+      e->type->mode = TM_BASIC;
+      e->type->u.basic_type = TP_VOID;
+    }
+
+    /* Property write (OOP 5b).  R is an assignment, compound assignment or
+       ++ / -- whose operand OP1 (checked) turned out to be a property read.
+       Rewrite R into the setter call (or, in a constructor of the declaring
+       class, a store to a get-only auto-property's field).  OP2: the checked
+       right operand (NULL for ++ / --).  Returns FALSE if OP1 is no property. */
+    static node_t check_ctx_func_name_id (node_t fd);
+    static int try_property_store (c2m_ctx_t c2m_ctx, node_t r, node_t op1, node_t op2,
+                                   node_t context) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      struct expr *pe = op1 != NULL ? op1->attr : NULL;
+      DLIST_LINK (node_t) saved_link = r->op_link;
+      node_t setter, field_owner = NULL, value, target, repl;
+      int code = r->code, bin = N_IGNORE;
+      char nm[320];
+
+      if (pe == NULL || pe->prop_name == NULL) return FALSE;
+      switch (code) {
+      case N_ADD_ASSIGN: bin = N_ADD; break;
+      case N_SUB_ASSIGN: bin = N_SUB; break;
+      case N_MUL_ASSIGN: bin = N_MUL; break;
+      case N_DIV_ASSIGN: bin = N_DIV; break;
+      case N_MOD_ASSIGN: bin = N_MOD; break;
+      case N_AND_ASSIGN: bin = N_AND; break;
+      case N_OR_ASSIGN: bin = N_OR; break;
+      case N_XOR_ASSIGN: bin = N_XOR; break;
+      case N_LSH_ASSIGN: bin = N_LSH; break;
+      case N_RSH_ASSIGN: bin = N_RSH; break;
+      case N_INC: case N_POST_INC: bin = N_ADD; break;
+      case N_DEC: case N_POST_DEC: bin = N_SUB; break;
+      default: break;
+      }
+      setter = class_prop_member (c2m_ctx, pe->prop_class, "__set_", pe->prop_name, NULL);
+      if (setter == NULL) {
+        /* get-only auto-property: assignable in the declaring class's constructors */
+        node_t fid = check_ctx_func_name_id (curr_func_def), cid;
+        node_t fld = class_prop_member (c2m_ctx, pe->prop_class, "__prop_", pe->prop_name,
+                                        &field_owner);
+        int in_ctor = FALSE;
+        if (fld != NULL && fid != NULL && fid->code == N_ID && field_owner != NULL
+            && (cid = TAG_ID (field_owner)) != NULL && cid->code == N_ID
+            && strncmp (fid->u.s.s, "__ctor_", 7) == 0 && strcmp (fid->u.s.s + 7, cid->u.s.s) == 0)
+          in_ctor = TRUE;
+        if (!in_ctor) {
+          error (c2m_ctx, POS (r),
+                 fld != NULL ? "property %s is read-only (a { get; } property can be assigned "
+                               "only in its class's constructors)"
+                             : "property %s is read-only",
+                 pe->prop_name);
+          prop_error_expr (c2m_ctx, r);
+          return TRUE;
+        }
+      }
+      if (bin != N_IGNORE && !prop_obj_pure_p (pe->prop_obj)) {
+        error (c2m_ctx, POS (r),
+               "%s of property %s: the object expression would be evaluated twice; "
+               "store the object in a local first",
+               code == N_INC || code == N_DEC || code == N_POST_INC || code == N_POST_DEC
+                 ? "++/--" : "compound assignment",
+               pe->prop_name);
+        prop_error_expr (c2m_ctx, r);
+        return TRUE;
+      }
+      NL_REMOVE (r->u.ops, op1);
+      if (op2 != NULL) NL_REMOVE (r->u.ops, op2);
+      if (code == N_ASSIGN) value = op2;
+      else if (op2 != NULL) value = new_pos_node2 (c2m_ctx, bin, POS (r), op1, op2);
+      else value = new_pos_node2 (c2m_ctx, bin, POS (r), op1, new_i_node (c2m_ctx, 1, POS (r)));
+      if (setter != NULL) {
+        snprintf (nm, sizeof (nm), "__set_%s", pe->prop_name);
+        target = new_pos_node2 (c2m_ctx, pe->prop_code, POS (r), pe->prop_obj,
+                                build_id (c2m_ctx, nm, POS (r)));
+        repl = new_pos_node2 (c2m_ctx, N_CALL, POS (r), target,
+                              new_node1 (c2m_ctx, N_LIST, value));
+      } else {
+        snprintf (nm, sizeof (nm), "__prop_%s", pe->prop_name);
+        target = new_pos_node2 (c2m_ctx, pe->prop_code, POS (r), pe->prop_obj,
+                                build_id (c2m_ctx, nm, POS (r)));
+        repl = new_pos_node2 (c2m_ctx, N_ASSIGN, POS (r), target, value);
+      }
+      check (c2m_ctx, repl, context);
+      *r = *repl;
+      r->op_link = saved_link;
+      return TRUE;
+    }
+
+    static node_t check_ctx_func_name_id (node_t fd) {
+      node_t d = fd != NULL && fd->code == N_FUNC_DEF ? NL_EL (fd->u.ops, 1) : NULL;
+      return d != NULL && d->code == N_DECL ? NL_HEAD (d->u.ops) : NULL;
+    }
+
     /* Like find_def, but returns the whole symbol (with its `defs` overload set)
        found by walking up from `scope`. */
     static int find_overload_sym (c2m_ctx_t c2m_ctx, node_t id, node_t scope, symbol_t *out) {
@@ -3670,6 +3830,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       if (mid == NULL || mid->code != N_ID || mid->u.s.s == NULL) return FALSE;
       if (strcmp (mid->u.s.s, "__type") == 0) return FALSE; /* OOP 3b object header */
       *name_out = mid->u.s.s;
+      if (strncmp (mid->u.s.s, "__prop_", 7) == 0) *name_out = mid->u.s.s + 7; /* auto-property */
       return TRUE;
     }
 
@@ -8163,6 +8324,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->call_proto_item = NULL;
       e->vslot = 0;
       e->base_recv_p = FALSE;
+      e->prop_name = NULL;
+      e->prop_obj = e->prop_class = NULL;
+      e->prop_code = 0;
       return e;
     }
 
@@ -8797,10 +8961,14 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
       if (class_tag == NULL || class_tag->code != N_CLASS) return FALSE;
       /* `m` must be a data member or method registered in the class scope. */
-      class_tag = class_member_owner (c2m_ctx, class_tag, r); /* inherited (OOP 3a) */
-      if (!symbol_find (c2m_ctx, S_REGULARS, r, class_tag, &sym) || sym.def_node == NULL
-          || (sym.def_node->code != N_MEMBER && sym.def_node->code != N_FUNC_DEF))
-        return FALSE;
+      if (class_prop_p (c2m_ctx, class_tag, r->u.s.s)) {
+        /* a property (OOP 5b): `this.P`, then the member access path */
+      } else {
+        class_tag = class_member_owner (c2m_ctx, class_tag, r); /* inherited (OOP 3a) */
+        if (!symbol_find (c2m_ctx, S_REGULARS, r, class_tag, &sym) || sym.def_node == NULL
+            || (sym.def_node->code != N_MEMBER && sym.def_node->code != N_FUNC_DEF))
+          return FALSE;
+      }
       /* An implicit `this` receiver must be in scope (non-static method). */
       this_id = build_id (c2m_ctx, "this", POS (r));
       if (find_def (c2m_ctx, S_REGULARS, this_id, curr_scope, NULL) == NULL) return FALSE;
@@ -9492,6 +9660,10 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         struct expr saved_expr;
 
         process_unop (c2m_ctx, r, &op1, &e1, &t1, NULL);
+        if (try_property_store (c2m_ctx, r, op1, NULL, context)) {
+          e = r->attr;
+          break;
+        }
         saved_expr = *e1;
         t1 = e1->type = adjust_type (c2m_ctx, e1->type);
         get_int_node (c2m_ctx, &op2, &e2, &t2,
@@ -9601,6 +9773,10 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         struct expr saved_expr;
 
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, NULL);
+        if (op2 != NULL && try_property_store (c2m_ctx, r, op1, op2, context)) {
+          e = r->attr;
+          break;
+        }
         if (op2 == NULL) { /* ev += h -> ev.Add (h); ev -= h -> ev.Remove (h) (OOP 4c) */
           node_t h = NL_NEXT (op1), fld, call;
           DLIST_LINK (node_t) saved_link = r->op_link;
@@ -9646,6 +9822,10 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           break;
         }
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, NULL);
+        if (try_property_store (c2m_ctx, r, op1, op2, context)) {
+          e = r->attr;
+          break;
+        }
         t2 = e2->type = adjust_type (c2m_ctx, e2->type);
         assign_expr_type = NULL;
       assign:
@@ -10609,6 +10789,21 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       case N_ADDR:
         process_unop (c2m_ctx, r, &op1, &e1, &t1, r);
         assert (t1->mode != TM_ARR);
+        if (e1 != NULL && e1->prop_name != NULL) { /* OOP 5b */
+          error (c2m_ctx, POS (r),
+                 "cannot take the address of property %s (it is a get/set pair, not storage)",
+                 e1->prop_name);
+          prop_error_expr (c2m_ctx, r);
+          e = r->attr;
+          { /* a void * result: no follow-on type errors */
+            struct type *vt = create_type (c2m_ctx, NULL);
+            vt->mode = TM_BASIC;
+            vt->u.basic_type = TP_VOID;
+            e->type->mode = TM_PTR;
+            e->type->u.ptr_type = vt;
+          }
+          break;
+        }
         e = create_expr (c2m_ctx, r);
         if (op1->code == N_DEREF) {
           node_t deref_op = NL_HEAD (op1->u.ops);
@@ -10814,6 +11009,16 @@ if (base != NULL && base->code == N_ID) {
   }
 }
 
+        /* A possible property read (OOP 5b): keep an unchecked copy of the
+           receiver -- a checked method call (a receiver like `a.Next`, itself
+           a getter call) cannot be checked again. */
+        node_t prop_pre_obj = NULL;
+        {
+          node_t pb = NL_HEAD (r->u.ops), pm = pb != NULL ? NL_NEXT (pb) : NULL;
+          if (pm != NULL && pm->code == N_ID && pb->attr == NULL
+              && prop_name_known_p (c2m_ctx, pm->u.s.s))
+            prop_pre_obj = parse_copy_expr (c2m_ctx, pb);
+        }
         process_unop (c2m_ctx, r, &op1, &e1, &t1, r);
 	        e = create_expr (c2m_ctx, r);
 	        e->type->mode = TM_BASIC;
@@ -10889,6 +11094,33 @@ if (base != NULL && base->code == N_ID) {
             e->u.lvalue_node = NULL;
             break;
           }
+        }
+        /* Property read (OOP 5b): obj.P -> obj.__get_P (). */
+        if (t1->mode == TM_CLASS && t1->u.tag_type != NULL && op2 != NULL && op2->code == N_ID
+            && class_prop_p (c2m_ctx, t1->u.tag_type, op2->u.s.s)) {
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          node_t obj = NL_HEAD (r->u.ops), objcopy, fld, call;
+          const char *pname = op2->u.s.s;
+          char nm[320];
+          int code = r->code;
+          node_t ptag = t1->u.tag_type;
+          NL_REMOVE (r->u.ops, obj);
+          if (prop_pre_obj != NULL) obj = prop_pre_obj;
+          objcopy = parse_copy_expr (c2m_ctx, obj);
+          snprintf (nm, sizeof (nm), "__get_%s", pname);
+          fld = new_pos_node2 (c2m_ctx, code, POS (r), obj, build_id (c2m_ctx, nm, POS (op2)));
+          call = new_pos_node2 (c2m_ctx, N_CALL, POS (r), fld, new_node (c2m_ctx, N_LIST));
+          check (c2m_ctx, call, context);
+          *r = *call;
+          r->op_link = saved_link;
+          e = r->attr;
+          if (e != NULL) {
+            e->prop_name = pname;
+            e->prop_obj = objcopy;
+            e->prop_class = ptag;
+            e->prop_code = code;
+          }
+          break;
         }
         /* Inherited member (OOP 3a): look it up in the base class that declares
            it.  B is a layout prefix of the receiver's class, so the receiver's

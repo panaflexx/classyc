@@ -3,8 +3,8 @@
 # Usage: sh cy-bench/run-bench.sh [path-to-classyc] [core|oop|all]
 #
 #   core  Phase H: List pipeline, Map probes
-#   oop   OOP features: dispatch (with and without -fno-devirt), Func and
-#         closures, Events, String ownership, exceptions
+#   oop   OOP features: dispatch (with and without -fno-devirt), properties,
+#         Func and closures, Events, String ownership, exceptions
 #   all   both (default)
 #
 # Prints per-phase timings.  For A/B comparisons of header/compiler changes,
@@ -32,6 +32,7 @@ fi
 if [ "$WHICH" = oop ] || [ "$WHICH" = all ]; then
     run cy-bench/bench-oop-dispatch.cy
     run -fno-devirt cy-bench/bench-oop-dispatch.cy
+    run cy-bench/bench-oop-properties.cy
     run cy-bench/bench-oop-funcs.cy
     run cy-bench/bench-oop-events.cy
     run cy-bench/bench-oop-strings.cy

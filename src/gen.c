@@ -9014,6 +9014,16 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       if (!jcall_p && op1.mir_op.mode == MIR_OP_REF && func->code == N_ID
           && gen_mir_inline_ok_p (c2m_ctx, ((decl_t) func_expr->def_node->attr)->decl_spec.inline_p))
         inline_p = TRUE;
+      /* A direct method call (obj.M (...), including property accessors):
+         the callee is the method's definition, as for a plain function. */
+      if (!jcall_p && op1.mir_op.mode == MIR_OP_REF
+          && (func->code == N_FIELD || func->code == N_DEREF_FIELD)
+          && func_expr->def_node != NULL && func_expr->def_node->code == N_FUNC_DEF
+          && func_expr->def_node->attr != NULL
+          && func_expr->def_node->attr != (void *) (intptr_t) -1
+          && gen_mir_inline_ok_p (c2m_ctx,
+                                  ((decl_t) func_expr->def_node->attr)->decl_spec.inline_p))
+        inline_p = TRUE;
       if (op1.mir_op.u.ref == NULL) {
           warning (c2m_ctx, POS (func), "MIR_OP_REF has null func reference");
           //break;
@@ -9441,6 +9451,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             if (elem_type->mode == TM_CLASS && elem_type->u.tag_type != NULL) {
               node_t tag = elem_type->u.tag_type;
               node_t member_list = TAG_MEMBER_LIST (tag);
+              /* The constructor about to run assigns the field initializers
+                 (OOP 5b): store them here only for objects it won't run on
+                 (array elements), else they would run twice. */
+              int ctor_inits_p = FALSE;
+              if (decl->ctor_call != NULL && member_list != NULL)
+                for (size_t ci = 0; ci < VARR_LENGTH (node_t, c2m_ctx->parse_ctx->ctor_init_classes); ci++)
+                  if (VARR_GET (node_t, c2m_ctx->parse_ctx->ctor_init_classes, ci) == member_list)
+                    ctor_inits_p = TRUE;
               if (member_list && member_list->code != N_IGNORE) {
                 mir_size_t elem_size = type_size (c2m_ctx, elem_type);
                 mir_size_t total_size = type_size (c2m_ctx, var_type);
@@ -9468,7 +9486,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                   for (node_t m = NL_HEAD(member_list->u.ops); m != NULL; m = NL_NEXT(m)) {
                     if (m->code != N_MEMBER) continue;
                     node_t m_init = MEMBER_INIT (m);
-                    if (!m_init || m_init->code == N_IGNORE) continue;
+                    if (!m_init || m_init->code == N_IGNORE || ctor_inits_p) continue;
                     decl_t m_decl = m->attr;
                     if (!m_decl) continue;
                     struct type *m_type = m_decl->decl_spec.type;
@@ -9484,6 +9502,15 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                       init_val = gen(c2m_ctx, m_init, NULL, NULL, TRUE, NULL, NULL);
                     }
                     init_val = promote(c2m_ctx, init_val, mt, FALSE);
+                    /* A String member owns its buffer (it is freed when the
+                       member is reassigned or the object dropped): store a
+                       copy, never the literal itself. */
+                    if (builtin_string_type_p (m_type)) {
+                      string_ensure_imports (c2m_ctx);
+                      MIR_op_t own_arg = force_reg (c2m_ctx, init_val, MIR_T_I64).mir_op;
+                      init_val = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
+                      init_val = force_reg (c2m_ctx, init_val, MIR_T_I64);
+                    }
                     MIR_op_t dst = MIR_new_alias_mem_op(ctx, mt,
                         var.mir_op.u.mem.disp + (MIR_disp_t)(elem_off + m_decl->offset),
                         var.mir_op.u.mem.base, 0, 1,
