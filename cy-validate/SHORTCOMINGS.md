@@ -248,9 +248,6 @@ a few places still don't clean up:
   (`T`, `U`, `K`, `V`, `G`) can't be a type argument (`List<T>` with
   `class T`): the parser can't tell it from the parameter. The error
   says to rename it; other one-letter names work.
-- `x is I` / `x as I` with an interface I (README-OOP's tour) is an
-  error: TypeInfo doesn't record a class's interfaces, so there is no
-  run-time itable lookup yet. Test for an implementing class instead.
 - A store through a pointer or an index (`*p = v;`, `arr[i] = v;`) copies
   `v` but doesn't destroy the value that was there.
 - Neither runs across a `throw`, as with the RAII destructors in gotcha 9.
@@ -263,13 +260,16 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`x is I` / `x as I` with an interface didn't work.** Now `as I` gives
+  a `Ref<I>` (empty when x isn't one) that calls the object's own (most
+  derived) methods, and `if (x is I v)` binds it. `val-067-devirt.cy`,
+  `sketch/oop-3c-typetests-errors.cy`, `cy-testhard/cy-155.cy`.
 - **`?:` between bound methods didn't convert to a Func.** `Func<int()> f
   = c ? obj.Get : obj.K;` was "function does not match": only a whole
   initializer was converted. Each arm is now. `val-063-func-values.cy`.
 - **`if (x is C v)` didn't parse.** The tour's test-and-bind form gave
   "syntax error on identifier 'v'". It now declares `C *v` around the
-  if / while; elsewhere it's an error. `x is Interface` gives a clear
-  error instead of "syntax error on identifier 'is'".
+  if / while; elsewhere it's an error.
   `val-067-devirt.cy`, `cy-testhard/cy-155.cy`.
 - **`abstract class` and `sealed class` didn't parse.** README-OOP's
   tour used both; the parser stopped with "syntax error on { (expected

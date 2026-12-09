@@ -110,7 +110,7 @@ render (h);                          // a handle views as Ref<I> too (also *h)
 auto all = List<Ref<Drawable>> ();   // views are plain data: by value in collections
 
 Widget *w = &b;
-if (w is Clickable) (w as Clickable).Click (1, 1);   // runtime itable lookup (Stage 2/3)
+if (w is Clickable c) c.Click (1, 1);               // run-time itable lookup: c is a Ref<Clickable>
 ```
 
 - `Any<I>*` **owns** its object: arena-tracked, `delete` destroys the
@@ -507,8 +507,11 @@ Each stage stands on its own and leaves existing programs working.
       `typeinfo<C> ()` (a user-defined `GetType` wins).  New prelude
       methods `TypeInfo.Is (t)` and `TypeInfo.Cast`. `if (x is C v)` /
       `while (x is C v)` binds `C *v` (NULL when the test fails) for the
-      statement. `x is I` / `x as I` for an interface I is an error until
-      TypeInfo records interfaces.
+      statement. For an interface I, `x as I` is a `Ref<I>` (empty, `data ==
+      0`, when x isn't one), `x is I` tests it, and `if (x is I v)` binds
+      `Ref<I> v`. One helper per (I, static class S) tries every class below
+      S that satisfies I, most derived first, with its own static itable;
+      no TypeInfo change.
       Tests: `sketch/oop-3c-typetests*.cy`, `cy-validate/val-067-devirt.cy`.
 - [x] **3d. Built-in exceptions as classes.** Prelude `Exception`
       (`Message`, `File`, `Line`, `Inner`, virtual `ToString`) and nine

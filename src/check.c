@@ -3959,6 +3959,107 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       return *field_off >= 0;
     }
 
+
+    /* `x is I` / `x as I` for an interface I, where x is a class S (OOP 1/3):
+       one synthesized helper per (I, S),
+
+         static __Ref_I __ifas_I_S (S *o) {
+           __Ref_I r; r.data = 0; r.itab = 0;
+           if (o == 0) return r;
+           if (o is D2) return ref<I> ((D2 *) o);   // classes below S that are an I,
+           if (o is D1) return ref<I> ((D1 *) o);   // most derived first
+           return ref<I> (o);                       // when S itself is an I
+           return r;
+         }
+
+       Each candidate gets its own static itable, so the view calls the
+       object's own methods.  Returns the helper's name, or NULL after an
+       error. */
+    static const char *ensure_iface_cast (c2m_ctx_t c2m_ctx, const char *iname, node_t S,
+                                          const char *opname, pos_t pos) {
+      parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t iface = find_interface (c2m_ctx, iname), cands[256];
+      const char *sname = TAG_ID (S) != NULL && TAG_ID (S)->code == N_ID ? TAG_ID (S)->u.s.s : NULL;
+      int n = 0, self_p, depth[256];
+      long hdr, vt;
+      char fname[512];
+      VARR (char) * sb;
+
+      if (iface == NULL || sname == NULL) return NULL;
+      snprintf (fname, sizeof (fname), "__ifas_%s_%s", iname, sname);
+      for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++) {
+        generic_spec_t *gs = &VARR_ADDR (generic_spec_t, generic_specs)[i];
+        if (gs->orig_name != NULL && strcmp (gs->orig_name, "__ifas") == 0
+            && strcmp (gs->spec_name, fname) == 0)
+          return gs->spec_name;
+      }
+      self_p = class_satisfies_interface_p (c2m_ctx, S, iface, NULL);
+      if (vheader_offsets (c2m_ctx, S, "VTable", &hdr, &vt))
+        for (size_t i = 0; i < VARR_LENGTH (node_t, parse_ctx->class_defs) && n < 256; i++) {
+          node_t c = VARR_GET (node_t, parse_ctx->class_defs, i), ml = TAG_MEMBER_LIST (c);
+          int d = 0, dup = FALSE;
+          if (c == S || ml == NULL || ml->code != N_LIST || !class_derives_from_p (c2m_ctx, c, S)
+              || !class_satisfies_interface_p (c2m_ctx, c, iface, NULL))
+            continue;
+          for (int k = 0; k < n; k++) dup |= cands[k] == c;
+          if (dup) continue;
+          for (node_t b = c; b != NULL; b = class_base_of (c2m_ctx, b)) d++;
+          /* insertion sort: deepest first */
+          int k = n++;
+          while (k > 0 && depth[k - 1] < d) cands[k] = cands[k - 1], depth[k] = depth[k - 1], k--;
+          cands[k] = c, depth[k] = d;
+        }
+      if (n == 0 && !self_p) {
+        if (class_vslots_of (c2m_ctx, S) == NULL)
+          error (c2m_ctx, pos,
+                 "'%s %s' on a %s: %s is not a %s, and without virtual methods it has no run-time "
+                 "type to test",
+                 opname, iname, sname, sname, iname);
+        else
+          error (c2m_ctx, pos, "'%s %s': a %s can never be a %s (no class that is one derives from it)",
+                 opname, iname, sname, iname);
+        return NULL;
+      }
+      VARR_CREATE (char, sb, c2m_alloc (c2m_ctx), 512);
+#define IF_PUTS(str) \
+  do { const char *_s = (str); while (*_s) VARR_PUSH (char, sb, *_s++); } while (0)
+      IF_PUTS ("static __Ref_"); IF_PUTS (iname); IF_PUTS (" "); IF_PUTS (fname);
+      IF_PUTS (" ("); IF_PUTS (sname); IF_PUTS (" *__o) {\n__Ref_"); IF_PUTS (iname);
+      IF_PUTS (" __r; __r.data = 0; __r.itab = 0;\nif (__o == 0) return __r;\n");
+      for (int k = 0; k < n; k++) {
+        const char *cn = TAG_ID (cands[k])->u.s.s;
+        IF_PUTS ("if (__o is "); IF_PUTS (cn); IF_PUTS (") return ref<"); IF_PUTS (iname);
+        IF_PUTS ("> (("); IF_PUTS (cn); IF_PUTS (" *) __o);\n");
+      }
+      if (self_p) { IF_PUTS ("return ref<"); IF_PUTS (iname); IF_PUTS ("> (__o);\n"); }
+      IF_PUTS ("return __r;\n}\n;\n");
+#undef IF_PUTS
+      VARR_PUSH (char, sb, '\0');
+      {
+        generic_spec_t gs;
+        node_t items = parse_synth_items (c2m_ctx, VARR_ADDR (char, sb)), arr[8];
+        int m = 0;
+        gs.orig_name = "__ifas";
+        gs.spec_name = uniq_cstr (c2m_ctx, fname).s;
+        gs.n_args = 0;
+        for (int ai = 0; ai < 4; ai++) gs.args[ai] = NULL;
+        VARR_PUSH (generic_spec_t, generic_specs, gs); /* before checking: no re-entry */
+        VARR_DESTROY (char, sb);
+        if (items == NULL || module_item_list == NULL || curr_module_item == NULL) return NULL;
+        for (node_t it = NL_HEAD (items->u.ops); it != NULL && m < 8; it = NL_NEXT (it)) arr[m++] = it;
+        for (int k = 0; k < m; k++) {
+          node_t saved_item = curr_module_item;
+          NL_REMOVE (items->u.ops, arr[k]);
+          DLIST_INSERT_BEFORE (node_t, module_item_list->u.ops, curr_module_item, arr[k]);
+          curr_module_item = arr[k]; /* the ref<I> thunks it needs go before it */
+          check_lambda_func_def (c2m_ctx, arr[k]);
+          curr_module_item = saved_item;
+        }
+        return gs.spec_name;
+      }
+    }
+
     /* The method declaration of slot NAME seen from class TAG: the nearest
        class in its base chain declaring NAME.  *ROOT_OUT: the farthest one (the
        class that introduced the virtual). */
@@ -12844,6 +12945,55 @@ if (base != NULL && base->code == N_ID) {
             }
           }
           /* Malformed is_pointer<...>(...); fall through to error */
+        }
+        /* x is I / x as I for an interface I: __ifas_<I>_<S> (x), a Ref<I>
+           (empty when x isn't an I); `is` tests its data. */
+        if (op1->code == N_ID
+            && (strcmp (op1->u.s.s, "__is_iface") == 0 || strcmp (op1->u.s.s, "__as_iface") == 0)
+            && NL_NEXT (op1) != NULL && NL_NEXT (NL_NEXT (op1)) != NULL) {
+          int as_p = op1->u.s.s[2] == 'a';
+          node_t targs = NL_NEXT (op1), cargs = NL_NEXT (targs);
+          node_t iid = NL_HEAD (targs->u.ops), x = NL_HEAD (cargs->u.ops), probe, S = NULL, repl = NULL;
+          const char *opname = as_p ? "as" : "is", *fn;
+          struct type *xt;
+          NL_REMOVE (cargs->u.ops, x);
+          probe = parse_copy_expr (c2m_ctx, x);
+          check (c2m_ctx, probe, r);
+          xt = probe->attr != NULL ? ((struct expr *) probe->attr)->type : NULL;
+          if (xt != NULL && xt->mode == TM_CLASS) {
+            S = xt->u.tag_type;
+            x = new_pos_node1 (c2m_ctx, N_ADDR, POS (x), x);
+          } else if (xt != NULL && xt->mode == TM_PTR && xt->u.ptr_type->mode == TM_CLASS) {
+            S = xt->u.ptr_type->u.tag_type;
+          }
+          if (S == NULL) {
+            error (c2m_ctx, POS (r), "'%s %s' needs a class object or class pointer", opname, iid->u.s.s);
+          } else if ((fn = ensure_iface_cast (c2m_ctx, iid->u.s.s, S, opname, POS (r))) != NULL) {
+            repl = new_pos_node2 (c2m_ctx, N_CALL, POS (r), build_id (c2m_ctx, fn, POS (r)),
+                                  new_node1 (c2m_ctx, N_LIST, x));
+            if (!as_p)
+              repl = new_pos_node2 (c2m_ctx, N_NE, POS (r),
+                                    new_pos_node2 (c2m_ctx, N_FIELD, POS (r), repl,
+                                                   build_id (c2m_ctx, "data", POS (r))),
+                                    new_i_node (c2m_ctx, 0, POS (r)));
+          }
+          if (repl != NULL) {
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            check (c2m_ctx, repl, NULL);
+            *r = *repl;
+            r->op_link = saved_link;
+            e = r->attr;
+          } else {
+            char rn[256];
+            node_t rid, rdef;
+            e = create_basic_type_expr (c2m_ctx, r, TP_INT);
+            snprintf (rn, sizeof (rn), "__Ref_%s", iid->u.s.s);
+            rid = build_id (c2m_ctx, rn, POS (r));
+            if (as_p && (rdef = find_def (c2m_ctx, S_REGULARS, rid, curr_scope, NULL)) != NULL
+                && rdef->code == N_CLASS) /* a Ref<I> after an error: no follow-ons */
+              e->type = create_class_type (c2m_ctx, rdef);
+          }
+          break;
         }
         /* x is C / x as C (OOP 3c), parsed as __is<C>(x) / __as<C>(x).
            Upcasts are static; downcasts on a polymorphic class test the

@@ -57,6 +57,15 @@ class Heading : Node {
 class Shape { abstract double Area(); virtual String Name() { return "shape"; } };
 class Square : Shape { double S; Square(double s) { S = s; } override double Area() { return S * S; } };
 
+/* ---- interface tests: x is I / x as I ------------------------------ */
+interface Speaker { String Speak(); }
+class Animal { virtual int Legs() { return 0; } };
+class Dog : Animal { override int Legs() { return 4; } virtual String Speak() { return "woof"; } };
+class Puppy : Dog { override String Speak() { return "yip"; } };   /* overrides it */
+class Corgi : Puppy { };                                             /* only inherits it */
+class Fish : Animal { };                                             /* not a Speaker */
+String speak_or_dash(Animal *a) { if (a is Speaker s) return s.Speak(); return "-"; }
+
 /* ---- abstract and sealed classes ---------------------------------- */
 abstract class Base { String Label; Base(String l) { Label = l; } virtual int Size() { return 1; } };
 abstract class Mid : Base { Mid(String l) : base(l) { } };       /* still abstract */
@@ -128,6 +137,15 @@ int main() {
     Node *walk = h;
     while (walk is Heading wh) { sum += 100; walk = NULL; }
     check(heads == 1 && sum == 102, "x is C v binds v in if / else if / while");
+    Animal *zoo[5] = { new Dog(), new Puppy(), new Corgi(), new Fish(), NULL };
+    String said = "";
+    for (int i = 0; i < 5; i++) said = said + speak_or_dash(zoo[i]) + " ";
+    Ref<Speaker> none = zoo[3] as Speaker;
+    Ref<Speaker> corgi = zoo[2] as Speaker;
+    check(strcmp(said, "woof yip yip - - ") == 0 && none.data == 0 && strcmp(corgi.Speak(), "yip") == 0
+          && (zoo[0] is Speaker) && !(zoo[3] is Speaker),
+          "x is I / x as I: the most derived method, an empty Ref otherwise");
+    for (int i = 0; i < 4; i++) delete zoo[i];
     delete lb; delete lf;
 
     delete doc; delete s; delete a; delete b; delete cc; delete bb;

@@ -5242,16 +5242,46 @@ D (rel_expr) {
       M (T_ID);
       if (C (T_ID) && curr_token->repr != NULL && find_class_def_by_name (c2m_ctx, curr_token->repr) == NULL
           && find_interface (c2m_ctx, curr_token->repr) != NULL) {
-        /* x is I / x as I: an interface needs a run-time itable lookup,
-           which TypeInfo doesn't record yet. */
+        /* x is I / x as I (an interface): __is_iface<I>(x) / __as_iface<I>(x),
+           a run-time itable lookup (check); `as` gives a Ref<I>, empty
+           (data == 0) when x isn't an I.  In an if / while condition,
+           `x is I v` binds `Ref<I> v`. */
+        node_t iid;
+        char rnm[256];
         record_stop (c2m_ctx, mk, FALSE);
-        error (c2m_ctx, pos,
-               "'%s %s': run-time interface tests aren't supported yet; test for an implementing "
-               "class (`is SomeClass`), or convert statically (`Ref<%s> v = obj;`)",
-               as_p ? "as" : "is", curr_token->repr, curr_token->repr);
-        M (T_ID);
-        if (!as_p && C (T_ID)) M (T_ID); /* `is I v` */
-        r = new_i_node (c2m_ctx, 0, pos);
+        MN (T_ID, iid);
+        synthesize_any_class (c2m_ctx, iid->u.s.s, pos);
+        snprintf (rnm, sizeof (rnm), "__Ref_%s", iid->u.s.s);
+        if (!as_p && C (T_ID) && parse_ctx->is_bind_ok) {
+          node_t vid, asg, test;
+          int dup = FALSE;
+          MN (T_ID, vid);
+          for (size_t bi = 0; bi + 1 < VARR_LENGTH (node_t, parse_ctx->is_bindings); bi += 2)
+            if (strcmp (VARR_GET (node_t, parse_ctx->is_bindings, bi + 1)->u.s.s, vid->u.s.s) == 0)
+              dup = TRUE;
+          if (!dup) {
+            VARR_PUSH (node_t, parse_ctx->is_bindings, build_id (c2m_ctx, uniq_cstr (c2m_ctx, rnm).s, pos));
+            VARR_PUSH (node_t, parse_ctx->is_bindings, build_id (c2m_ctx, vid->u.s.s, POS (vid)));
+          }
+          asg = new_pos_node2 (c2m_ctx, N_ASSIGN, pos, vid,
+                               new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__as_iface", pos),
+                                              new_node1 (c2m_ctx, N_LIST, iid),
+                                              new_node1 (c2m_ctx, N_LIST, r)));
+          test = new_pos_node2 (c2m_ctx, N_NE, pos,
+                                new_pos_node2 (c2m_ctx, N_FIELD, pos, build_id (c2m_ctx, vid->u.s.s, pos),
+                                               build_id (c2m_ctx, "data", pos)),
+                                new_i_node (c2m_ctx, 0, pos));
+          r = new_pos_node2 (c2m_ctx, N_COMMA, pos, asg, test);
+          continue;
+        }
+        if (!as_p && C (T_ID)) {
+          node_t vid;
+          MN (T_ID, vid);
+          error (c2m_ctx, POS (vid), "`is %s %s` binds a variable only in an if or while condition",
+                 iid->u.s.s, vid->u.s.s);
+        }
+        r = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, as_p ? "__as_iface" : "__is_iface", pos),
+                           new_node1 (c2m_ctx, N_LIST, iid), new_node1 (c2m_ctx, N_LIST, r));
         continue;
       }
       if (C (T_ID) && curr_token->repr != NULL
@@ -8251,10 +8281,12 @@ static node_t is_cond_wrap (c2m_ctx_t c2m_ctx, size_t mark, pos_t pos, node_t la
   for (size_t i = mark; i + 1 < VARR_LENGTH (node_t, parse_ctx->is_bindings); i += 2) {
     node_t cid = VARR_GET (node_t, parse_ctx->is_bindings, i);
     node_t vid = VARR_GET (node_t, parse_ctx->is_bindings, i + 1);
+    int ref_p = strncmp (cid->u.s.s, "__Ref_", 6) == 0; /* `is I v`: a Ref<I> view */
     node_t ptr = new_pos_node1 (c2m_ctx, N_POINTER, pos, new_node (c2m_ctx, N_LIST));
-    node_t declr = new_pos_node2 (c2m_ctx, N_DECL, POS (vid), vid, new_node1 (c2m_ctx, N_LIST, ptr));
+    node_t declr = new_pos_node2 (c2m_ctx, N_DECL, POS (vid), vid,
+                                  ref_p ? new_node (c2m_ctx, N_LIST) : new_node1 (c2m_ctx, N_LIST, ptr));
     node_t sd = build_spec_decl (c2m_ctx, POS (vid), new_node1 (c2m_ctx, N_LIST, cid), declr, NULL,
-                                 NULL, new_i_node (c2m_ctx, 0, pos));
+                                 NULL, ref_p ? NULL : new_i_node (c2m_ctx, 0, pos));
     op_append (c2m_ctx, items, sd);
   }
   VARR_TRUNC (node_t, parse_ctx->is_bindings, mark);
