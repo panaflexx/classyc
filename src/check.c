@@ -2283,6 +2283,34 @@ static void init_decl (c2m_ctx_t c2m_ctx, decl_t decl);
    helpers below).  Forward-declared so the N_CLASS finalization paths can call it. */
 static void verify_class_impls (c2m_ctx_t c2m_ctx, node_t class_node, node_t class_tag);
 
+
+/* `List<T>` with a program `class T`: the parser can't tell the class from
+   the T that generics use as a type parameter name, so it leaves the
+   placeholder __generic_List_T unresolved.  Return the class name (a single
+   letter segment of NAME that the program declares as a class), else NULL. */
+static const char *generic_arg_name_clash (c2m_ctx_t c2m_ctx, const char *name) {
+  static char letter[2];
+  if (strncmp (name, "__generic_", 10) != 0) return NULL;
+  for (const char *p = name + 10; *p != '\0'; p++) {
+    if (p[0] != '_' || !(p[1] >= 'A' && p[1] <= 'Z')) continue;
+    const char *q = p + 2;
+    while (*q == 'P') q++; /* pointer suffixes */
+    if (*q != '\0' && *q != '_') continue;
+    letter[0] = p[1];
+    letter[1] = '\0';
+    if (file_class_name_p (c2m_ctx, letter)) return letter;
+  }
+  return NULL;
+}
+
+static void report_generic_arg_name_clash (c2m_ctx_t c2m_ctx, pos_t pos, const char *name) {
+  const char *c = generic_arg_name_clash (c2m_ctx, name);
+  error (c2m_ctx, pos,
+         "class %s can't be a type argument: %s is also a type parameter name in a generic "
+         "(List<T>, Map<K, V>, Select<U>, ...); rename the class",
+         c, c);
+}
+
 static struct decl_spec check_decl_spec (c2m_ctx_t c2m_ctx, node_t r, node_t decl_node) {
   check_ctx_t check_ctx = c2m_ctx->check_ctx;
   int n_sc = 0, sign = 0, size = 0, func_p = FALSE;
@@ -2482,7 +2510,11 @@ static struct decl_spec check_decl_spec (c2m_ctx_t c2m_ctx, node_t r, node_t dec
         for (size_t fi = 0; fi < VARR_LENGTH (cstr_t, c2m_ctx->parse_ctx->failed_specs); fi++)
           if (strcmp (VARR_GET (cstr_t, c2m_ctx->parse_ctx->failed_specs, fi), n->u.s.s) == 0)
             failed_spec_p = TRUE;
-        if (!failed_spec_p) /* else: a constraint error was reported at the use */
+        if (failed_spec_p) /* a constraint error was reported at the use */
+          ;
+        else if (generic_arg_name_clash (c2m_ctx, n->u.s.s) != NULL)
+          report_generic_arg_name_clash (c2m_ctx, POS (n), n->u.s.s);
+        else
           error (c2m_ctx, POS (n), "unknown type %s", n->u.s.s);
         init_type (type);
         type->mode = TM_BASIC;
@@ -13594,9 +13626,12 @@ if (base != NULL && base->code == N_ID) {
               && !atomic_store_n_p && !atomic_exchange_n_p && !atomic_fetch_add_p
               && !atomic_fetch_sub_p && !atomic_fetch_and_p && !atomic_fetch_or_p
               && !atomic_fetch_xor_p && !atomic_cas_n_p && !atomic_fence_p) {
-            warning (c2m_ctx, POS (op1),
-                   "implicit declaration of function '%s' — did you forget an #include?",
-                   op1->u.s.s);
+            if (generic_arg_name_clash (c2m_ctx, op1->u.s.s) != NULL)
+              report_generic_arg_name_clash (c2m_ctx, POS (op1), op1->u.s.s);
+            else
+              warning (c2m_ctx, POS (op1),
+                       "implicit declaration of function '%s' — did you forget an #include?",
+                       op1->u.s.s);
             spec_list = new_node1 (c2m_ctx, N_LIST, new_node (c2m_ctx, N_INT));
             list = new_node1 (c2m_ctx, N_LIST,
                               new_node1 (c2m_ctx, N_FUNC, new_node (c2m_ctx, N_LIST)));

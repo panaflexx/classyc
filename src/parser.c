@@ -2057,6 +2057,8 @@ struct parse_ctx {
   int last_member_prop_p;
   VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
   VARR (cstr_t) * failed_specs; /* Name<Args> rejected by a constraint: check stays quiet */
+  VARR (cstr_t) * file_class_names; /* every file-scope `class Name` (pre_register_class_tpnames) */
+  VARR (cstr_t) * file_tparam_names; /* every generic type parameter name in the file */
   int n_reflect_classes;        /* [[reflect]] classes (OOP 5c): check adds the Invoke runtime */
   /* Member lists of classes whose constructors run the field initializers
      (gen then skips its own initializer stores when it calls a constructor). */
@@ -3609,6 +3611,26 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
 /* Get or create the specialization of `base_name` with the given type args.
    Pushes the specialized N_CLASS onto pending_lambdas if it's new.
    Returns an N_ID for the mangled class name. */
+
+/* Is NAME a type parameter of some generic class, method or function? */
+static int file_tparam_name_p (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (parse_ctx->file_tparam_names == NULL) return FALSE;
+  for (size_t i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->file_tparam_names); i++)
+    if (strcmp (VARR_GET (cstr_t, parse_ctx->file_tparam_names, i), name) == 0) return TRUE;
+  return FALSE;
+}
+
+/* Is NAME declared by a file-scope `class NAME` anywhere in the file? */
+static int file_class_name_p (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (parse_ctx->file_class_names == NULL) return FALSE;
+  for (size_t i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->file_class_names); i++)
+    if (strcmp (VARR_GET (cstr_t, parse_ctx->file_class_names, i), name) == 0) return TRUE;
+  return FALSE;
+}
+
+
 static node_t get_or_create_specialization (c2m_ctx_t c2m_ctx,
                                              const char *base_name,
                                              int n_args, node_t *args,
@@ -3726,8 +3748,15 @@ static node_t get_or_create_specialization (c2m_ctx_t c2m_ctx,
         if (method_type_params[_k] && strcmp (nm, method_type_params[_k]) == 0)
           { _any_open = 1; break; }
       if (_any_open) break;
-      /* Single uppercase letter type-param convention (T, U, K, V, ...). */
-      if (nm[0] >= 'A' && nm[0] <= 'Z' && nm[1] == '\0') { _any_open = 1; break; }
+      /* Single uppercase letter type-param convention (T, U, K, V, ...) --
+         unless the program declares a class of that name (`class P`) and no
+         generic uses it as a parameter name (then it is ambiguous: List's
+         T, Select's U; check reports `List<T>` there as an unknown type). */
+      if (nm[0] >= 'A' && nm[0] <= 'Z' && nm[1] == '\0'
+          && (!file_class_name_p (c2m_ctx, nm) || file_tparam_name_p (c2m_ctx, nm))) {
+        _any_open = 1;
+        break;
+      }
     }
     if (_any_open) {
       const char *mangled = mangle_generic_name (c2m_ctx, base_name, n_args, args);
@@ -10564,6 +10593,8 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   parse_ctx->last_member_prop_p = FALSE;
   VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->failed_specs, alloc, 4);
+  VARR_CREATE (cstr_t, parse_ctx->file_class_names, alloc, 16);
+  VARR_CREATE (cstr_t, parse_ctx->file_tparam_names, alloc, 16);
   parse_ctx->n_reflect_classes = 0;
   VARR_CREATE (node_t, parse_ctx->ctor_init_classes, alloc, 16);
   parse_ctx->curr_class_base = NULL;
@@ -10749,6 +10780,7 @@ static void pre_register_class_tpnames (c2m_ctx_t c2m_ctx) {
     /* curr_scope is NULL at parse start (set by parse_init) — that is the
        file scope used by the rest of the parser for top-level classes. */
     tpname_add (c2m_ctx, id_tok->node, curr_scope, TRUE);
+    VARR_PUSH (cstr_t, parse_ctx->file_class_names, id_tok->node->u.s.s);
   }
 }
 
@@ -10818,6 +10850,13 @@ static void pre_register_generic_fn_tpnames (c2m_ctx_t c2m_ctx) {
       np = 0; break;
     }
     if (np == 0) continue;
+    /* Remember every type parameter name: of a generic function or method,
+       and of a generic class (`class Name<T> ...`). */
+    if ((j < n && VARR_GET (token_t, recorded_tokens, j)->code == '(')
+        || (i >= 2 && VARR_GET (token_t, recorded_tokens, i - 2)->code == T_CLASS))
+      for (int k = 0; k < np; k++)
+        VARR_PUSH (cstr_t, parse_ctx->file_tparam_names,
+                   VARR_GET (token_t, recorded_tokens, params[k])->node->u.s.s);
     /* Require '(' immediately after '>' */
     if (j >= n) continue;
     token_t after = VARR_GET (token_t, recorded_tokens, j);
@@ -10860,6 +10899,8 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->curr_vmeths != NULL) VARR_DESTROY (node_t, parse_ctx->curr_vmeths);
     if (parse_ctx->prop_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->prop_names);
     if (parse_ctx->failed_specs != NULL) VARR_DESTROY (cstr_t, parse_ctx->failed_specs);
+    if (parse_ctx->file_class_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_class_names);
+    if (parse_ctx->file_tparam_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_tparam_names);
     if (parse_ctx->ctor_init_classes != NULL) VARR_DESTROY (node_t, parse_ctx->ctor_init_classes);
     if (generic_crossrefs != NULL)
       VARR_DESTROY (generic_crossref_t, generic_crossrefs);

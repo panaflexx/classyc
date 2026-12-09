@@ -244,6 +244,10 @@ a few places still don't clean up:
 - A by-value parameter the function calls a method on is copied on
   entry, even when the method only reads. Take a pointer parameter if
   `-Wcopy` shows it matters.
+- A class named with one letter that generics use as a type parameter
+  (`T`, `U`, `K`, `V`, `G`) can't be a type argument (`List<T>` with
+  `class T`): the parser can't tell it from the parameter. The error
+  says to rename it; other one-letter names work.
 - `c ? move a : b` with a class value is rejected ("incompatible types
   in true and false parts"). Use an `if`.
 - A store through a pointer or an index (`*p = v;`, `arr[i] = v;`) copies
@@ -258,6 +262,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A one-letter class name broke generics.** `List<P>` with `class P`
+  failed ("implicit declaration of __generic_List_P"): every single
+  capital letter was taken for an open type parameter. Now a declared
+  class works unless generics use that letter as a parameter name, and
+  that case gets an error that says so. `cy-testhard/cy-145.cy`.
 - **A property and a field (or method) of the same name were accepted.**
   `int X; int X { get {...} }` compiled, and `x.X` silently read the
   field. Now an error. `sketch/oop-5b-properties-errors.cy`.
