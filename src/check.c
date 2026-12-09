@@ -3119,7 +3119,11 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
             } else if (func_def_p) {
               if (p->code == N_TYPE)
                 error (c2m_ctx, POS (p), "parameter type without a name in function definition");
-              else if (incomplete_type_p (c2m_ctx, decl_spec.type))
+              else if (incomplete_type_p (c2m_ctx, decl_spec.type)
+                       && !(decl_spec.type->mode == TM_CLASS && curr_class != NULL
+                            && decl_spec.type->u.tag_type == curr_class))
+                /* A method may take its own (still incomplete) class by value,
+                   as in C++: `Vec Add (Vec o)`. */
                 error (c2m_ctx, POS (p), "incomplete parameter type in function definition");
             }
           }

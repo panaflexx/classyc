@@ -41,6 +41,11 @@ class Person {
 class Team { Person Lead; String Title; };
 class Greeter { String Who; Func<String(String)> Fmt; };
 class Device { Handle Port; String Name; };
+class Span {   /* a method taking its own class by value */
+    String Label; int Lo; int Hi;
+    Span Union(Span o) { Span r; r.Label = Label + o.Label; r.Lo = Lo < o.Lo ? Lo : o.Lo; r.Hi = Hi > o.Hi ? Hi : o.Hi; return r; }
+    Span Relabel(Span o) { o.Label = "re"; return o; }
+};
 
 Person boss;
 Person make(int i) { Person p; p.Name = f"p{i}"; p.Age = i; return p; }
@@ -126,6 +131,14 @@ int main() {
     }
     long grew = heap() - h0;
     check(grew < 4096, "heap doesn't grow over 20000 rounds");
+
+    Span s1; s1.Label = "a"; s1.Lo = 1; s1.Hi = 3;
+    Span s2; s2.Label = "b"; s2.Lo = 2; s2.Hi = 9;
+    Span u = s1.Union(s2);
+    Span rl = s1.Relabel(s2);
+    check(u.Lo == 1 && u.Hi == 9 && strcmp(u.Label, "ab") == 0
+          && strcmp(rl.Label, "re") == 0 && strcmp(s2.Label, "b") == 0,
+          "a method takes its own class by value (and copies it to change it)");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;
