@@ -345,7 +345,10 @@ An override reuses its base's slot index. Slot 0 is the destructor.
   runs (C#'s rule), so a virtual call inside a base constructor reaches
   the override and sees zeroed fields rather than garbage.
 - Constructors chain base-first; destructors run derived-first, and
-  `delete` through a base pointer goes through the vtable.
+  `delete` through a base pointer goes through the vtable. After the
+  destructors, `delete` destroys the by-value class fields (their
+  destructors, then their Strings). A class with no constructor has an
+  implicit `C ()`, so `C c = C ();` always works.
 - Ownership stays as it is: unique owners, `owned`, `defer`, and the
   ownership checker. There is no GC.
 

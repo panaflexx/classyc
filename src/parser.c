@@ -6718,6 +6718,23 @@ static void inject_member_inits (c2m_ctx_t c2m_ctx, node_t cid, node_t members, 
   }
 }
 
+/* C# gives a class with no constructor an implicit C (): synthesize it, so
+   `C c = C ();` works as `new C ()` always has.  (Before inherit_from_base,
+   which looks for it.) */
+static void ensure_default_ctor (c2m_ctx_t c2m_ctx, node_t cid, node_t members, pos_t pos) {
+  char nm[320];
+  snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+  for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
+    const char *fn = class_func_def_name (m);
+    if (fn != NULL && strcmp (fn, nm) == 0) return;
+  }
+  node_t blk = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST),
+                              new_node (c2m_ctx, N_LIST));
+  chain_base_ctor (c2m_ctx, blk, NULL, pos);
+  op_append (c2m_ctx, members,
+             build_ctor_dtor_def (c2m_ctx, nm, new_node (c2m_ctx, N_LIST), blk, pos, pos));
+}
+
 /* After the members of class CID (base BASE or NULL) are parsed: assign
    vtable slots from the modifiers in curr_vmeths[VM_START..], add the header
    and the constructor stores.  Returns the slot list, NULL if the class is not
@@ -7136,8 +7153,10 @@ DA (type_spec) {
           }
           size_t vm_start = VARR_LENGTH (node_t, parse_ctx->curr_vmeths);
           P (class_member_list);
-          if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0)
+          if (r != NULL && r->code == N_LIST && id_p && n_type_params == 0) {
             inject_member_inits (c2m_ctx, op1, r, pos);
+            ensure_default_ctor (c2m_ctx, op1, r, pos);
+          }
           if (base_class != NULL && r != NULL && r->code == N_LIST) {
             node_t bml = TAG_MEMBER_LIST (base_class);
             int listed = FALSE, base_listed = FALSE;

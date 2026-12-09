@@ -4426,6 +4426,34 @@ static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign) {
   return d->scope == top_scope || d->decl_spec.static_p;
 }
 
+/* Call destructor DTOR_DEF (an N_FUNC_DEF, or NULL: nothing) on the object
+   at OBJ (a register holding its address). */
+static void gen_call_dtor (c2m_ctx_t c2m_ctx, node_t dtor_def, MIR_op_t obj) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  decl_t cdecl;
+  MIR_item_t proto;
+  char pname[64];
+  size_t ops_start;
+  if (dtor_def == NULL || (cdecl = dtor_def->attr) == NULL || cdecl->u.item == NULL
+      || cdecl->decl_spec.type == NULL || cdecl->decl_spec.type->mode != TM_FUNC)
+    return;
+  collect_args_and_func_types (c2m_ctx, cdecl->decl_spec.type->u.func_type, NULL);
+  sprintf (pname, "__dtorproto%d", new_proto_count++);
+  proto = MIR_new_proto_arr (ctx, pname, VARR_LENGTH (MIR_type_t, proto_info.ret_types),
+                             VARR_ADDR (MIR_type_t, proto_info.ret_types),
+                             VARR_LENGTH (MIR_var_t, proto_info.arg_vars),
+                             VARR_ADDR (MIR_var_t, proto_info.arg_vars));
+  move_item_to_module_start (curr_func->module, proto);
+  ops_start = VARR_LENGTH (MIR_op_t, call_ops);
+  VARR_PUSH (MIR_op_t, call_ops, MIR_new_ref_op (ctx, proto));
+  VARR_PUSH (MIR_op_t, call_ops, MIR_new_ref_op (ctx, cdecl->u.item));
+  VARR_PUSH (MIR_op_t, call_ops, obj);
+  emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, VARR_LENGTH (MIR_op_t, call_ops) - ops_start,
+                                        VARR_ADDR (MIR_op_t, call_ops) + ops_start));
+  VARR_TRUNC (MIR_op_t, call_ops, ops_start);
+}
+
 /* Free every owned `String` member of the class object at `obj_ptr_op`.
    Emitted at object destruction (before the heap is freed) so each value-
    semantic String field is reclaimed exactly once.  No-op for non-class
@@ -4513,6 +4541,10 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
       op_t nested = get_new_temp (c2m_ctx, MIR_T_I64);
       emit3 (c2m_ctx, MIR_ADD, nested.mir_op, base.mir_op,
              MIR_new_int_op (ctx, (long) md->offset));
+      /* Its destructor first (a by-value List / Map frees its buffer, a user
+         class releases what it holds), then its own String fields -- the same
+         order `delete` uses for the object itself. */
+      gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, mt->u.tag_type), nested.mir_op);
       gen_class_string_members_drop (c2m_ctx, nested.mir_op, mt);
     }
   }

@@ -3451,6 +3451,13 @@ static void midopt_keep_dtors_on_class (node_t class_tag) {
   if (decl_list == NULL || decl_list->code != N_LIST) return;
   for (node_t m = NL_HEAD (decl_list->u.ops); m != NULL; m = NL_NEXT (m)) {
     const char *nm;
+    if (m->code == N_MEMBER && m->attr != NULL) {
+      /* `delete` runs the destructors of by-value class fields (gen) */
+      struct type *mt = ((decl_t) m->attr)->decl_spec.type;
+      if (mt != NULL && mt->mode == TM_CLASS && mt->u.tag_type != class_tag)
+        midopt_keep_dtors_on_class (mt->u.tag_type);
+      continue;
+    }
     if (m->code != N_FUNC_DEF || !midopt_class_method_p (m)) continue;
     nm = midopt_func_name (m);
     if (nm != NULL && strncmp (nm, "__dtor_", 7) == 0) midopt_mark_keep (m);

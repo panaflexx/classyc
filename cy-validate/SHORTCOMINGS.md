@@ -228,6 +228,18 @@ try {
 ```
 See `DOC/FOOTGUNS_AND_IMPROVEMENTS.md` for the fuller writeup.
 
+### 10. A class value on the stack doesn't destroy its class-typed fields
+`delete` runs the destructors of an object's by-value class fields (a
+`List<int>` field frees its buffer, a field whose class has `~T ()` runs
+it). A class *value* leaving scope runs only its own destructor and frees
+its String fields:
+```c
+class Device { Handle Port; List<int> Readings; };
+{ Device d; d.Readings.Add(1); }   // ~Handle doesn't run; the List buffer leaks
+```
+**Workaround:** give the outer class a destructor that cleans up what its
+fields hold, or allocate it with `new` and `delete` it.
+
 ---
 
 ## Fixed
@@ -241,6 +253,11 @@ need the "why."
   class values used them), and a String field initializer crashed (the
   literal was stored as if owned). They now run in every constructor
   before its body, once per object. `val-068-properties.cy`.
+- **`delete` didn't destroy by-value class fields**: a `List<T>` field
+  leaked its buffer, a field's `~T ()` never ran. `val-069-class-values.cy`.
+- **`C c = C ();` failed for a class with no constructor** (`__ctor_C`
+  undeclared); every class now has an implicit `C ()`, as in C#.
+  `val-069-class-values.cy`.
 - **Direct method calls were never MIR-inlined**, even when midopt marked
   the method; only plain function calls were. `cy-bench/bench-oop-properties.cy`.
 
