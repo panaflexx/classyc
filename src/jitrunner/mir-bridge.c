@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
@@ -112,9 +113,29 @@ static void *cyreg_anchor(const char *sym){
     cyreg_set_t *s = cyreg_get_set(reg);
     return stop ? (void*)(s->arr + s->n) : (void*)s->arr;
 }
+/* JIT code must call the allocator the runtime compiled into this binary
+   calls (cstring.h, cyexc.h, list.h ...): blocks cross between them both
+   ways.  dlsym on a dlopen'd libc returns libc's own malloc, which skips
+   an allocator that replaces it (an LD_PRELOAD'd jemalloc or tcmalloc,
+   AddressSanitizer), so JIT code and the runtime would use two different
+   heaps and free each other's blocks.  Hand JIT code ours instead.  */
+static void *host_runtime_fn (const char *name) {
+  if (strcmp (name, "malloc") == 0) return (void *) malloc;
+  if (strcmp (name, "calloc") == 0) return (void *) calloc;
+  if (strcmp (name, "realloc") == 0) return (void *) realloc;
+  if (strcmp (name, "free") == 0) return (void *) free;
+#ifndef _WIN32
+  if (strcmp (name, "posix_memalign") == 0) return (void *) posix_memalign;
+  /* likewise a thread JIT code starts must be one a sanitizer sees */
+  if (strcmp (name, "pthread_create") == 0) return (void *) pthread_create;
+#endif
+  return NULL;
+}
+
 static void *import_resolver(const char *name){
     void *handler,*sym=NULL; ensure_std_libs();
     { void *a = cyreg_anchor(name); if(a != NULL) return a; }
+    { void *a = host_runtime_fn(name); if(a != NULL) return a; }
     for(size_t i=0;i<sizeof(std_libs)/sizeof(lib_t);i++){ handler=std_libs[i].handler; if(handler){ sym=dlsym(handler,name); if(sym) break; } }
     if(sym) return sym;
     if(strcmp(name,"dlopen")==0) return dlopen; if(strcmp(name,"dlerror")==0) return dlerror;

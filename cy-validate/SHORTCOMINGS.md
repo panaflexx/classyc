@@ -276,6 +276,17 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **JIT code and the runtime used different allocators when `malloc`
+  was replaced.** The JIT's import resolver took `malloc`/`free` straight
+  from a dlopen'd libc, while the runtime compiled into classyc used
+  whatever allocator the process had. With tcmalloc or jemalloc
+  `LD_PRELOAD`ed, deleting an `Any<I>*` handle crashed (val-012/013/014,
+  059-062) and so did val-076. Under AddressSanitizer the same thing showed
+  as "free on address which was not malloc()-ed", and threads JIT code
+  started were invisible to it. The resolvers now hand JIT code the host's
+  `malloc`, `calloc`, `realloc`, `free`, `posix_memalign` and
+  `pthread_create`. `sketch/any-free/preload.sh` (all of validate under
+  both allocators).
 - **`__func__`, `__FUNCTION__` and `__PRETTY_FUNCTION__` printed garbage.**
   The lexer cleared every identifier's string length (a workaround for
   an old crash, since gone), so the hidden `static const char __func__[]`
