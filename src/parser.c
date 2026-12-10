@@ -1040,9 +1040,6 @@ static token_t new_id_token (c2m_ctx_t c2m_ctx, pos_t pos, const char *id_str) {
 
   token = new_token (c2m_ctx, pos, str.s, T_ID, N_IGNORE);
   token->node = new_str_node (c2m_ctx, N_ID, str, pos);
-  // NOTE RSD - for time reason new_str_node sets the tail to some odd value
-  // This prevents a crash in N_CONCAT string checking
-  token->node->u.ops.tail= NULL;
   return token;
 }
 

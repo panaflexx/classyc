@@ -268,11 +268,6 @@ To hand C code a buffer it frees, `strdup ((char *) s)`. A `.detach ()`ed
 String is released with `c2m_str_drop (s)`, not `free`.
 `examples/classy-file.cy`, `val-076-string-refcount.cy`.
 
-### 12. `__func__` / `__PRETTY_FUNCTION__` print garbage
-`printf ("%s", __func__)` prints a few junk bytes instead of the function
-name (seen inside `assert` messages too). Found while testing Strings;
-it predates them.
-
 ---
 
 ## Fixed
@@ -281,6 +276,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`__func__`, `__FUNCTION__` and `__PRETTY_FUNCTION__` printed garbage.**
+  The lexer cleared every identifier's string length (a workaround for
+  an old crash, since gone), so the hidden `static const char __func__[]`
+  was sized 0 and printing it showed the bytes after it.
+  `val-077-func-name.cy`.
 - **Strings shared across threads were corrupted, and a String read
   from a collection died with its slot.** Four threads reading one
   `List<String>` saw thousands of bad reads; `String s = xs.Get (0);
