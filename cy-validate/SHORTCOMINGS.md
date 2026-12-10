@@ -260,6 +260,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`f (move x)` leaked x's Strings.** For a class with String fields a
+  by-value parameter is a borrow (the callee copies what it keeps), but
+  `move x` zeroed x and left the moved value to nobody. It is now
+  destroyed after the call (`xs.Add (move a)`, `m[k] = move c`).
+  `val-073-value-semantics.cy`.
 - **`m[k] = v` leaked a class value with String fields.** The store is a
   call to `Set (k, v)`, which copies what it keeps, but v was also copied
   (or moved) into an owned temporary nobody destroyed: one copy of every

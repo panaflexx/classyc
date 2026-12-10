@@ -152,6 +152,24 @@ int main(int argc, char **argv) {
               "m[k] = v copies a class value and leaks nothing");
     }
 
+    {   /* move x into a call that copies it leaks nothing */
+        auto m = Map<int, Person>();
+        long h1 = 0;
+        int lens = 0;
+        for (int i = 0; i < 20000; i++) {
+            if (i == 200) h1 = heap();
+            List<Person> xs;
+            Person a = make(i);
+            xs.Add(move a);
+            Person b = make(i);
+            lens += name_len(move b);
+            Person c = make(i);
+            m[i % 50] = move c;
+        }
+        check(heap() - h1 < 4096 && lens > 0 && strcmp(m[3].Name, "p19953") == 0,
+              "move x into a call (Add, a by-value parameter, m[k] =) leaks nothing");
+    }
+
     {
         Person pa = make(1), pb = make(2);
         Person c1 = argc > 5 ? pa : make(3);

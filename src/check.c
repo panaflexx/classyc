@@ -16942,6 +16942,24 @@ if (base != NULL && base->code == N_ID) {
         && !(context->code == N_CALL
              && class_move_only_reason (c2m_ctx, e->type, (char[256]){0}, 256, 0) != NULL))
       e->temp_destroy_p = TRUE;
+    /* `move x` passed by value where by-value parameters are borrowed (a
+       class owning Strings; the callee copies what it keeps, by __adopt): x
+       is zeroed, so the moved value is owned by nobody once the call
+       returns -- destroy it then.  Other classes (a destructor only,
+       move-only) hand ownership to the callee, and so does a moved
+       parameter, which is itself borrowed. */
+    if (r->code == N_MOVE && context != NULL && !e->temp_destroy_p
+        && (context->code == N_CALL || context->code == N_EXPR)
+        && class_value_owns_p (c2m_ctx, e->type, 0)
+        && class_move_only_reason (c2m_ctx, e->type, (char[256]){0}, 256, 0) == NULL) {
+      node_t src = NL_HEAD (r->u.ops);
+      struct expr *se;
+      decl_t sd = NULL;
+      while (src != NULL && src->code == N_CAST) src = NL_EL (src->u.ops, 1);
+      if (src != NULL && src->code == N_ID && (se = src->attr) != NULL && se->u.lvalue_node != NULL)
+        sd = se->u.lvalue_node->attr;
+      if (sd != NULL && (!sd->borrowed_p || sd->param_copy_p)) e->temp_destroy_p = TRUE;
+    }
     /* Same for a ?: whose class value nobody keeps (`(c ? a : f ()).x`, or a
        discarded `c ? f () : g ();`): make each arm owned (copy a variable
        arm) and destroy the result at the end of the full expression. */

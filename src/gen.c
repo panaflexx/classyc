@@ -6823,7 +6823,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   if (expect_res != NULL) *expect_res = 0; /* no expected result */
   /* A class value nobody keeps: destroy it at the end of the full
      expression (gotcha 10). */
-  if ((r->code == N_CALL || r->code == N_COND) && r->attr != NULL
+  if ((r->code == N_CALL || r->code == N_COND || r->code == N_MOVE) && r->attr != NULL
       && ((struct expr *) r->attr)->temp_destroy_p
       && true_label == NULL && desirable_dest == NULL) {
     struct expr *te = r->attr;
