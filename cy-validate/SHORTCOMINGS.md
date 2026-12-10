@@ -231,8 +231,9 @@ See `DOC/FOOTGUNS_AND_IMPROVEMENTS.md` for the fuller writeup.
 ### 10. Where class values still aren't destroyed
 Class values are values now (see "Copying class values" in README.md), but
 a few places still don't clean up:
-- A call result used in an `if` / `while` / `for` condition
-  (`if (make ().Age > 3)`) leaks what it owns. Put it in a local first.
+- A call result used in a `while` / `for` / `do` condition
+  (`while (make ().Age > 3)`) leaks what it owns. Put it in a local
+  first. (An `if` condition is fine.)
 - `move` out of a field or through a pointer (`move obj.Port`) zeroes
   it, and its destructor still runs on the zeroed fields later. (A local
   that was moved from is skipped.) Write destructors that do nothing for
@@ -260,6 +261,9 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A class temporary in an `if` condition leaked.** `if (make ().Age >
+  3)` never destroyed what `make ()` returned. It is now destroyed at the
+  start of either branch. `val-073-value-semantics.cy`.
 - **`f (move x)` leaked x's Strings.** For a class with String fields a
   by-value parameter is a borrow (the callee copies what it keeps), but
   `move x` zeroed x and left the moved value to nobody. It is now

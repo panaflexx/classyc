@@ -4692,6 +4692,31 @@ static void gen_value_temps_flush (c2m_ctx_t c2m_ctx, size_t mark) {
   }
 }
 
+/* A condition's temporaries: destroy them at the start of each branch
+   (emit, keeping them registered), then forget them once (drop). */
+static void gen_value_temps_emit (c2m_ctx_t c2m_ctx, size_t mark) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  for (size_t i = VARR_LENGTH (node_t, value_temp_nodes); i > mark; i--) {
+    node_t n = VARR_GET (node_t, value_temp_nodes, i - 1);
+    MIR_op_t a = VARR_GET (MIR_op_t, value_temp_ops, 2 * (i - 1));
+    MIR_op_t flag = VARR_GET (MIR_op_t, value_temp_ops, 2 * (i - 1) + 1);
+    MIR_label_t skip = MIR_new_label (ctx);
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, skip), flag);
+    gen_value_destroy (c2m_ctx, a, ((struct expr *) n->attr)->type);
+    emit2 (c2m_ctx, MIR_MOV, flag, MIR_new_int_op (ctx, 0));
+    MIR_append_insn (ctx, curr_func, skip);
+  }
+}
+static void gen_value_temps_drop (c2m_ctx_t c2m_ctx, size_t mark) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  while (VARR_LENGTH (node_t, value_temp_nodes) > mark) {
+    VARR_POP (node_t, value_temp_nodes);
+    VARR_POP (MIR_op_t, value_temp_ops);
+    VARR_POP (MIR_op_t, value_temp_ops);
+  }
+}
+
 /* Import the object-arena runtime helpers (c2m_obj_checkpoint / release_to) the
    first time the automatic scope reclamation needs them.  c2m_obj_track itself
    is referenced from generated factory source, so it is imported through the
@@ -10457,6 +10482,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     int cond_expect_res, cond_known;
     MIR_insn_t insn, last = NULL;
 
+    size_t ctmark = VARR_LENGTH (node_t, value_temp_nodes); /* the condition's temporaries */
     assert (false_label == NULL && true_label == NULL);
     emit_label (c2m_ctx, r);
     /* C11: skip the dead arm so midopt can prune methods only named there
@@ -10464,11 +10490,13 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     cond_known = c11_cond_known (expr);
     if (cond_known == 1 && c11_dead_skippable_p (else_stmt)) {
       gen (c2m_ctx, expr, NULL, NULL, FALSE, NULL, NULL);
+      gen_value_temps_flush (c2m_ctx, ctmark);
       gen (c2m_ctx, if_stmt, NULL, NULL, FALSE, NULL, NULL);
       break;
     }
     if (cond_known == 0 && c11_dead_skippable_p (if_stmt)) {
       gen (c2m_ctx, expr, NULL, NULL, FALSE, NULL, NULL);
+      gen_value_temps_flush (c2m_ctx, ctmark);
       if (else_stmt != NULL && else_stmt->code != N_IGNORE)
         gen (c2m_ctx, else_stmt, NULL, NULL, FALSE, NULL, NULL);
       break;
@@ -10476,21 +10504,26 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     top_gen (c2m_ctx, expr, if_label, else_label, &cond_expect_res);
     if (cond_expect_res == 0 || cond_expect_res == 1) { /* fall through on true */
       emit_label_insn_opt (c2m_ctx, if_label);
+      gen_value_temps_emit (c2m_ctx, ctmark);
       gen (c2m_ctx, if_stmt, NULL, NULL, FALSE, NULL, NULL);
       if (cond_expect_res == 0) {
         emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_label));
         emit_label_insn_opt (c2m_ctx, else_label);
+        gen_value_temps_emit (c2m_ctx, ctmark);
         gen (c2m_ctx, else_stmt, NULL, NULL, FALSE, NULL, NULL);
       } else {
         last = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
         MIR_append_insn (ctx, curr_func, else_label);
+        gen_value_temps_emit (c2m_ctx, ctmark);
         gen (c2m_ctx, else_stmt, NULL, NULL, FALSE, NULL, NULL);
       }
     } else { /* fall on false */
       emit_label_insn_opt (c2m_ctx, else_label);
+      gen_value_temps_emit (c2m_ctx, ctmark);
       gen (c2m_ctx, else_stmt, NULL, NULL, FALSE, NULL, NULL);
       last = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
       MIR_append_insn (ctx, curr_func, if_label);
+      gen_value_temps_emit (c2m_ctx, ctmark);
       gen (c2m_ctx, if_stmt, NULL, NULL, FALSE, NULL, NULL);
     }
     if (last != NULL) { /* move to slow part of code */
@@ -10502,6 +10535,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                     MIR_new_insn (ctx, MIR_JMP, MIR_new_label_op (ctx, end_label)));
     }
     emit_label_insn_opt (c2m_ctx, end_label);
+    gen_value_temps_drop (c2m_ctx, ctmark);
     break;
   }
   case N_SWITCH: {

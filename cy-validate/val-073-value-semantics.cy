@@ -170,6 +170,20 @@ int main(int argc, char **argv) {
               "move x into a call (Add, a by-value parameter, m[k] =) leaks nothing");
     }
 
+    {   /* a class temporary in an if condition is destroyed on either branch */
+        List<Person> xs; xs.Add(make(5));
+        long h1 = 0;
+        int odd = 0, early = 0;
+        for (int i = 0; i < 20000; i++) {
+            if (i == 200) h1 = heap();
+            if (make(i).Age % 2) odd++;
+            if (xs.Get(0).Age == 5 && strcmp(make(i).Name, "p3") != 0) early++;
+            else continue;
+        }
+        check(heap() - h1 < 4096 && odd == 10000 && early == 19999,
+              "a class temporary in an if condition is destroyed on either branch");
+    }
+
     {
         Person pa = make(1), pb = make(2);
         Person c1 = argc > 5 ? pa : make(3);
