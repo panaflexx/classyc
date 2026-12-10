@@ -87,10 +87,12 @@ A `String` stored in a **class field** outlives the scope that created it, so th
 arena rule above doesn't apply. ClassyC gives class String fields **value
 semantics**, like C# `string`:
 
-- **Assignment copies.** `this.name = some_string` stores a *private heap copy*
-  the object owns.
-- **The destructor frees it.** When the object is destroyed (`delete`, scope
-  exit, owning collection, …), its String fields are freed automatically.
+- **Assignment shares.** `this.name = some_string` stores a reference the
+  object owns. Strings are immutable and reference counted, so a shared
+  String behaves exactly like a private copy, without copying the bytes.
+- **The destructor releases it.** When the object is destroyed (`delete`,
+  scope exit, owning collection, …), its String fields' references are
+  released automatically; the bytes are freed with the last reference.
 
 ```c
 class User {
@@ -99,34 +101,42 @@ class User {
     String role;
     User(int id, String name, String role) {
         this.id = id;
-        this.name = name;       // takes a private copy
+        this.name = name;       // takes its own reference
         this.role = role;
     }
     ~User() { /* compiler also frees name & role here */ }
 };
 
 User* makeUser(int id, String first, String last) {
-    // first + " " + last is a transient arena String; the User copies it.
+    // first + " " + last is a transient arena String; the User keeps a reference.
     return new User(id, first + " " + last, id == 1 ? "admin" : "viewer");
 }
 ```
 
-Because the copy is independent and always a freeable heap buffer, this is safe
-across scopes, lists, and reassignment with **no leaks and no GC** — strings
-simply live and die with their object. Reassigning a field frees the old buffer:
+Because every holder (a scope, a field, a global, a collection slot) has its
+own reference, this is safe across scopes, lists, threads and reassignment
+with **no leaks and no GC** — strings live as long as their last holder.
+Reassigning a field releases the old value:
 
 ```c
-u->name = "renamed";            // old buffer freed, new private copy owned
-u->name = u->name + " (v2)";    // self-derived reassign: still exactly one live copy
+u->name = "renamed";            // old value released; a literal is static
+u->name = u->name + " (v2)";    // self-derived reassign: the old one is released
 ```
+
+Every String has a small header (its count) before its bytes. A string
+literal used as a String is emitted with a static one, and a `char *` or
+`char` array becomes a String by a copy (`String s = buf;`). So don't
+`free ()` a String: give C code that frees a buffer `strdup ((char *) s)`.
 
 ### 2c. Manual escape / adopt
 
 - **`detach <expr>`** removes a `String` (or pointer-to-class) from the current
-  arena and yields the same value — now owned by whoever receives it. Use it to
-  hand a transient String to a longer-lived owner without value-copy.
-- **`attach <expr>`** is the inverse: adopt an externally-owned pointer into the
-  current arena (reserved; parses + type-checks today).
+  arena and yields the same value — now owned by whoever receives it (a C
+  array of keys, another thread). Release a detached String with
+  `c2m_str_drop (s)`, or let it live until exit.
+- **`String.attach (p)`** adopts a malloc'd `char *` (from `strdup`, a C
+  library) into the current arena as a String; `p` is not usable afterwards.
+  The `attach <expr>` keyword is reserved (parses + type-checks today).
 
 ---
 
@@ -146,9 +156,9 @@ defer delete big;
 `delete d` frees the dict and everything inside it in one shot. (Forgetting it
 leaks the dict — the analyzer and valgrind will tell you.)
 
-> Note: `String` fields *read out of* a dict point into the dict's arena, so the
-> dict must outlive any such borrowed strings. To keep one past the dict, copy it
-> (store into a class String field, which copies) or `detach` it.
+> Note: a `String` read out of a dict (`String n = d["name"];`, a typed bind)
+> is a copy, so it outlives the dict. A `char *` read keeps pointing into the
+> dict's arena.
 
 ---
 

@@ -165,6 +165,14 @@ static void *import_resolver(const char *name){
     if(strcmp(name,"c2m_str_detach")==0) return (void*)c2m_str_detach;
     if(strcmp(name,"c2m_str_attach")==0) return (void*)c2m_str_attach;
     if(strcmp(name,"c2m_str_own")==0) return (void*)c2m_str_own;
+    if(strcmp(name,"c2m_str_coll_adopt")==0) return (void*)c2m_str_coll_adopt;
+    if(strcmp(name,"c2m_str_coll_drop")==0) return (void*)c2m_str_coll_drop;
+    if(strcmp(name,"c2m_str_coll_share")==0) return (void*)c2m_str_coll_share;
+    if(strcmp(name,"c2m_str_from")==0) return (void*)c2m_str_from;
+    if(strcmp(name,"c2m_str_dup")==0) return (void*)c2m_str_dup;
+    if(strcmp(name,"c2m_str_block")==0) return (void*)c2m_str_block;
+    if(strcmp(name,"c2m_str_block_raw")==0) return (void*)c2m_str_block_raw;
+    if(strcmp(name,"c2m_str_block_resize")==0) return (void*)c2m_str_block_resize;
     if(strcmp(name,"c2m_str_drop")==0) return (void*)c2m_str_drop;
     if(strcmp(name,"c2m_str_cleanup")==0) return (void*)c2m_str_cleanup;
     if(strcmp(name,"c2m_str_checkpoint")==0) return (void*)c2m_str_checkpoint;

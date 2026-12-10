@@ -302,6 +302,8 @@ static int is_non_retaining_consumer (const char *fn) {
   if (strcmp (fn, "putchar")    == 0) return 1;
   if (strcmp (fn, "fputc")      == 0) return 1;
   if (strcmp (fn, "perror")     == 0) return 1;
+  /* A char * made a String (check inserts it): the bytes are copied. */
+  if (strcmp (fn, "__str_from") == 0) return 1;
   /* String inspection / measurement. */
   if (strcmp (fn, "strlen")     == 0) return 1;
   if (strcmp (fn, "strnlen")    == 0) return 1;

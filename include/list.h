@@ -220,7 +220,7 @@ class List<T> {
     T Get(int index) {
         if (index < 0 || index >= this->length)
             throw new OutOfBoundsException("List.Get oob");
-        return *(this->data + index);
+        return __share(*(this->data + index));
     }
 
     /* Pointer into the backing store — advanced escape for mutation without
@@ -235,7 +235,7 @@ class List<T> {
 
     T First() {
         if (this->length == 0) throw new OutOfBoundsException("First empty");
-        return *(this->data + 0);
+        return __share(*(this->data + 0));
     }
     T* FirstMut() __mirc_attribute__((da_ignore)) {
         if (this->length == 0) throw new OutOfBoundsException("FirstMut empty");
@@ -243,7 +243,7 @@ class List<T> {
     }
     T Last() {
         if (this->length == 0) throw new OutOfBoundsException("Last empty");
-        return *(this->data + (this->length - 1));
+        return __share(*(this->data + (this->length - 1)));
     }
     T* LastMut() __mirc_attribute__((da_ignore)) {
         if (this->length == 0) throw new OutOfBoundsException("LastMut empty");
@@ -251,7 +251,7 @@ class List<T> {
     }
     T GetOr(int index, T fb) {
         if (index < 0 || index >= this->length) return fb;
-        return *(this->data + index);
+        return __share(*(this->data + index));
     }
     bool TryGet(int index, T* out) {
         if (!out || index < 0 || index >= this->length) return false;
@@ -261,11 +261,11 @@ class List<T> {
     }
     T FirstOr(T fb) {
         if (this->length == 0) return fb;
-        return *(this->data + 0);
+        return __share(*(this->data + 0));
     }
     T LastOr(T fb) {
         if (this->length == 0) return fb;
-        return *(this->data + (this->length - 1));
+        return __share(*(this->data + (this->length - 1)));
     }
 
     /* ═════════════════════════ Capacity management ══════════════════════ */
@@ -360,7 +360,7 @@ class List<T> {
      * the exception-handling paths that block MIR inlining of the checked
      * versions. */
     T UnsafeGet(int index) {
-        return *(this->data + index);
+        return __share(*(this->data + index));
     }
     void UnsafeAdd(T item) {
         *(this->data + this->length) = move item;
@@ -494,7 +494,10 @@ class List<T> {
         }
         for (int i = 0; i < oc; i++) {
             if (is_move_only<T>()) *(this->data + index + i) = other->Get(i); /* Copy */
-            else                   *(this->data + index + i) = *(other->data + i);
+            else {
+                *(this->data + index + i) = *(other->data + i);
+                __adopt(*(this->data + index + i));
+            }
         }
         this->length += oc;
     }
@@ -1005,7 +1008,9 @@ class List<T> {
                 *(double*)&slot = (double)array[i];
             else if (strcmp(tn, "float") == 0)
                 *(float*)&slot = (float)(double)array[i];
-            else if (strcmp(tn, "String") == 0 || strcmp(tn, "char") == 0)
+            else if (strcmp(tn, "String") == 0) /* the dict's bytes: a String copy */
+                *(char**)&slot = (char*)__str_from((char*)array[i]);
+            else if (strcmp(tn, "char") == 0)
                 *(char**)&slot = (char*)array[i];
             else if (strcmp(tn, "dict") == 0)
                 *(dict*)&slot = array[i];

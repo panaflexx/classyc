@@ -253,6 +253,26 @@ a few places still don't clean up:
   `v` but doesn't destroy the value that was there.
 - Neither runs across a `throw`, as with the RAII destructors in gotcha 9.
 
+### 11. A String is not a `char *` you can `free ()`
+Strings are reference counted (README.md, "Memory"): each has a header
+before its bytes. A `char *` or `char` array becomes a String by a copy,
+so a String never aliases a C buffer, and `free ()` on a String (or on
+a buffer you stored as one) is an error:
+```c
+unowned String text = f->read_all ();   // a copy of the malloc'd buffer...
+free (text);                            // ...so this frees the wrong pointer
+char *text = f->read_all ();            // right: keep it a char *
+free (text);
+```
+To hand C code a buffer it frees, `strdup ((char *) s)`. A `.detach ()`ed
+String is released with `c2m_str_drop (s)`, not `free`.
+`examples/classy-file.cy`, `val-076-string-refcount.cy`.
+
+### 12. `__func__` / `__PRETTY_FUNCTION__` print garbage
+`printf ("%s", __func__)` prints a few junk bytes instead of the function
+name (seen inside `assert` messages too). Found while testing Strings;
+it predates them.
+
 ---
 
 ## Fixed
@@ -260,6 +280,25 @@ a few places still don't clean up:
 Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
+
+- **Strings shared across threads were corrupted, and a String read
+  from a collection died with its slot.** Four threads reading one
+  `List<String>` saw thousands of bad reads; `String s = xs.Get (0);
+  xs.RemoveAt (0);` left `s` dangling; a long-running JSON service grew
+  to 3.2 GB. Strings are now reference counted with atomic counts, and a
+  collection read takes its own reference (README-OOP 6d).
+  `val-076-string-refcount.cy`, `sketch/bench-str/` (t1 threads, soak: 19
+  MB flat over 3M requests).
+- **Closure and Event environments were freed as if malloc'd when they
+  weren't.** AddressSanitizer reported "attempting free on address which
+  was not malloc()-ed" thousands of times in `val-064`, `val-065` and
+  `val-073`. Environments are now headed String blocks, allocated and
+  released by the String runtime.
+- **A String global assigned in a loop kept every iteration's Strings
+  until the function returned.** `for (...) { g = (String) "k" + i; }`
+  disabled per-iteration release (1.8 MB over 20,000 rounds). A global
+  holds its own reference now, so it no longer pins the iteration.
+  `val-076-string-refcount.cy` ("no leaks").
 
 - **A class temporary in an `if` condition leaked.** `if (make ().Age >
   3)` never destroyed what `make ()` returned. It is now destroyed at the

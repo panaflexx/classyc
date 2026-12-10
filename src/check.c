@@ -457,7 +457,7 @@ static void seed_default_string_methods (void) {
     { "String", "upper",        "c2m_str_upper",        0, 0, SM_UPPER,       BMR_STRING },
     { "String", "lower",        "c2m_str_lower",        0, 0, SM_LOWER,       BMR_STRING },
     { "String", "clone",        "c2m_str_clone",        0, 0, SM_CLONE,       BMR_STRING },
-    { "String", "detach",       "c2m_str_detach",       0, 0, SM_DETACH,      BMR_CHAR_PTR },
+    { "String", "detach",       "c2m_str_detach",       0, 0, SM_DETACH,      BMR_STRING },
     { "String", "starts_with",  "c2m_str_starts_with",  1, 0, SM_STARTS_WITH, BMR_INT },
     { "String", "ends_with",    "c2m_str_ends_with",    1, 0, SM_ENDS_WITH,   BMR_INT },
     { "String", "contains",     "c2m_str_contains",     1, 0, SM_CONTAINS,    BMR_INT },
@@ -753,6 +753,9 @@ struct expr {
      is never mutated in the loop.  gen memoizes its pre-header value and reuses
      it at the loop-bottom condition instead of re-calling each iteration. */
   unsigned int hoist_call_p : 1;
+  /* An N_STR that becomes a String: gen emits it as static data with a
+     String header (an immortal count), so it needs no copy. */
+  unsigned int str_headed_p : 1;
   /* Midopt C2: divisor interval does not contain 0 — gen skips div0 trap.
      Set on N_DIV / N_MOD / N_DIV_ASSIGN / N_MOD_ASSIGN. */
   unsigned int elide_div0_p : 1;
@@ -5397,6 +5400,53 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
        explicit any<View>(...) at every element.  Returns the new N_ANY node on
        success (now occupying ARG's slot in PARENT_LIST), or NULL if no coercion
        applies. */
+    /* ARG (a child of PARENT) goes where a String is wanted.  A String
+       needs a header (include/cstring.h), so: a string literal is marked to
+       be emitted with a static one (no copy); a char * or char array becomes
+       `__str_from (arg)`, a copy; each arm of a String ?: is treated the
+       same.  Returns the replacement node, or NULL. */
+    static int char_ptr_string_p (struct type *t);
+    static node_t try_coerce_to_string (c2m_ctx_t c2m_ctx, node_t parent, node_t arg) {
+      struct expr *ae;
+      struct type *t;
+      node_t call, args, inner;
+      pos_t pos;
+      if (parent == NULL || arg == NULL || (ae = arg->attr) == NULL || (t = ae->type) == NULL)
+        return NULL;
+      if (arg->code == N_STR) {
+        ae->str_headed_p = TRUE;
+        return NULL;
+      }
+      if (builtin_string_type_p (t)) {
+        if (arg->code == N_COND) {
+          node_t a = NL_EL (arg->u.ops, 1), b = a != NULL ? NL_NEXT (a) : NULL;
+          if (a != NULL) try_coerce_to_string (c2m_ctx, arg, a);
+          if (b != NULL) try_coerce_to_string (c2m_ctx, arg, b);
+        }
+        return NULL;
+      }
+      if (!char_ptr_string_p (t)
+          && !(t->mode == TM_ARR && t->u.arr_type != NULL && t->u.arr_type->el_type != NULL
+               && t->u.arr_type->el_type->mode == TM_BASIC
+               && (t->u.arr_type->el_type->u.basic_type == TP_CHAR
+                   || t->u.arr_type->el_type->u.basic_type == TP_SCHAR
+                   || t->u.arr_type->el_type->u.basic_type == TP_UCHAR)))
+        return NULL;
+      for (inner = arg; inner->code == N_CAST;) inner = NL_EL (inner->u.ops, 1);
+      if (inner->code == N_STR && inner->attr != NULL) { /* (char *) "lit" */
+        ((struct expr *) inner->attr)->str_headed_p = TRUE;
+        return NULL;
+      }
+      pos = POS (arg);
+      args = new_pos_node (c2m_ctx, N_LIST, pos);
+      call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__str_from", pos), args);
+      DLIST_INSERT_BEFORE (node_t, parent->u.ops, arg, call);
+      NL_REMOVE (parent->u.ops, arg);
+      op_append (c2m_ctx, args, arg);
+      check (c2m_ctx, call, parent);
+      return call;
+    }
+
     static node_t try_coerce_to_any (c2m_ctx_t c2m_ctx, node_t parent_list, node_t arg,
                                      struct type *target) {
       struct expr *ae;
@@ -5406,6 +5456,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       pos_t pos;
 
       if (parent_list == NULL || arg == NULL || target == NULL) return NULL;
+      if (builtin_string_type_p (target)) return try_coerce_to_string (c2m_ctx, parent_list, arg);
       if (func_class_type_p (target)) return try_coerce_to_func (c2m_ctx, parent_list, arg, target);
       /* Ref<I> target (by value): a C* satisfying I, an Any<I>* handle, or an
          Any<I> handle value becomes ref<I>(arg). */
@@ -8651,6 +8702,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         if ((cexpr  = initializer->attr)->const_p || initializer->code == N_STR
             || initializer->code == N_STR16 || initializer->code == N_STR32 || !const_only_p) {
           //TODO handle N_STRING for fstring
+          if (builtin_string_type_p (type) && initializer->code == N_STR)
+            cexpr->str_headed_p = TRUE; /* a String element: a headed literal */
           check_assignment_types (c2m_ctx, type, NULL, cexpr, initializer);
         } else {
           setup_const_addr_p (c2m_ctx, initializer);
@@ -9442,6 +9495,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
          calls as "loop-invariant pure", making gen reuse a stale pre-header
          value at a loop back-edge (infinite loop — gcc/20010129-1.c). */
       e->hoist_call_p = FALSE;
+      e->str_headed_p = FALSE;
       e->elide_div0_p = FALSE;
       e->elide_shift_p = FALSE;
       e->elide_div_ovf_p = FALSE;
@@ -11247,7 +11301,12 @@ static int char_ptr_string_p (struct type *t) {
                 error (c2m_ctx, POS (r), "class subscript index must be an integer");
             } else if (t2 != NULL) {
               node_t key_node = NL_EL (r->u.ops, 1);
-              int ok = type_eq_p (key_pt, t2)
+              int ok;
+              if (builtin_string_type_p (key_pt)) { /* m["k"] = v stores the key */
+                node_t co = try_coerce_to_string (c2m_ctx, r, key_node);
+                if (co != NULL) { key_node = co; t2 = ((struct expr *) co->attr)->type; }
+              }
+              ok = type_eq_p (key_pt, t2)
                        || compatible_types_p (key_pt, t2, TRUE)
                        || (builtin_string_type_p (key_pt)
                            && str_concat_string_operand_p (t2, key_node))
@@ -12586,8 +12645,11 @@ if (base != NULL && base->code == N_ID) {
           e->type = null_const_p (e2, t2) ? t3 : t2;
         } else if ((builtin_string_type_p (t2) && (builtin_string_type_p (t3) || char_ptr_string_p (t3)))
                    || (builtin_string_type_p (t3) && char_ptr_string_p (t2))) {
-          /* String ?: "literal" (or char *): a String, like `String s = "lit";` */
+          /* String ?: "literal" (or char *): a String, like `String s = "lit";`
+             (the char * arm becomes a String: a headed literal or a copy) */
           *e->type = builtin_string_type_p (t2) ? *t2 : *t3;
+          try_coerce_to_string (c2m_ctx, r, builtin_string_type_p (t2) ? NL_EL (r->u.ops, 2)
+                                                                       : NL_EL (r->u.ops, 1));
         } else if (builtin_string_type_p (t2) && builtin_string_type_p (t3)) {
           /* String ? String : String  — String is a pointer-width basic type;
              modelled like the pointer case below so generic functions like
@@ -12769,6 +12831,13 @@ if (base != NULL && base->code == N_ID) {
         decl_spec = op1->attr;
         *e->type = *decl_spec->type;
         void_p = void_type_p (decl_spec->type);
+        /* (String) "lit" / (String) buf: a headed literal or a copy */
+        if (builtin_string_type_p (decl_spec->type)
+            && try_coerce_to_string (c2m_ctx, r, op2) != NULL) {
+          op2 = NL_EL (r->u.ops, 1);
+          e2 = op2->attr;
+          t2 = e2->type;
+        }
 
         /* Dict-to-aggregate bind cast: (T)d or (T)?d where T is a by-value
            class OR a plain struct.  Bypasses the standard "non-scalar
@@ -13326,6 +13395,39 @@ if (base != NULL && base->code == N_ID) {
           e->builtin_call_p = TRUE;
           e->def_node = NULL;
           e->u.lvalue_node = NULL;
+          break;
+        }
+        /* __share (x): a collection read (list.h / map.h / set.h).  For a
+           String it gives the caller's scope its own reference
+           (c2m_str_coll_share); otherwise it is x itself.  __str_from (p):
+           the String a char * becomes, a copy (try_coerce_to_string). */
+        if (op1->code == N_ID
+            && (strcmp (op1->u.s.s, "__share") == 0 || strcmp (op1->u.s.s, "__str_from") == 0)
+            && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL) {
+          node_t sargs = NL_NEXT (op1), a1 = NL_HEAD (sargs->u.ops);
+          int from_p = strcmp (op1->u.s.s, "__str_from") == 0;
+          struct type *t1;
+          if (a1->attr == NULL) check (c2m_ctx, a1, sargs);
+          t1 = a1->attr != NULL ? ((struct expr *) a1->attr)->type : NULL;
+          if (from_p || builtin_string_type_p (t1)) {
+            e = create_expr (c2m_ctx, r);
+            if (from_p) {
+              e->type->mode = TM_BASIC;
+              e->type->u.basic_type = TP_STRING;
+            } else {
+              *e->type = *t1;
+            }
+            e->builtin_call_p = TRUE;
+            e->def_node = NULL;
+            break;
+          }
+          NL_REMOVE (sargs->u.ops, a1);
+          {
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            *r = *a1;
+            r->op_link = saved_link;
+            e = r->attr;
+          }
           break;
         }
         /* __adopt(x) / __destroy(x) on a Func (OOP 4b): a collection storing
@@ -14487,6 +14589,8 @@ if (base != NULL && base->code == N_ID) {
 		                          }
 		                          {
 		                            struct decl_spec *ds = get_param_decl_spec (param);
+		                            node_t co = try_coerce_to_any (c2m_ctx, arg_list, arg, ds->type);
+		                            if (co != NULL) { arg = co; e2 = arg->attr; }
 		                            check_assignment_types (c2m_ctx, ds->type, NULL, e2, r);
 		                          }
 		                          param = NL_NEXT (param);
@@ -14792,19 +14896,14 @@ if (base != NULL && base->code == N_ID) {
 	                  res_type.raw_size = 8;
 	                  res_type.align = 8;
 	                  break;
-	                case SM_DETACH: {
-	                  /* Returns untracked char* — caller owns, must free() it. */
-	                  struct type *pt = create_type(c2m_ctx, NULL);
-	                  pt->mode = TM_BASIC;
-	                  pt->u.basic_type = TP_CHAR;
-	                  set_type_layout(c2m_ctx, pt);
-	                  init_type(&res_type);
-	                  res_type.mode = TM_PTR;
-	                  res_type.u.ptr_type = pt;
+	                case SM_DETACH:
+	                  /* The same String, no longer released by any scope (it
+	                     escapes): release it with c2m_str_drop, or let it live. */
+	                  res_type.u.basic_type = TP_STRING;
+	                  res_type.type_qual.const_p = 1;
 	                  res_type.raw_size = 8;
 	                  res_type.align = 8;
 	                  break;
-	                }
 	                case SM_STARTS_WITH:
 	                case SM_ENDS_WITH:
 	                case SM_CONTAINS:

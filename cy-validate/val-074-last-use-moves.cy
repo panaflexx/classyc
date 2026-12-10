@@ -31,7 +31,10 @@ long heap() { struct mallinfo2 m = mallinfo2(); return (long) m.uordblks; }
 
 int closed = 0;
 class Handle { int Fd; Handle(int fd) { Fd = fd; } ~Handle() { closed++; } };
-class Person { String Name; int Age; long Buf() { return (long) (char *) Name; } };
+/* A String's reference count: the word before its bytes (include/cstring.h).
+   A copy of a Person shares its Name and adds a reference; a move doesn't. */
+#define REFS(s) ((long) ((unsigned int *) (char *) (s))[-1])
+class Person { String Name; int Age; long Refs() { return REFS(Name); } };
 Person *kept;
 void poke(Person *p) { kept = p; }
 Person keep;
@@ -42,34 +45,41 @@ int main(int argc, char **argv) {
 
     printf("-- moves --\n");
     Person a = make(1);
-    long abuf = (long) (char *) a.Name;
+    long abuf = (long) (char *) a.Name, arefs = REFS(a.Name);
     Person b = a;
-    check((long) (char *) b.Name == abuf, "init from a value never used again moves it");
+    check((long) (char *) b.Name == abuf && REFS(b.Name) == arefs,
+          "init from a value never used again moves it");
     Person r = make(2);
-    long rbuf = (long) (char *) r.Name;
+    long rbuf = (long) (char *) r.Name, rrefs = REFS(r.Name);
     keep = r;
-    check((long) (char *) keep.Name == rbuf, "assignment from a dead value moves it");
+    check((long) (char *) keep.Name == rbuf && REFS(keep.Name) == rrefs,
+          "assignment from a dead value moves it");
 
     printf("\n-- copies --\n");
     Person c = make(3);
-    long cbuf = (long) (char *) c.Name;
+    long crefs = REFS(c.Name);
     int same = 0;
     for (int i = 0; i < 3; i++) {
         Person t = c;
-        if ((long) (char *) t.Name == cbuf) same++;
+        if (REFS(t.Name) != crefs + 1) same++;
     }
     check(same == 0 && strcmp(c.Name, "p3") == 0, "a value read again in a loop is copied");
     Person d = make(4);
+    long drefs = REFS(d.Name);
     Person e = d;
-    check(strcmp(d.Name, "p4") == 0 && (char *) e.Name != (char *) d.Name, "a value read afterwards is copied");
+    check(strcmp(d.Name, "p4") == 0 && REFS(e.Name) == drefs + 1, "a value read afterwards is copied");
     Person x = make(5);
     poke(&x);
+    long xrefs = REFS(x.Name);
     Person y = x;
-    check((char *) kept->Name != (char *) y.Name, "a value whose address a call kept is copied");
+    check(REFS(kept->Name) == xrefs + 1 && strcmp(y.Name, "p5") == 0,
+          "a value whose address a call kept is copied");
     Person m = make(6);
-    Func<long()> mbuf = m.Buf;
+    Func<long()> mrefs = m.Refs;
+    long mbefore = mrefs();
     Person n = m;
-    check(mbuf() != n.Buf(), "a value with a method bound into a Func is copied");
+    check(mrefs() == mbefore + 1 && n.Refs() == mbefore + 1,
+          "a value with a method bound into a Func is copied");
 
     printf("\n-- drop flags --\n");
     { Handle h = Handle(1); Handle h2 = move h; }

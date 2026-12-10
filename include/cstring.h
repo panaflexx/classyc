@@ -85,9 +85,10 @@ extern "C" {
  * NOTE: the registry is PER-THREAD (C11 _Thread_local).  The positional
  * checkpoint/release model is inherently single-threaded, so each OS thread
  * owns an independent registry stack and all operations are race-free by
- * construction (no locks).  A String allocated on thread A must not be
- * released on thread B: hand it across with c2m_str_detach (on A) followed
- * by c2m_str_attach (on B).  Main-thread leftovers are swept at exit via
+ * construction (no locks).  Reference counts are atomic, so a String may be
+ * shared by threads (a collection read takes its own reference); to hand one
+ * across, c2m_str_detach it on thread A and c2m_str_drop it on thread B when
+ * done.  Main-thread leftovers are swept at exit via
  * atexit(); spawned-thread leftovers are swept by a pthread TSD destructor
  * at thread exit.
  * ========================================================================== */
@@ -96,6 +97,50 @@ C2M_STR_API _Thread_local void **c2m__str_registry = NULL;
 C2M_STR_API _Thread_local size_t c2m__str_reg_len = 0;
 C2M_STR_API _Thread_local size_t c2m__str_reg_cap = 0;
 C2M_STR_API int c2m__str_atexit_registered = 0;
+
+/* ── Reference counts ──────────────────────────────────────────────────────
+   Every String has an 8-byte header {magic, count} just before its bytes: a
+   runtime String is malloc'd with one, and a String literal is emitted by the
+   compiler as static data with one (count C2M__STR_IMMORTAL, never freed).
+   A `char *` becomes a String only by a copy (c2m_str_from), so a String is
+   never foreign memory and its header is found by arithmetic, not by looking
+   at the bytes before it.  An arena entry, a collection slot, an object
+   field, a global and a collection read each hold one reference.  Build with
+   C2M_STR_CHECK to verify the magic on every use (it aborts on a String that
+   has none: a char * that reached a String without the copy). */
+#define C2M__STR_MAGIC 0x5c2a7e11u
+#define C2M__STR_IMMORTAL 0xffffffffu
+typedef struct { unsigned int magic, rc; } c2m__str_hdr_t;
+C2M_STR_API c2m__str_hdr_t *c2m__str_hdr (const void *s) {
+  c2m__str_hdr_t *h;
+  if (s == NULL) return NULL;
+  h = (c2m__str_hdr_t *) s - 1;
+#ifdef C2M_STR_CHECK
+  if (((unsigned long) s & 7) != 0 || h->magic != C2M__STR_MAGIC) {
+    fprintf (stderr, "ClassyC: String %p has no header (a char * that became a String "
+             "without a copy?)\n", s);
+    abort ();
+  }
+#endif
+  return h;
+}
+C2M_STR_API void c2m__str_ref (const void *s) {
+  c2m__str_hdr_t *h = c2m__str_hdr (s);
+  if (h != NULL && h->rc != C2M__STR_IMMORTAL) __atomic_fetch_add (&h->rc, 1, __ATOMIC_RELAXED);
+}
+C2M_STR_API void c2m__str_unref (void *p) {
+  c2m__str_hdr_t *h = c2m__str_hdr (p);
+  if (h == NULL || h->rc == C2M__STR_IMMORTAL) return;
+  if (__atomic_sub_fetch (&h->rc, 1, __ATOMIC_ACQ_REL) == 0) { h->magic = 0; free (h); }
+}
+C2M_STR_API void *c2m__str_raw (size_t n) { /* a headed block, count 1, untracked */
+  c2m__str_hdr_t *h = (c2m__str_hdr_t *) malloc (n + sizeof (c2m__str_hdr_t));
+  if (h == NULL) return NULL;
+  h->magic = C2M__STR_MAGIC;
+  h->rc = 1;
+  return h + 1;
+}
+#define c2m__str_release_entry(p) c2m__str_unref (p)
 
 #ifndef C2M_STR_NO_PTHREAD
 C2M_STR_API pthread_key_t c2m__str_tls_key;
@@ -118,7 +163,7 @@ C2M_STR_API void c2m__str_tls_init (void) {
 /* Free every tracked String allocation and reset the registry. */
 C2M_STR_API void c2m_str_cleanup (void) {
   size_t i;
-  for (i = 0; i < c2m__str_reg_len; i++) free (c2m__str_registry[i]);
+  for (i = 0; i < c2m__str_reg_len; i++) c2m__str_release_entry (c2m__str_registry[i]);
   free (c2m__str_registry);
   c2m__str_registry = NULL;
   c2m__str_reg_len = c2m__str_reg_cap = 0;
@@ -151,8 +196,8 @@ C2M_STR_API void *c2m__str_track (void *p) {
   return p;
 }
 
-/* malloc + track in one step. */
-C2M_STR_API void *c2m__str_alloc (size_t n) { return c2m__str_track (malloc (n)); }
+/* A headed String block, tracked by the current scope. */
+C2M_STR_API void *c2m__str_alloc (size_t n) { return c2m__str_track (c2m__str_raw (n)); }
 
 /* Opaque checkpoint of the current allocation high-water mark. */
 C2M_STR_API size_t c2m_str_checkpoint (void) { return c2m__str_reg_len; }
@@ -163,7 +208,7 @@ C2M_STR_API size_t c2m_str_checkpoint (void) { return c2m__str_reg_len; }
 C2M_STR_API void c2m_str_release_to (size_t mark) {
   size_t i;
   if (mark > c2m__str_reg_len) return;
-  for (i = mark; i < c2m__str_reg_len; i++) free (c2m__str_registry[i]);
+  for (i = mark; i < c2m__str_reg_len; i++) c2m__str_release_entry (c2m__str_registry[i]);
   c2m__str_reg_len = mark;
   /* Shrink the backing array when we are using < 25% of capacity. */
   if (c2m__str_reg_cap > 64 && c2m__str_reg_len < c2m__str_reg_cap / 4) {
@@ -188,7 +233,7 @@ C2M_STR_API void *c2m_str_release_keeping (size_t mark, void *keep) {
     if (keep != NULL && c2m__str_registry[i] == keep)
       c2m__str_registry[w++] = keep; /* retain, now owned by the enclosing scope */
     else
-      free (c2m__str_registry[i]);
+      c2m__str_release_entry (c2m__str_registry[i]);
   }
   c2m__str_reg_len = w;
   return keep;
@@ -457,81 +502,102 @@ C2M_STR_API char *c2m_str_copy (const char *p, int64_t len) {
   return r;
 }
 
-/* Remove `s` from the String lifetime tracker and return it as a plain char*.
-   The caller takes ownership and must call free() when done.  Use this to
-   store a String into external structures (stb_ds arrays without sh_new_strdup,
-   struct fields, globals, etc.) that need to outlive the creating scope.
-   If `s` is not found in the tracker (e.g. a string literal), it is returned
-   unchanged without modification. */
+/* c2m_str_detach(s): s itself, with a reference no scope releases, so it
+   outlives the scope that made it (`return detach (a + b);`, a key kept in a
+   C array).  The current scope's reference is taken over when it has one
+   (the scope's mark doesn't move); otherwise one is added.  Release it with
+   c2m_str_drop, on any thread, or let it live.  (A char * for C code that
+   free ()s it is strdup ((char *) s).) */
 C2M_STR_API char *c2m_str_detach (const char *s) {
   size_t i;
-  for (i = 0; i < c2m__str_reg_len; i++) {
-    if (c2m__str_registry[i] == (void *) s) {
-      /* O(1) removal: swap with the last entry instead of shifting the tail. */
-      c2m__str_registry[i] = c2m__str_registry[--c2m__str_reg_len];
-      return (char *) s; /* caller now owns it */
+  if (s == NULL) return NULL;
+  for (i = c2m__str_reg_len; i > 0; i--)
+    if (c2m__str_registry[i - 1] == (void *) s) {
+      c2m__str_registry[i - 1] = c2m__str_registry[--c2m__str_reg_len];
+      return (char *) s;
     }
-  }
-  return (char *) s; /* not tracked (literal etc.) — safe to return as-is */
+  c2m__str_ref (s);
+  return (char *) s;
 }
 
-/* Transfer ownership of an externally-managed char* INTO the String tracker.
-   After this call the pointer is treated exactly like any other tracked String:
-   it will be freed automatically when the enclosing scope exits (via
-   release_to / release_keeping) or at process exit via c2m_str_cleanup.
-   This is the symmetric counterpart of c2m_str_detach: use it to give the
-   tracker ownership of memory that was previously detached or allocated
-   externally (e.g. strdup, stb_ds key retrieved before shfree, etc.).
-   Returns `s` cast to char* so callers can use it as a String immediately.
-   Passing NULL is a no-op that returns NULL. */
-C2M_STR_API char *c2m_str_attach (const char *s) {
-  if (s == NULL) return NULL;
-  return (char *) c2m__str_track ((void *) s);
+/* c2m_str_attach(p): give the current scope a String made from P, a
+   malloc'd char * (strdup, a C library result, .json ()'s buffer) that it
+   now owns: P grows by a header in place (realloc + move) instead of being
+   copied. */
+C2M_STR_API char *c2m_str_attach (const char *p) {
+  size_t n;
+  c2m__str_hdr_t *h;
+  if (p == NULL) return NULL;
+  n = c2m__bytelen (p) + 1;
+  h = (c2m__str_hdr_t *) realloc ((void *) p, n + sizeof (c2m__str_hdr_t));
+  if (h == NULL) return NULL;
+  memmove (h + 1, h, n);
+  h->magic = C2M__STR_MAGIC;
+  h->rc = 1;
+  return (char *) c2m__str_track (h + 1);
+}
+
+/* c2m_str_from(p): the String a char * becomes (`String s = buf;`, a char *
+   argument for a String parameter): a copy, tracked by the current scope.
+   c2m_str_dup(p): the same copy, untracked, owned by whoever stores it (a
+   field bound from JSON).  NULL stays NULL. */
+C2M_STR_API char *c2m__str_copy_of (const char *p, int tracked) {
+  size_t n;
+  char *r;
+  if (p == NULL) return NULL;
+  n = c2m__bytelen (p);
+  r = (char *) (tracked ? c2m__str_alloc (n + 1) : c2m__str_raw (n + 1));
+  if (r == NULL) return NULL;
+  if (n != 0) c2m__copy (r, p, n);
+  r[n] = '\0';
+  return r;
+}
+C2M_STR_API char *c2m_str_from (const char *p) { return c2m__str_copy_of (p, 1); }
+C2M_STR_API char *c2m_str_dup (const char *p) { return c2m__str_copy_of (p, 0); }
+
+/* A zeroed block with a String header, for runtime data that rides the
+   String lifetimes (closure environments, Event handler blocks): tracked by
+   the current scope (c2m_str_block), or owned by its holder
+   (c2m_str_block_raw, released with c2m_str_drop). */
+C2M_STR_API void *c2m_str_block_raw (long n) {
+  void *r = c2m__str_raw ((size_t) n);
+  if (r != NULL) memset (r, 0, (size_t) n);
+  return r;
+}
+C2M_STR_API void *c2m_str_block (long n) { return c2m__str_track (c2m_str_block_raw (n)); }
+/* Grow an owned (untracked, count 1) block to N bytes; the new bytes are
+   not cleared. */
+C2M_STR_API void *c2m_str_block_resize (void *p, long n) {
+  c2m__str_hdr_t *h;
+  if (p == NULL) return c2m_str_block_raw (n);
+  h = (c2m__str_hdr_t *) realloc (c2m__str_hdr (p), (size_t) n + sizeof (c2m__str_hdr_t));
+  return h == NULL ? NULL : (void *) (h + 1);
 }
 
 /* ── Object-owned String value semantics ──────────────────────────────────
-   These back the value-field model: a `String` stored in a class field is
-   owned by the object and freed when the object is destroyed.
+   A String stored in a class field, a global or a collection slot is one
+   more reference to the same bytes (Strings are immutable, so sharing is a
+   copy as far as anyone can tell); the owner releases it with c2m_str_drop.
 
-   c2m_str_own(s): return a fresh, UNTRACKED heap copy of `s` (or NULL).
-   Because the copy is NOT registered with the scope arena, ordinary scope
-   cleanup never touches it -- the owning object is solely responsible for it
-   (via c2m_str_drop in its destructor).  Copying rather than detaching keeps
-   pure value semantics: the source keeps its own lifetime, and an owned field
-   therefore always holds either NULL or a plain-malloc'd buffer (never a
-   literal), so c2m_str_drop is always safe to call. */
+   c2m_str_own(s): s with one more, untracked, reference (NULL stays NULL). */
 C2M_STR_API char *c2m_str_own (const char *s) {
-  size_t n;
-  char *r;
-  if (s == NULL) return NULL;
-  n = c2m__bytelen (s);
-  r = (char *) malloc (n + 1);
-  if (r == NULL) return NULL;
-  if (n != 0) c2m__copy (r, s, n);
-  r[n] = '\0';
-  return r;
+  c2m__str_ref (s);
+  return (char *) s;
 }
 
-/* c2m_str_clone(s): a fresh, TRACKED copy of `s` in the current scope's
-   arena (NULL stays NULL).  The compiler reads a String field or global into
-   a local through this, so the local keeps its value when the field is
-   reassigned (which frees the field's old buffer). */
+/* c2m_str_clone(s): s with one more reference held by the current scope.
+   The compiler reads a String field or global into a local through this,
+   so the local keeps its value when the field is reassigned. */
 C2M_STR_API char *c2m_str_clone (const char *s) {
-  size_t n;
-  char *r;
   if (s == NULL) return NULL;
-  n = c2m__bytelen (s);
-  r = (char *) c2m__str_alloc (n + 1);
-  if (r == NULL) return NULL;
-  if (n != 0) c2m__copy (r, s, n);
-  r[n] = '\0';
-  return r;
+  c2m__str_ref (s);
+  return (char *) c2m__str_track ((void *) s);
 }
 
-/* c2m_str_global_set(old, v): the new value of a String global -- a private
-   untracked copy of v (NULL stays NULL).  OLD is freed if an earlier store
-   made it; a global's initial value (a literal) is never freed.  The set of
-   buffers globals own is small: at most one per String global. */
+/* c2m_str_global_set(old, v): the new value of a String global: v with one
+   more reference.  OLD's reference is released if an earlier store made it
+   (a global's initial value, a literal, is immortal anyway).  The set of
+   references globals hold is small: at most one per String global. */
 static const char **c2m__gowned;
 static size_t c2m__gowned_n, c2m__gowned_cap;
 C2M_STR_API char *c2m_str_global_set (const char *old, const char *v) {
@@ -540,7 +606,7 @@ C2M_STR_API char *c2m_str_global_set (const char *old, const char *v) {
   for (size_t i = 0; old != NULL && i < c2m__gowned_n; i++)
     if (c2m__gowned[i] == old) {
       c2m__gowned[i] = c2m__gowned[--c2m__gowned_n];
-      free ((void *) old);
+      c2m__str_unref ((void *) old);
       break;
     }
   r = c2m_str_own (v);
@@ -548,7 +614,7 @@ C2M_STR_API char *c2m_str_global_set (const char *old, const char *v) {
   if (c2m__gowned_n == c2m__gowned_cap) {
     size_t cap = c2m__gowned_cap == 0 ? 16 : c2m__gowned_cap * 2;
     const char **a = (const char **) realloc ((void *) c2m__gowned, cap * sizeof (*a));
-    if (a == NULL) return r; /* untracked: never freed, still correct */
+    if (a == NULL) return r; /* untracked: never released, still correct */
     c2m__gowned = a;
     c2m__gowned_cap = cap;
   }
@@ -556,11 +622,20 @@ C2M_STR_API char *c2m_str_global_set (const char *old, const char *v) {
   return r;
 }
 
-/* Free an object-owned String field.  Null-safe.  The field always holds
-   either NULL or a plain-malloc'd buffer (see c2m_str_own), so a direct
-   free() is correct -- it never touches the scope arena or a literal. */
-C2M_STR_API void c2m_str_drop (const char *s) {
-  free ((void *) s);
+/* Release an owner's reference (a field, a collection slot, an environment
+   block).  Null-safe. */
+C2M_STR_API void c2m_str_drop (const char *s) { c2m__str_unref ((void *) s); }
+
+/* ── Collections' String elements ─────────────────────────────────────────
+   A collection storing S takes a reference; removing it releases it; a read
+   (Get, First, a Map value) gives the caller's scope its own reference, so
+   the String outlives a later removal. */
+C2M_STR_API void c2m_str_coll_adopt (const char *s) { c2m__str_ref (s); }
+C2M_STR_API void c2m_str_coll_drop (const char *s) { c2m__str_unref ((void *) s); }
+C2M_STR_API char *c2m_str_coll_share (const char *s) {
+  if (s == NULL) return NULL;
+  c2m__str_ref (s);
+  return (char *) c2m__str_track ((void *) s);
 }
 
 /* Return a fresh lower-cased copy of s.  Only ASCII A-Z become a-z; all other
@@ -720,6 +795,7 @@ C2M_STR_API void *c2m_str_split (const char *s, const char *delim) {
     c2m__copy (whole, s, sl);
     whole[sl] = '\0';
     lst->data[0] = whole;
+    c2m_str_coll_adopt (whole); /* the list holds it too */
     lst->length = 1;
     return lst;
   }
@@ -746,6 +822,7 @@ C2M_STR_API void *c2m_str_split (const char *s, const char *delim) {
       c2m__copy (piece, s + start, i - start);
       piece[i - start] = '\0';
       lst->data[lst->length++] = piece;
+      c2m_str_coll_adopt (piece); /* the list holds it too */
       i += dl;
       start = i;
     } else {
@@ -758,6 +835,7 @@ C2M_STR_API void *c2m_str_split (const char *s, const char *delim) {
     c2m__copy (piece, s + start, sl - start);
     piece[sl - start] = '\0';
     lst->data[lst->length++] = piece;
+    c2m_str_coll_adopt (piece); /* the list holds it too */
   }
   return lst;
 }

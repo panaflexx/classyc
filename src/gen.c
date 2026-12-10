@@ -133,6 +133,12 @@ struct gen_ctx {
   MIR_item_t str_attach_proto, str_attach_item;
   MIR_item_t str_own_proto, str_own_item;     /* c2m_str_own  — object-owned copy */
   MIR_item_t str_drop_proto, str_drop_item;   /* c2m_str_drop — free owned field  */
+  /* String references: collection elements, and a char * made a String */
+  MIR_item_t str_coll_adopt_proto, str_coll_adopt_item;
+  MIR_item_t str_coll_drop_proto, str_coll_drop_item;
+  MIR_item_t str_coll_share_proto, str_coll_share_item;
+  MIR_item_t str_from_proto, str_from_item; /* c2m_str_from — tracked copy */
+  MIR_item_t str_dup_proto, str_dup_item;   /* c2m_str_dup  — untracked copy */
   MIR_item_t str_checkpoint_proto, str_checkpoint_item;
   MIR_item_t str_release_to_proto, str_release_to_item;
   MIR_item_t str_release_keeping_proto, str_release_keeping_item;
@@ -357,6 +363,16 @@ struct gen_ctx {
 #define str_equals_item gen_ctx->str_equals_item
 #define str_detach_proto gen_ctx->str_detach_proto
 #define str_detach_item gen_ctx->str_detach_item
+#define str_coll_adopt_proto gen_ctx->str_coll_adopt_proto
+#define str_coll_adopt_item gen_ctx->str_coll_adopt_item
+#define str_coll_drop_proto gen_ctx->str_coll_drop_proto
+#define str_coll_drop_item gen_ctx->str_coll_drop_item
+#define str_coll_share_proto gen_ctx->str_coll_share_proto
+#define str_coll_share_item gen_ctx->str_coll_share_item
+#define str_from_proto gen_ctx->str_from_proto
+#define str_from_item gen_ctx->str_from_item
+#define str_dup_proto gen_ctx->str_dup_proto
+#define str_dup_item gen_ctx->str_dup_item
 #define str_own_proto gen_ctx->str_own_proto
 #define str_own_item gen_ctx->str_own_item
 #define str_drop_proto gen_ctx->str_drop_proto
@@ -3636,11 +3652,12 @@ static op_t gen_dict_bind_collection_field (c2m_ctx_t c2m_ctx, struct type *cls_
       gen_dict_bind_into (c2m_ctx, el_type, el_dv, el_addr, FALSE, pos);
       el_arg = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, el_addr.mir_op.u.reg, 0, 1));
     } else if (builtin_string_type_p (el_type)) {
-      /* String element: take a private copy so the collection owns it. */
+      /* String element: a copy out of the dict (tracked; Add takes the
+         collection's own reference). */
       op_t unwrapped = gen_dict_unwrap (c2m_ctx, el_dv);
       string_ensure_imports (c2m_ctx);
       MIR_op_t own_arg = force_reg (c2m_ctx, unwrapped, MIR_T_I64).mir_op;
-      el_arg = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
+      el_arg = gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &own_arg);
       el_arg = force_reg (c2m_ctx, el_arg, MIR_T_I64);
     } else if (el_type->mode == TM_PTR && el_type->u.ptr_type != NULL
                && el_type->u.ptr_type->mode == TM_CLASS) {
@@ -3828,7 +3845,8 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
       op_t unwrapped = gen_dict_unwrap (c2m_ctx, val_dv);
       string_ensure_imports (c2m_ctx);
       MIR_op_t own_arg = force_reg (c2m_ctx, unwrapped, MIR_T_I64).mir_op;
-      op_t owned = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
+      /* a copy out of the dict, owned by the field */
+      op_t owned = gen_rt_call (c2m_ctx, str_dup_proto, str_dup_item, 1, &own_arg);
       owned = force_reg (c2m_ctx, owned, MIR_T_I64);
       MIR_type_t mir_t = get_mir_type (c2m_ctx, mtype);
       MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
@@ -4175,10 +4193,25 @@ static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target
     MIR_op_t arg;
     string_ensure_imports (c2m_ctx);
     arg = force_reg (c2m_ctx, res, MIR_T_I64).mir_op;
-    res = force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_clone_proto, str_clone_item, 1, &arg),
+    /* the dict's bytes are not a String: a copy (tracked) */
+    res = force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &arg),
                      MIR_T_I64);
   }
   return res;
+}
+
+/* A String read out of a collection by an open-coded accessor (Get, First,
+   Last, KeyAt, ValAt) gets its own reference, as the header's __share does. */
+static op_t gen_coll_share_if_string (c2m_ctx_t c2m_ctx, op_t el, struct type *el_type) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  if (el_type != NULL && builtin_string_type_p (el_type)) {
+    MIR_op_t arg = el.mir_op;
+    string_ensure_imports (c2m_ctx);
+    return force_reg (c2m_ctx,
+                      gen_rt_call (c2m_ctx, str_coll_share_proto, str_coll_share_item, 1, &arg),
+                      MIR_T_I64);
+  }
+  return el;
 }
 
 static op_t maybe_unwrap_dict_value (c2m_ctx_t c2m_ctx, op_t op, node_t src_node,
@@ -4232,6 +4265,11 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   /* c2m_str_drop: free an object-owned String field */
   rt_import (c2m_ctx, "c2m_str_drop", NULL, &str_drop_proto, &str_drop_item, 0, "s");
   rt_import (c2m_ctx, "c2m_str_attach", NULL, &str_attach_proto, &str_attach_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_str_coll_adopt", NULL, &str_coll_adopt_proto, &str_coll_adopt_item, 0, "s");
+  rt_import (c2m_ctx, "c2m_str_coll_drop", NULL, &str_coll_drop_proto, &str_coll_drop_item, 0, "s");
+  rt_import (c2m_ctx, "c2m_str_coll_share", NULL, &str_coll_share_proto, &str_coll_share_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_str_from", NULL, &str_from_proto, &str_from_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_str_dup", NULL, &str_dup_proto, &str_dup_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_checkpoint", NULL, &str_checkpoint_proto, &str_checkpoint_item, 1,
              "");
   rt_import (c2m_ctx, "c2m_str_release_to", NULL, &str_release_to_proto, &str_release_to_item, 0,
@@ -4972,9 +5010,12 @@ static int subtree_contains_node_p (node_t n, node_t x) {
   return FALSE;
 }
 
-static int subtree_assigns_tracked_id_in_p (node_t body, node_t n) {
+static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign);
+static int subtree_assigns_tracked_id_in_p (c2m_ctx_t c2m_ctx, node_t body, node_t n) {
   if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
-  if (n->code == N_ASSIGN) {
+  if (n->code == N_ASSIGN && !global_string_store_p (c2m_ctx, n)) {
+    /* (a String global or static takes its own reference: it doesn't pin
+       the iteration's Strings) */
     node_t lhs = NL_HEAD (n->u.ops);
     if (lhs != NULL && lhs->code == N_ID) {
       struct expr *le = (struct expr *) lhs->attr;
@@ -4988,66 +5029,21 @@ static int subtree_assigns_tracked_id_in_p (node_t body, node_t n) {
   }
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
     if (c->code == N_FUNC_DEF) continue; /* separate scope */
-    if (subtree_assigns_tracked_id_in_p (body, c)) return TRUE;
+    if (subtree_assigns_tracked_id_in_p (c2m_ctx, body, c)) return TRUE;
   }
   return FALSE;
 }
 
-static int subtree_assigns_tracked_id_p (node_t n) { return subtree_assigns_tracked_id_in_p (n, n); }
-
-/* TRUE if the subtree stores a tracked `String` into a String-holding
-   collection via a method call, e.g. `names->Add(s)` / `ages->Set(key, v)`
-   where the receiver is a `List<String>` / `Set<String>` / `Map<String,...>`
-   (or `Map<...,String>`).  Such a store smuggles an arena-tracked String out
-   of the loop iteration into a collection whose lifetime spans iterations, so
-   a per-iteration `c2m_str_release_to` would free the buffer the collection
-   still points at — a use-after-free once the collection is read after the
-   loop.  Like `subtree_assigns_tracked_id_p`, we use this to DISABLE per-iter
-   reclamation for the loop body and fall back to function-scope cleanup
-   (correctness over peak memory).
-
-   Detection is deliberately narrow — it only fires when the receiver is a
-   generic collection specialization whose element/key/value set includes
-   `String` (mangled class name `__generic_*_String*`) AND an argument is a
-   String value.  That keeps bounded patterns that merely *pass* a String to a
-   non-retaining callee (e.g. `printf("%s", s)`, `Http.get(BASE + name)`) out
-   of scope, so the classy-fetch-style tight loops stay per-iteration bounded. */
-static int subtree_retains_string_in_collection_p (node_t n) {
-  if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
-  if (n->code == N_CALL) {
-    node_t callee = NL_HEAD (n->u.ops);
-    if (callee != NULL && (callee->code == N_FIELD || callee->code == N_DEREF_FIELD)) {
-      node_t recv = NL_HEAD (callee->u.ops);
-      struct expr *re = recv == NULL ? NULL : (struct expr *) recv->attr;
-      const char *cname = NULL;
-      if (re != NULL && re->type != NULL) {
-        const struct type *t = re->type;
-        if (t->mode == TM_PTR) t = t->u.ptr_type;
-        cname = class_type_name (t);
-      }
-      if (cname != NULL && strncmp (cname, "__generic_", 10) == 0
-          && strstr (cname, "_String") != NULL) {
-        node_t args = NL_NEXT (callee);
-        if (args != NULL && args->code == N_LIST)
-          for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a)) {
-            struct expr *ae = (struct expr *) a->attr;
-            if (ae != NULL && builtin_string_type_p (ae->type)) return TRUE;
-          }
-      }
-    }
-  }
-  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
-    if (c->code == N_FUNC_DEF) continue; /* separate scope */
-    if (subtree_retains_string_in_collection_p (c)) return TRUE;
-  }
-  return FALSE;
+static int subtree_assigns_tracked_id_p (c2m_ctx_t c2m_ctx, node_t n) {
+  return subtree_assigns_tracked_id_in_p (c2m_ctx, n, n);
 }
 
 /* TRUE if the subtree stores a tracked `Any<I>` handle into a
    handle-holding collection via a method call, e.g. `shapes->Add(any<Shape>(new
    Circle(r)))` / `byName->Set(key, h)` where the receiver is a `List<Any<I>*>`
    / `Set<Any<I>*>` / `Map<K, Any<I>*>`.  Mirrors
-   subtree_retains_string_in_collection_p exactly, but for the object arena:
+   what a String store into a collection was before Strings were counted
+   (a collection now takes its own reference), for the object arena:
    the collection can outlive both a single loop iteration (per-iter release
    would free an element still referenced by the collection) and the
    enclosing function itself (a returned collection's contents would be freed
@@ -5134,8 +5130,7 @@ static void gen_loop_body_scope_enter (c2m_ctx_t c2m_ctx, node_t body,
      reclamation in that case -- the function-level scope still cleans up
      at return, so correctness is preserved (only the per-iter memory win
      is lost). */
-  int safe_for_per_iter = !subtree_assigns_tracked_id_p (body)
-                          && !subtree_retains_string_in_collection_p (body);
+  int safe_for_per_iter = !subtree_assigns_tracked_id_p (c2m_ctx, body);
   int safe_for_per_iter_obj = safe_for_per_iter
                               && !subtree_retains_object_in_collection_p (body);
   if (safe_for_per_iter && subtree_allocates_string_p (body)) {
@@ -5271,6 +5266,36 @@ static MIR_item_t get_mir_str_op_data (c2m_ctx_t c2m_ctx, MIR_str_t str) {
   return data;
 }
 
+/* A string literal that is a String: static data {String header, bytes}
+   with an immortal count (include/cstring.h); the String is the item's
+   address + 8.  A named data item is its own section, so it is 8-aligned. */
+static MIR_item_t get_headed_string_data (c2m_ctx_t c2m_ctx, node_t n) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_item_t data;
+  char buff[50];
+  MIR_module_t module = DLIST_TAIL (MIR_module_t, *MIR_get_module_list (ctx));
+  size_t len = n->u.s.len, nw = (8 + len + 1 + 7) / 8; /* + 1: a NUL in any case */
+  unsigned int hdr[2] = {0x5c2a7e11u, 0xffffffffu};    /* C2M__STR_MAGIC, C2M__STR_IMMORTAL */
+  uint64_t *w = calloc (nw, sizeof (uint64_t));
+
+  if (w == NULL) {
+    fprintf (stderr, "out of memory for a String literal\n");
+    exit (1);
+  }
+  memcpy (w, hdr, sizeof (hdr));
+  memcpy ((char *) w + 8, n->u.s.s, len);
+  _MIR_get_temp_item_name (ctx, module, buff, sizeof (buff));
+  data = MIR_new_data (ctx, buff, MIR_T_U64, nw, w);
+  free (w);
+  move_item_to_module_start (module, data);
+  return data;
+}
+
+static int headed_str_node_p (node_t n) {
+  return n != NULL && n->code == N_STR && n->attr != NULL
+         && ((struct expr *) n->attr)->str_headed_p;
+}
+
 static MIR_item_t get_string_data (c2m_ctx_t c2m_ctx, node_t n) {
   MIR_context_t ctx = c2m_ctx->ctx;
   MIR_item_t data;
@@ -5375,7 +5400,10 @@ static void gen_initializer (c2m_ctx_t c2m_ctx, size_t init_start, op_t var,
           convert_value (pex, pe.el_type);
           pex->type = pe.el_type;
         }
-        pv = val_gen (c2m_ctx, pe.init).mir_op;
+        if (headed_str_node_p (pe.init) && builtin_string_type_p (pe.el_type)) /* a String element: its headed data, + 8 below */
+          pv = MIR_new_ref_op (ctx, get_headed_string_data (c2m_ctx, pe.init));
+        else
+          pv = val_gen (c2m_ctx, pe.init).mir_op;
       }
       VARR_PUSH (MIR_op_t, pregen_vals, pv);
     }
@@ -5416,16 +5444,23 @@ static void gen_initializer (c2m_ctx_t c2m_ctx, size_t init_start, op_t var,
                                     NULL, e->c.i_val);
           data_size = _MIR_type_size (ctx, t);
         } else {
+          mir_llong disp = e->c.i_val;
           if (def->code != N_STR && def->code != N_STR16 && def->code != N_STR32) {
             data = ((decl_t) def->attr)->u.item;
+          } else if (builtin_string_type_p (init_el.el_type)
+                     && (headed_str_node_p (def) || headed_str_node_p (init_el.init))) {
+            data = get_headed_string_data (c2m_ctx, def); /* a String global's literal */
+            disp += 8;
           } else {
             data = get_string_data (c2m_ctx, def);
           }
-          data = MIR_new_ref_data (ctx, global_name, data, e->c.i_val);
+          data = MIR_new_ref_data (ctx, global_name, data, disp);
           data_size = _MIR_type_size (ctx, t);
         }
       } else if (val.mir_op.mode == MIR_OP_REF) {
-        data = MIR_new_ref_data (ctx, global_name, val.mir_op.u.ref, 0);
+        data = MIR_new_ref_data (ctx, global_name, val.mir_op.u.ref,
+                                 headed_str_node_p (init_el.init)
+                                     && builtin_string_type_p (init_el.el_type) ? 8 : 0);
         data_size = _MIR_type_size (ctx, t);
       } else if (val.mir_op.mode != MIR_OP_STR) {
         union {
@@ -6314,7 +6349,7 @@ static int try_open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_
       el = get_new_temp (c2m_ctx, promote_mir_int_type (el_mir));
       emit2 (c2m_ctx, tp_mov (el_mir), el.mir_op,
              MIR_new_mem_op (ctx, el_mir, 0, addr.mir_op.u.reg, 0, 1));
-      *res_out = el;
+      *res_out = gen_coll_share_if_string (c2m_ctx, el, el_type);
       return 1;
     }
   }
@@ -6370,7 +6405,7 @@ static int try_open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_
       el = get_new_temp (c2m_ctx, promote_mir_int_type (el_mir));
       emit2 (c2m_ctx, tp_mov (el_mir), el.mir_op,
              MIR_new_mem_op (ctx, el_mir, 0, addr.mir_op.u.reg, 0, 1));
-      *res_out = el;
+      *res_out = gen_coll_share_if_string (c2m_ctx, el, el_type);
       return 1;
     }
   }
@@ -6903,6 +6938,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   case N_STR16:
   case N_STR32: res = new_op (NULL, MIR_new_ref_op (ctx, get_string_data (c2m_ctx, r))); break;
   case N_STR:
+    if (headed_str_node_p (r)) { /* a literal that is a String */
+      MIR_item_t d = get_headed_string_data (c2m_ctx, r);
+      res = get_new_temp (c2m_ctx, MIR_T_I64);
+      emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_ref_op (ctx, d));
+      emit3 (c2m_ctx, MIR_ADD, res.mir_op, res.mir_op, MIR_new_int_op (ctx, 8));
+      break;
+    }
+    /* fall through */
   case N_STRING: // TODO: handle fstring
     res
       = new_op (NULL,
@@ -8530,6 +8573,20 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     /* __destroy(x) intrinsic (resolved in check): run x's destructor in place if
        its class has one, else emit nothing.  Modeled on the N_DELETE dtor call,
        minus the heap free (the buffer free is the template's responsibility). */
+    /* __share (x) on a String (a collection read: the caller's scope gets a
+       reference) and __str_from (p) (a char * made a String: a tracked copy);
+       check leaves them as builtins only then. */
+    if (func->code == N_ID && call_expr->builtin_call_p
+        && (strcmp (func->u.s.s, "__share") == 0 || strcmp (func->u.s.s, "__str_from") == 0)) {
+      MIR_op_t av = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_HEAD (args->u.ops)), MIR_T_I64).mir_op;
+      string_ensure_imports (c2m_ctx);
+      if (strcmp (func->u.s.s, "__share") == 0)
+        res = gen_rt_call (c2m_ctx, str_coll_share_proto, str_coll_share_item, 1, &av);
+      else
+        res = gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &av);
+      res = force_reg (c2m_ctx, res, MIR_T_I64);
+      break;
+    }
     if (func->code == N_ID && call_expr->builtin_call_p
         && (strcmp (func->u.s.s, "__copy") == 0 || strcmp (func->u.s.s, "__adopt") == 0
             || strcmp (func->u.s.s, "__destroy") == 0)) {
@@ -8556,6 +8613,18 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         } else {
           gen_value_copy_fields (c2m_ctx, addr.mir_op, call_expr->type);
         }
+        break;
+      }
+      if (builtin_string_type_p (ct) && func->u.s.s[2] != 'c') {
+        /* a String element: the collection takes (adopt) or gives up (destroy)
+           its reference */
+        MIR_op_t sv;
+        string_ensure_imports (c2m_ctx);
+        sv = force_reg (c2m_ctx, val_gen (c2m_ctx, carg), MIR_T_I64).mir_op;
+        if (func->u.s.s[2] == 'a')
+          gen_rt_call_void (c2m_ctx, str_coll_adopt_proto, str_coll_adopt_item, 1, &sv);
+        else
+          gen_rt_call_void (c2m_ctx, str_coll_drop_proto, str_coll_drop_item, 1, &sv);
         break;
       }
       if (func->u.s.s[2] == 'a') {
@@ -10271,17 +10340,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       loop_str_scope_active = FALSE;
       loop_obj_scope_active = FALSE;
       loop_break_label_for_scope = NULL;
-      /* Skip when the body retains a String into a collection anywhere
-         (list->Add(s) / map[k] = s on a String-typed collection): such a
-         collection may escape this function (e.g. via return) with the
-         String still referenced, so releasing at this function's exit would
-         free it out from under whoever ends up holding the collection --
-         same reasoning as the object-arena gate below, and the same bug
-         shape as the Any<I> collection-escape fix (SHORTCOMINGS.md).
-         subtree_retains_string_in_collection_p already existed (used only
-         for the per-loop gate below) but was never applied here. */
-      if (subtree_allocates_string_p (stmt)
-          && !subtree_retains_string_in_collection_p (stmt)) {
+      /* (A String stored into a collection is the collection's own
+         reference, so releasing the scope's at exit is safe.) */
+      if (subtree_allocates_string_p (stmt)) {
         str_scope_mark = gen_str_checkpoint (c2m_ctx);
         str_scope_active = TRUE;
       }

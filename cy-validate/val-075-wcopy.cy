@@ -4,8 +4,9 @@
  * warnings (one per copy marked "warns" below) and must behave exactly as
  * without the flag.
  *
- * Each case checks the buffer: a reported copy gives the new value its own
- * String; a silent one moves, so the String is the same buffer.
+ * Each case checks the String's reference count: a reported copy shares
+ * the String and adds a reference; a silent one moves it, so the count
+ * stays.
  *
  * The message for every reason is shown in sketch/oop-wcopy.cy.
  *
@@ -26,42 +27,48 @@ class Person { String Name; int Age; };
 Person boss;
 Person make(int i) { Person p; p.Name = f"p{i}"; p.Age = i; return p; }
 #define BUF(x) ((long) (char *) (x).Name)
+/* the word before a String's bytes is its reference count (include/cstring.h) */
+#define REFS(x) ((long) ((unsigned int *) (char *) (x).Name)[-1])
 
 /* warns: assigns to its parameter, so it gets its own copy */
-long relabel(Person p, long caller) { p.Age = 9; return BUF(p) != caller; }
+long relabel(Person p, long caller) { p.Age = 9; return REFS(p) == caller + 1; }
 /* silent: only reads the parameter */
-long peek(Person p, long caller) { return BUF(p) == caller; }
+long peek(Person p, long caller) { return REFS(p) == caller; }
 
 int main() {
     printf("=== val-075 -Wcopy ===\n\n");
 
     printf("-- silent: moves --\n");
     Person a = make(1);
-    long abuf = BUF(a);
+    long abuf = BUF(a), arefs = REFS(a);
     Person b = a;
-    check(BUF(b) == abuf, "last use of a local: no warning, same buffer");
+    check(BUF(b) == abuf && REFS(b) == arefs, "last use of a local: no warning, same buffer");
     Person c = make(2);
-    long cbuf = BUF(c);
+    long cbuf = BUF(c), crefs = REFS(c);
     boss = c;
-    check(BUF(boss) == cbuf, "assigning a dead local: no warning, same buffer");
+    check(BUF(boss) == cbuf && REFS(boss) == crefs, "assigning a dead local: no warning, same buffer");
     Person d = make(3);
-    check(peek(d, BUF(d)), "a parameter only read: no warning, shared");
+    check(peek(d, REFS(d)), "a parameter only read: no warning, shared");
 
     printf("\n-- reported: copies --\n");
     Person e = make(4);
+    long erefs = REFS(e);
     Person f = e;                                   /* warns: e used again */
-    check(BUF(f) != BUF(e) && strcmp(f.Name, e.Name) == 0, "a value used again is copied");
+    check(REFS(f) == erefs + 1 && strcmp(f.Name, e.Name) == 0, "a value used again is copied");
+    long brefs = REFS(boss);
     Person g = boss;                                /* warns: a global */
-    check(BUF(g) != BUF(boss), "a global is copied");
+    check(REFS(g) == brefs + 1, "a global is copied");
     Person k = make(6);
     Person *keep = &k;
+    long krefs = REFS(k);
     Person h = k;                                   /* warns: address taken */
-    check(BUF(h) != BUF(*keep), "a value whose address is kept is copied");
-    check(relabel(e, BUF(e)), "a parameter the function assigns is copied on entry");
+    check(REFS(*keep) == krefs + 1, "a value whose address is kept is copied");
+    check(relabel(e, REFS(e)), "a parameter the function assigns is copied on entry");
     static Person s;
     s = make(5);
+    long srefs = REFS(s);
     Person i = s;                                   /* warns: a static */
-    check(BUF(i) != BUF(s), "a static is copied");
+    check(REFS(i) == srefs + 1, "a static is copied");
 
     printf("\n-- no leaks --\n");
     long h0 = heap();

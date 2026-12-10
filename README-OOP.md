@@ -258,9 +258,10 @@ object whose class has a destructor is an error. Methods capture `this`
 The environment is one position-independent block: its size, then the
 captured values, with captured Strings and captured Funcs' environments
 copied in after the slots and referred to by offset. So cloning is
-`calloc` + copy, freeing is one `free`, and `-=` compares bytes. It
-follows String lifetime rules: a new environment is tracked by the
-String arena, so a local Func is freed when its function (or loop
+one allocation + copy, freeing is one release, and `-=` compares bytes.
+The block carries a String header (`c2m_str_block` / `c2m_str_block_raw`,
+released by `c2m_str_drop`) and follows String lifetime rules: a new
+environment is tracked by the String arena, so a local Func is freed when its function (or loop
 iteration) ends and a returned one passes to the caller; storing one in a
 class field, global, `List` / `Map` element (or Event) stores a private
 clone, freed by the owner (destructor, `__destroy`, reassignment).
@@ -651,8 +652,32 @@ Each stage stands on its own and leaves existing programs working.
         taken, method called, moved). Off by default; it changes no
         code. Tests: `sketch/oop-wcopy.cy` (12 warnings, one per
         reason), `cy-validate/val-075-wcopy.cy` (built with `-Wcopy`;
-        every reported copy has its own buffer, every silent one
+        every reported copy adds a String reference, every silent one
         moved).
+  - [x] **6d. Strings are reference counted.** Every String has an
+        8-byte header `{magic, count}` before its bytes
+        (`include/cstring.h`); counts are atomic. A class field, a
+        global, a collection slot, an arena entry and a collection read
+        (`__share` in list.h / map.h / set.h, and gen's open-coded
+        `Get` / `KeyAt` / `ValAt`) each hold one reference, so copying a
+        class value shares its Strings instead of copying the bytes, and a
+        String read from a collection outlives a later `RemoveAt` /
+        overwrite / `delete`. Nothing ever looks for a header: check marks
+        a string literal that becomes a String (`str_headed_p`) and gen
+        emits it as static data with an immortal count; any other
+        `char *` or `char` array that becomes a String goes through
+        `__str_from` (a copy), at an argument, a return, an initializer, an
+        assignment, a cast, a `?:` arm and a Map key; a dict read is a
+        copy; closure and Event environments are headed blocks.
+        `detach` keeps the same String and takes it off the arena;
+        `String.attach (p)` adopts a malloc'd `char *` in place. A
+        `-DC2M_STR_CHECK` build of the compiler verifies the magic on
+        every use. Mark-and-sweep was prototyped and measured against it
+        (`sketch/bench-str/RESULTS.md`): refcounting won on threads
+        (shared Strings), class value copies and memory. Tests:
+        `cy-validate/val-076-string-refcount.cy`, the val-074 / val-075
+        count checks, `sketch/bench-str/` (benchmarks, thread, exception
+        and 3M-request soak tests).
 
 ---
 

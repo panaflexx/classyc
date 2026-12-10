@@ -314,7 +314,7 @@ class Map<K, V> {
      * Callers that want silent fallback should use GetOr() or TryGet(). */
     V Get(K key) const {
         int idx = this->find_index(key);
-        if (idx >= 0) return *(this->vals + idx); /* Copy rewrite for move-only V */
+        if (idx >= 0) return __share(*(this->vals + idx)); /* Copy rewrite for move-only V */
         throw new KeyException("missing key in Map");
         V zero;
         memset((void*)&zero, 0, sizeof(V));
@@ -324,7 +324,7 @@ class Map<K, V> {
     /* Value for `key`, or `fallback` if absent. */
     V GetOr(K key, V fallback) const {
         int idx = this->find_index(key);
-        if (idx >= 0) return *(this->vals + idx);
+        if (idx >= 0) return __share(*(this->vals + idx));
         return fallback;
     }
 
@@ -346,12 +346,12 @@ class Map<K, V> {
     K KeyAt(int index) const {
         if (index < 0 || index >= this->count)
             throw new OutOfBoundsException("Map.KeyAt oob");
-        return *(this->keys + index);
+        return __share(*(this->keys + index));
     }
     V ValAt(int index) const {
         if (index < 0 || index >= this->count)
             throw new OutOfBoundsException("Map.ValAt oob");
-        return *(this->vals + index);
+        return __share(*(this->vals + index));
     }
 
     /* Pointer into the dense value array — mutate class values in place
@@ -374,7 +374,7 @@ class Map<K, V> {
      * heap-copied String key release). */
     void destroy_key_at(int i) {
         const char* kt = nameof<K>();
-        int k_is_str = (strcmp(kt, "String") == 0 || strcmp(kt, "char") == 0);
+        int k_is_str = strcmp(kt, "char") == 0; /* String keys: __destroy below */
         if (k_is_str) {
             void* stored = NULL;
             memcpy(&stored, (void*)(this->keys + i), sizeof(K));
@@ -411,7 +411,7 @@ class Map<K, V> {
         }
         int n = this->count;
         const char* kt = nameof<K>();
-        int k_is_str = (strcmp(kt, "String") == 0 || strcmp(kt, "char") == 0);
+        int k_is_str = strcmp(kt, "char") == 0; /* String keys: __adopt below */
         if (k_is_str) {
             void* key_ptr = NULL;
             memcpy(&key_ptr, &key, sizeof(K));
@@ -419,6 +419,7 @@ class Map<K, V> {
             memcpy((void*)(this->keys + n), &copied, sizeof(K));
         } else {
             *(this->keys + n) = key;
+            __adopt(*(this->keys + n));
         }
         *(this->vals + n) = move val;
         __adopt(*(this->vals + n));
@@ -521,9 +522,9 @@ class Map<K, V> {
         this->ensure_table();
         int slot = this->find_slot(key);
         int idx = this->table[slot];
-        if (idx >= 0) return *(this->vals + (idx));
+        if (idx >= 0) return __share(*(this->vals + (idx)));
         this->insert_new_at(slot, key, move fallback);
-        return *(this->vals + (this->count - 1));
+        return __share(*(this->vals + (this->count - 1)));
     }
     /* True if any value equals `val`.  String values compare by content (MAP_EQ),
      * matching key equality and C# Dictionary.ContainsValue for strings. */

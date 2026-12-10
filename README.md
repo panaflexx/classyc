@@ -765,14 +765,20 @@ there):
 checkpoints at the start of an allocating function and at the top of
 each loop iteration, and releases at the bottom / on `continue` /
 on `break`. A `return`ed `String` is kept for the caller. If you
-assign a tracked string to a variable declared *outside* the loop,
+assign a tracked string to a local declared *outside* the loop,
 per-iteration release is disabled for that loop (the function still
 cleans up on return).
 
-Class fields and globals own their Strings: storing one keeps a private
-copy (the old value is freed), and reading one into a local, or
-returning it, copies it into the current scope (`s.clone ()`). So
-`String from = door.State; door.State = "open";` leaves `from` intact.
+Strings are immutable and reference counted. A class field, a global
+and a collection slot each hold a reference: storing a String there
+shares its bytes (no copy) and releases the old value's reference.
+Reading one into a local, a collection read included, gives the
+current scope its own reference, so `String from = door.State;
+door.State = "open";` leaves `from` intact, and `String s = xs.Get (0);
+xs.RemoveAt (0);` leaves `s` intact. Counts are atomic, so threads can
+share Strings. A string literal is static and never counted; a `char *`
+or `char` array becomes a String by a copy (`String s = buf;`). Don't
+`free ()` a String; give C code that frees a buffer `strdup ((char *) s)`.
 
 **Class values** own their Strings too and copy them when copied: see
 "Copying class values" above.
@@ -788,7 +794,8 @@ owning. Use-after-move and `delete` of a view are compile errors.
 
 **`detach` / `unowned` / `attach`.** `detach expr` takes a `String`
 or class pointer off the current arena ledger and yields the same
-value — the explicit escape hatch. `unowned` on a declaration opts
+value — the explicit escape hatch. A detached String lives until
+`c2m_str_drop (s)` releases it (or the program ends). `unowned` on a declaration opts
 that binding out of ownership tracking entirely. `attach` parses and
 type-checks; it does not emit a runtime call yet.
 

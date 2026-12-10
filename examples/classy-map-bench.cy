@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include "include/map.h"
+extern void c2m_str_drop(const char *s); /* releases a detach()ed String */
 
 #ifndef BENCH_N
 #define BENCH_N 100000
@@ -121,8 +122,9 @@ int main() {
     printf("  for-in   : %9.2f ms   %6.2f M ops/s\n", siter_ms, mops(N, siter_ms));
     printf("  remove   : %9.2f ms   %6.2f M ops/s\n", sdel,     mops(N, sdel));
 
-    /* keys were detach()'d to the heap, so free each one, then the array. */
-    for (int i = 0; i < N; i++) free((void*)keys[i]);
+    /* keys were detach()'d (no scope releases them): drop each one, then
+       free the array. */
+    for (int i = 0; i < N; i++) c2m_str_drop(keys[i]);
     free((void*)keys);
 
     if (failures == 0) printf("\n=== all checks passed ===\n");

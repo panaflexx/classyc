@@ -48,7 +48,7 @@ static int __bm_str_upper;
 [[builtin_method("String", "lower", "c2m_str_lower", 0, "String")]]
 static int __bm_str_lower;
 
-[[builtin_method("String", "detach", "c2m_str_detach", 0, "char*")]]
+[[builtin_method("String", "detach", "c2m_str_detach", 0, "String")]]
 static int __bm_str_detach;
 
 [[builtin_method("String", "starts_with", "c2m_str_starts_with", 1, "int")]]

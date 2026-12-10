@@ -6,9 +6,10 @@
  *   1. A spawned thread starts with an EMPTY arena (checkpoint == 0) even
  *      though the main thread holds live tracked Strings.
  *   2. Allocations on a worker never move the main thread's high-water mark.
- *   3. Cross-thread handoff works: main detach()es a String, the worker
- *      attach()es it — it is tracked in the WORKER's arena and freed there,
- *      exactly once.
+ *   3. Cross-thread handoff works: main detach()es a String (no scope of
+ *      main's releases it), the worker reads it and drops that reference
+ *      there, exactly once; a malloc'd char * the worker attach()es is
+ *      tracked in the WORKER's arena and freed there.
  *
  * @expect: exit 0
  */
@@ -21,7 +22,7 @@
 extern size_t c2m_str_checkpoint (void);
 extern void   c2m_str_release_to (size_t mark);
 extern char  *c2m_str_detach (const char *s);
-extern char  *c2m_str_attach (const char *s);
+extern void   c2m_str_drop (const char *s);
 extern size_t c2m_obj_checkpoint (void);
 
 /* Churn worker: allocate heavily; per-scope / per-iteration release must
@@ -41,19 +42,21 @@ static void *churn_worker (void *arg) {
   return NULL;
 }
 
-/* Handoff worker: receive a malloc-owned buffer detached by main, attach it
-   into THIS thread's arena, verify contents, and let scope release free it. */
+/* Handoff worker: receive a String main detached (its reference is the
+   worker's now), attach a malloc'd copy into THIS thread's arena, verify
+   contents, and release both here. */
 static void *handoff_worker (void *arg) {
-  char *raw = (char *) arg;
+  String h = (String) arg;
   assert (c2m_str_checkpoint () == 0);
-  assert (strcmp (raw, "handoff-payload") == 0); /* data survived the crossing */
+  assert (strcmp ((char *) h, "handoff-payload") == 0); /* data survived the crossing */
 
-  String s = c2m_str_attach (raw);
+  String s = String.attach (strdup ((char *) h));
   assert (c2m_str_checkpoint () == 1);           /* tracked HERE, not in main */
   assert (strcmp ((char *) s, "handoff-payload") == 0);
 
   c2m_str_release_to (0);                        /* freed exactly once, here */
   assert (c2m_str_checkpoint () == 0);
+  c2m_str_drop (h);                              /* main's detached reference */
   return NULL;
 }
 
@@ -64,15 +67,15 @@ int main (void) {
   size_t om0 = c2m_obj_checkpoint ();
 
   /* Detach the handoff payload BEFORE crossing: main's arena no longer
-     owns it, so the worker's arena can take sole ownership. */
+     releases it, so the worker can. */
   String h = "handoff-payload".substr (0, 15); /* tracked (non-literal) */
-  char *raw = c2m_str_detach ((char *) h);
+  h.detach ();
   assert (c2m_str_checkpoint () == m0);
 
   pthread_t t1, t2, t3;
   assert (pthread_create (&t1, NULL, churn_worker, (void *) (intptr_t) 1) == 0);
   assert (pthread_create (&t2, NULL, churn_worker, (void *) (intptr_t) 2) == 0);
-  assert (pthread_create (&t3, NULL, handoff_worker, raw) == 0);
+  assert (pthread_create (&t3, NULL, handoff_worker, (void *) (char *) h) == 0);
   assert (pthread_join (t1, NULL) == 0);
   assert (pthread_join (t2, NULL) == 0);
   assert (pthread_join (t3, NULL) == 0);

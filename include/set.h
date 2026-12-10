@@ -277,9 +277,9 @@ class Set<T> {
         return 1;
     }
 
-    T Get(int index) const { return this->dense[index]; }
-    T First() const { return this->dense[0]; }
-    T Last()  const { return this->dense[this->count - 1]; }
+    T Get(int index) const { return __share(this->dense[index]); }
+    T First() const { return __share(this->dense[0]); }
+    T Last()  const { return __share(this->dense[this->count - 1]); }
 
     void Clear() {
         for (int i = 0; i < this->count; i++) this->destroy_at(i);
