@@ -24,6 +24,7 @@
 #include <string.h>
 #include <malloc.h>
 #include "list.h"
+#include "map.h"
 
 int passed = 0, failed = 0;
 void check(int cond, const char *label) {
@@ -137,6 +138,19 @@ int main(int argc, char **argv) {
     }
     long grew = heap() - h0;
     check(grew < 4096, "heap doesn't grow over 20000 rounds");
+
+    {   /* m[k] = v stores a copy of v and leaks nothing */
+        auto m = Map<int, Person>();
+        long h1 = 0;
+        for (int i = 0; i < 20000; i++) {
+            if (i == 200) h1 = heap();
+            Person p = make(i);
+            m[i % 50] = p;
+            m[(i + 7) % 50] = make(i + 7);
+        }
+        check(heap() - h1 < 4096 && strcmp(m[3].Name, "p20003") == 0 && strcmp(m[10].Name, "p19960") == 0,
+              "m[k] = v copies a class value and leaks nothing");
+    }
 
     {
         Person pa = make(1), pb = make(2);

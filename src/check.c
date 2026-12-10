@@ -4984,6 +4984,19 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
     /* Copy class value N (an operand of PARENT, of class type T) into a
        new owner: deep-copy it, or report a move-only type.  Returns the
        (possibly replaced) operand. */
+    /* LHS is recv[k] on a class (or class pointer) with a Set (k, v) method,
+       which gen lowers the assignment to. */
+    static int class_index_set_lvalue_p (c2m_ctx_t c2m_ctx, node_t lhs) {
+      node_t arr;
+      struct type *t;
+      if (lhs == NULL || lhs->code != N_IND) return FALSE;
+      arr = NL_HEAD (lhs->u.ops);
+      if (arr == NULL || arr->attr == NULL || (t = ((struct expr *) arr->attr)->type) == NULL)
+        return FALSE;
+      if (t->mode == TM_PTR && t->u.ptr_type != NULL) t = t->u.ptr_type;
+      if (t->mode != TM_CLASS || t->u.tag_type == NULL) return FALSE;
+      return find_class_protocol_method (c2m_ctx, t->u.tag_type, "Set", 2, POS (lhs)) != NULL;
+    }
     static node_t value_take (c2m_ctx_t c2m_ctx, node_t parent, node_t n, struct type *t) {
       char why[256];
       if (!class_value_type_p (t) || !value_from_lvalue_p (n)) return n;
@@ -11037,6 +11050,16 @@ static int char_ptr_string_p (struct type *t) {
            (or the moved / returned value) and destroys the value it had --
            except stores through a pointer or index, which initialize. */
         note_value_param_write (c2m_ctx, op1, PCW_ASSIGN);
+        /* `recv[k] = v` on a class with Set (k, v) is that call (gen lowers it
+           so).  For a class owning Strings, v is an argument the callee copies
+           (__adopt): pass a variable as is and destroy a temporary afterwards,
+           as for an explicit Set call.  Other classes go to the callee as
+           before. */
+        if (r->code == N_ASSIGN && class_value_type_p (t1) && t2 != NULL && t2->mode == TM_CLASS
+            && class_index_set_lvalue_p (c2m_ctx, op1) && class_value_owns_p (c2m_ctx, t1, 0)
+            && class_move_only_reason (c2m_ctx, t1, (char[256]){0}, 256, 0) == NULL) {
+          if (!value_from_lvalue_p (op2) && e2 != NULL) e2->temp_destroy_p = TRUE;
+        } else
         if (r->code == N_ASSIGN && class_value_type_p (t1) && t2 != NULL && t2->mode == TM_CLASS
             && !(in_generic_code_p (c2m_ctx) && class_move_only_reason (c2m_ctx, t1, (char[256]){0}, 256, 0) != NULL)) {
           node_t lt = op1;

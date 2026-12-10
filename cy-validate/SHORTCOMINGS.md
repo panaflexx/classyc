@@ -260,6 +260,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **`m[k] = v` leaked a class value with String fields.** The store is a
+  call to `Set (k, v)`, which copies what it keeps, but v was also copied
+  (or moved) into an owned temporary nobody destroyed: one copy of every
+  String field leaked per store. v is now passed like any `Set` argument.
+  `val-073-value-semantics.cy`.
 - **A String read from a dict dangled after the dict was deleted.**
   `String s = d["name"]` (also an argument or a return) pointed into the
   dict's own buffer, so a String kept in a List, or past `delete d`, read
