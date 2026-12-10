@@ -8,10 +8,15 @@
  * fix routes builtin `String` RHS through dict_create_string, which COPIES the
  * bytes so the dict owns its own buffer (literals already did this).
  *
+ * (5) The other direction: a String read OUT of a dict (`String s = d["k"]`,
+ * an argument, a return) is a copy too -- it used to point into the dict and
+ * dangle once the dict was deleted.
+ *
  * Run:  ./bin/classyc -I include cy-validate/val-027-dict-string-ownership.cy -eg
  */
 #include <stdio.h>
 #include <string.h>
+#include "list.h"
 
 dict dict_create_object();
 
@@ -34,6 +39,10 @@ dict make_user(int id) {
     u["id"] = id;
     return u;
 }
+
+/* (5) helpers: a dict value as a String return and a String argument. */
+String pick_name(dict d) { return d["name"]; }
+void keep(List<String> *l, String s) { l->Add(s); }
 
 int main(void) {
     printf("=== val-027 dict String ownership ===\n\n");
@@ -72,6 +81,34 @@ int main(void) {
     String tag = (String)"v" + 7;
     f.label = tag;
     check(strcmp((char*)f["label"], "v7") == 0, "(4) dot-assign String field owned + intact");
+
+    /* (5) Strings read out of a dict outlive it. */
+    {
+        auto kept = List<String>();
+        String held = (String)"";
+        String ret = (String)"";
+        for (int i = 0; i < 200; i++) {
+            dict u = make_user(i);
+            String nm = u["name"];
+            kept.Add(nm);
+            keep(&kept, u["email"]);
+            if (i == 7) { held = u["name"]; ret = pick_name(u); }
+            delete u;
+            dict junk = make_user(1000 + i); /* reuse the freed memory */
+            delete junk;
+        }
+        int bad = 0;
+        for (int i = 0; i < 200; i++) {
+            char nb[32], eb[48];
+            snprintf(nb, sizeof nb, "user#%d", i);
+            snprintf(eb, sizeof eb, "user#%d@example.com", i);
+            if (strcmp((char*)kept.Get(2 * i), nb) != 0) bad++;
+            if (strcmp((char*)kept.Get(2 * i + 1), eb) != 0) bad++;
+        }
+        check(bad == 0, "(5) Strings read from a dict into a List survive delete");
+        check(strcmp((char*)held, "user#7") == 0, "(5) String variable assigned from a dict survives delete");
+        check(strcmp((char*)ret, "user#7") == 0, "(5) String returned from a dict survives delete");
+    }
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;

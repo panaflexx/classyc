@@ -4164,12 +4164,29 @@ static op_t gen_dict_type_tag (c2m_ctx_t c2m_ctx, op_t dop) {
    (int64_value / string_value / number_value) so the right scalar is used.
    A dict-typed target keeps the box pointer for chaining / dict-to-dict copy.
    Returns the possibly-unwrapped operand. */
+static void string_ensure_imports (c2m_ctx_t c2m_ctx);
+/* Unwrap a dict value for TARGET.  A String target gets a tracked arena copy:
+   the payload lives in the dict, which can be deleted while the String (or a
+   collection holding it) lives on. */
+static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  op_t res = gen_dict_unwrap (c2m_ctx, op);
+  if (target != NULL && builtin_string_type_p (target)) {
+    MIR_op_t arg;
+    string_ensure_imports (c2m_ctx);
+    arg = force_reg (c2m_ctx, res, MIR_T_I64).mir_op;
+    res = force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_clone_proto, str_clone_item, 1, &arg),
+                     MIR_T_I64);
+  }
+  return res;
+}
+
 static op_t maybe_unwrap_dict_value (c2m_ctx_t c2m_ctx, op_t op, node_t src_node,
                                      struct type *target) {
   struct expr *se = src_node != NULL ? (struct expr *) src_node->attr : NULL;
   if (se != NULL && se->type != NULL && se->type->mode == TM_DICT && target != NULL
       && target->mode != TM_DICT)
-    return gen_dict_unwrap (c2m_ctx, op);
+    return gen_dict_unwrap_for (c2m_ctx, op, target);
   return op;
 }
 
@@ -9505,7 +9522,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           struct type *target = NULL;
           if (param != NULL) target = get_param_decl_spec (param)->type;
           if (target == NULL || target->mode != TM_DICT)
-            op2 = gen_dict_unwrap (c2m_ctx, op2);
+            op2 = gen_dict_unwrap_for (c2m_ctx, op2, target);
         }
         if (struct_p) {
         } else if (param != NULL) {

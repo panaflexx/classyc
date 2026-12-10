@@ -260,6 +260,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A String read from a dict dangled after the dict was deleted.**
+  `String s = d["name"]` (also an argument or a return) pointed into the
+  dict's own buffer, so a String kept in a List, or past `delete d`, read
+  freed memory. It is now an arena copy. `val-027-dict-string-ownership.cy`
+  (5).
 - **`x is I` / `x as I` with an interface didn't work.** Now `as I` gives
   a `Ref<I>` (empty when x isn't one) that calls the object's own (most
   derived) methods, and `if (x is I v)` binds it. `val-067-devirt.cy`,
