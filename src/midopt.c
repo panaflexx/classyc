@@ -802,11 +802,31 @@ static struct midopt_fact *midopt_env_find (const struct midopt_env *env, node_t
 
 static int midopt_addr_taken_p (node_t decl);
 
+/* A variable whose value can change behind the walk carries no facts:
+   - global, `static` or `extern`: any call (and any store through a
+     pointer, from anywhere) may change it.  `idx = 0; bump (); a[idx]` kept
+     idx == 0 after bump set it to 100 and dropped the bounds check.
+   - `volatile`: a longjmp back into the function brings its latest value. */
+static int midopt_untracked_p (node_t decl) {
+  decl_t d;
+  if (decl == NULL || decl->code != N_SPEC_DECL || decl->attr == NULL
+      || decl->attr == (void *) ((intptr_t) -1))
+    return 0;
+#ifdef PRECHECK_DA_IGNORE
+  if (decl->attr == PRECHECK_DA_IGNORE) return 0;
+#endif
+  d = (decl_t) decl->attr;
+  return (d->scope != NULL && d->scope->code == N_MODULE) || d->decl_spec.static_p
+         || d->decl_spec.extern_p || d->decl_spec.thread_local_p
+         || (d->decl_spec.type != NULL && d->decl_spec.type->type_qual.volatile_p);
+}
+
 static struct midopt_fact *midopt_env_get (struct midopt_env *env, node_t decl) {
   struct midopt_fact *p = midopt_env_find (env, decl);
   if (p != NULL) return p;
   if (env->n >= MIDOPT_FACT_MAX) return NULL;
   if (midopt_addr_taken_p (decl)) return NULL;
+  if (midopt_untracked_p (decl)) return NULL;
   p = &env->f[env->n++];
   p->decl = decl;
   p->nullness = MN_TOP;

@@ -260,7 +260,9 @@ its state explicitly:
 - A goto label forgets everything the function writes; a `catch` starts from
   the `try`'s entry with what the body writes forgotten.
 - Integer and pointer locals whose address is taken carry no facts (a store
-  through any pointer may change them).
+  through any pointer may change them). Nor do globals, `static` /
+  `extern` / thread-local variables (any call may change them) or
+  `volatile` ones (a longjmp brings their latest value): `midopt_untracked_p`.
 - Within an expression: each arm of `c ? a : b` starts from its side of
   `c` and the two join; `a ?? b` joins `b`'s end with the path that skips
   it, as `&&` / `||` do; `({ ... })` is walked as the statements it is.

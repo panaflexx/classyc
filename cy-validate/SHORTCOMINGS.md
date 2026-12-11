@@ -276,6 +276,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt kept facts about globals, statics and volatiles.** `idx = 0;
+  bump (); arr[idx]` kept `idx == 0` after `bump` set it to 100, and a
+  volatile read after `setjmp` returned again kept its value from before
+  the first return; both dropped the bounds check. Variables a call or a
+  longjmp can change now carry no facts. `val-086-midopt-untracked.cy`.
 - **midopt walked both arms of `?:`, all of `??`, and a statement
   expression as straight-line code.** `x < y ? x++ : y++` counted both
   increments, `p ?? (k = 0, q)` always set `k`, and an `if` inside
