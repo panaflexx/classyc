@@ -1257,7 +1257,9 @@ static void midopt_refine_cond (struct midopt_env *env, node_t cond, int then_p)
     }
     if ((rel == N_GT || rel == N_GE) && b->code == N_ID
         && midopt_expr_ival (env, a, &blo, &bhi)) {
-      mir_llong nh = blo - (rel == N_GT ? 1 : 0);
+      /* a > j only proves j <= max(a) - 1: use bhi, as above (blo here
+         claimed j <= -1 under `i > j` with i in [0,3]). */
+      mir_llong nh = bhi - (rel == N_GT ? 1 : 0);
       decl = midopt_id_decl (b);
       f = decl != NULL ? midopt_env_get (env, decl) : NULL;
       if (f != NULL) {

@@ -276,6 +276,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt bounded `j` by the smallest `i` under `i > j`.** The true side of
+  `i > j` (or `j < i`) proves only `j <= max(i) - 1`; with `i` in [0,3]
+  midopt claimed `j <= -1`, so `100 / (j - 1)` lost its division check and
+  `j == 1` died with SIGFPE instead of throwing.
+  `val-084-midopt-relational.cy`.
 - **midopt forgot every range at the end of any loop, and lost facts a
   loop never disturbed.** A loop body now starts from a fixpoint of the
   loop head (joining `continue` and the bottom of the body), and the exit
