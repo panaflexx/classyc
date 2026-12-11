@@ -421,6 +421,7 @@ static void init_options (int argc, char *argv[]) {
   options.safety_errors_p = FALSE; /* -fsafety-errors: definite null/OOB as errors */
   options.dump_mir_stats_p = FALSE; /* -fdump-mir-stats: MIR func/insn/call counts after gen */
   options.dump_midopt_p = FALSE; /* -fdump-midopt: timed midopt phase/func log */
+  options.midopt_audit_p = FALSE; /* -fmidopt-audit: check midopt's facts at run time */
   options.fibers_p = FALSE; /* -ffibers: opt-in go/await fiber syntax */
   gen_debug_level = -1;
   VARR_CREATE (char, temp_string, &default_alloc, 0);
@@ -495,6 +496,8 @@ static void init_options (int argc, char *argv[]) {
       options.dump_mir_stats_p = TRUE;
     } else if (strcmp (argv[i], "-fdump-midopt") == 0) {
       options.dump_midopt_p = TRUE;
+    } else if (strcmp (argv[i], "-fmidopt-audit") == 0) {
+      options.midopt_audit_p = TRUE;
     } else if (strcmp (argv[i], "-ffibers") == 0) {
       options.fibers_p = TRUE;
     } else if (strcmp (argv[i], "-fno-fibers") == 0) {
@@ -616,6 +619,7 @@ static void init_options (int argc, char *argv[]) {
       fprintf (stderr, "          3=larger midopt/MIR inline budget / more IV cases)\n");
       fprintf (stderr, "         MIR caps callee size, caller growth, and max func insns per -On.\n");
       fprintf (stderr, "  -fdump-midopt -- timed midopt phases and per-function safety walk\n");
+      fprintf (stderr, "  -fmidopt-audit -- check midopt's null/range facts at run time (testing)\n");
       fprintf (stderr, "  -p[n] -- use given parallelism level in C2MIR and MIR-generator\n");
       fprintf (stderr, "  -ei -- execute code in the interpreter with given options\n");
       fprintf (stderr, "         (all trailing args are passed to the program)\n");
@@ -866,6 +870,7 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "cy_defer_discard_one") == 0) return (void *) cy_defer_discard_one;
     if (strcmp (name, "cy_defer_release_to") == 0) return (void *) cy_defer_release_to;
     if (strcmp (name, "_safety_trap") == 0) return (void *) _safety_trap;
+    if (strcmp (name, "_midopt_audit") == 0) return (void *) _midopt_audit;
     if (strcmp (name, "cy_safe_alloc") == 0) return (void *) cy_safe_alloc;
     if (strcmp (name, "cy_safe_free") == 0) return (void *) cy_safe_free;
     if (strcmp (name, "cy_safe_deref") == 0) return (void *) cy_safe_deref;

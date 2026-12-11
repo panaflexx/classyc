@@ -444,6 +444,27 @@ C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *fil
    Converts a detected fault into a catchable exception when inside a try block,
    or exits with a diagnostic when uncaught.
    reason: 1=OOB, 2=null-ptr, 3=div-by-zero, 4=use-after-free, 5=shift-out-of-range. */
+/* -fmidopt-audit: a fact midopt relied on was false at run time (gen.c
+   gen_midopt_audit).  Reported once per site; the program goes on. */
+C2M_EXC_API void _midopt_audit (long kind, long file, long line, long val, long lo, long hi) {
+  static long seen[256][2];
+  static int nseen;
+  const char *f = file != 0 ? (const char *) file : "?";
+  for (int i = 0; i < nseen; i++)
+    if (seen[i][0] == file && seen[i][1] == line) return;
+  if (nseen < 256) {
+    seen[nseen][0] = file;
+    seen[nseen][1] = line;
+    nseen++;
+  }
+  if (kind == 1)
+    fprintf (stderr, "MIDOPT-AUDIT %s:%ld: claimed non-null, is null\n", f, line);
+  else if (kind == 2)
+    fprintf (stderr, "MIDOPT-AUDIT %s:%ld: claimed null, is %#lx\n", f, line, (unsigned long) val);
+  else
+    fprintf (stderr, "MIDOPT-AUDIT %s:%ld: claimed [%ld,%ld], is %ld\n", f, line, lo, hi, val);
+}
+
 C2M_EXC_API void _safety_trap (long reason, long file, long line) {
   static const char *const reasons[]
     = {"unknown fault", "out-of-bounds index", "null-pointer dereference",

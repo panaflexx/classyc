@@ -219,6 +219,7 @@ struct gen_ctx {
   MIR_item_t cy_defer_discard_one_proto, cy_defer_discard_one_item; /* void cy_defer_discard_one(void) */
   MIR_item_t cy_defer_release_to_proto, cy_defer_release_to_item; /* void cy_defer_release_to(mark) */
   MIR_item_t safety_trap_proto, safety_trap_item;       /* void  _safety_trap(reason,file,line) */
+  MIR_item_t midopt_audit_proto, midopt_audit_item;     /* -fmidopt-audit: _midopt_audit (...) */
   const char *gen_fname;           /* source file of the node being generated */
   const char *guard_fname;         /* cached file-name literal for guards: */
   MIR_item_t guard_fname_item;     /*   its data item, valid in guard_fname_module */
@@ -457,6 +458,8 @@ struct gen_ctx {
 #define guard_fname_module gen_ctx->guard_fname_module
 #define safety_trap_proto gen_ctx->safety_trap_proto
 #define safety_trap_item gen_ctx->safety_trap_item
+#define midopt_audit_proto gen_ctx->midopt_audit_proto
+#define midopt_audit_item gen_ctx->midopt_audit_item
 #define cy_safe_alloc_proto gen_ctx->cy_safe_alloc_proto
 #define cy_safe_alloc_item gen_ctx->cy_safe_alloc_item
 #define cy_safe_free_proto gen_ctx->cy_safe_free_proto
@@ -928,6 +931,10 @@ static void gen_nested_class_methods_in (c2m_ctx_t c2m_ctx, node_t node) {
   default: break;
   }
 }
+
+static int midopt_audit_claim (node_t id, int *null_p, int *ival_p, mir_llong *lo,
+                               mir_llong *hi);
+static void gen_midopt_audit (c2m_ctx_t c2m_ctx, node_t r, op_t val);
 
 static op_t val_gen (c2m_ctx_t c2m_ctx, node_t r) {
   return gen (c2m_ctx, r, NULL, NULL, TRUE, NULL, NULL);
@@ -2917,6 +2924,49 @@ static void safety_ensure_imports (c2m_ctx_t c2m_ctx) {
   /* void cy_safe_deref(void *ptr, long line) */
   rt_import (c2m_ctx, "cy_safe_deref", NULL, &cy_safe_deref_proto, &cy_safe_deref_item, 0,
              "ptr line");
+}
+
+/* -fmidopt-audit (midopt.c): after the value of an N_ID read, check the fact
+   midopt held for it and report a disagreement:
+     _midopt_audit (kind, file, line, value, lo, hi)
+   kind 1: claimed non-null, is null; 2: claimed null, isn't; 3: outside
+   [lo, hi].  The program goes on (the report is the result). */
+static MIR_op_t guard_file_op (c2m_ctx_t c2m_ctx);
+
+static void gen_midopt_audit (c2m_ctx_t c2m_ctx, node_t r, op_t val) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  int null_claim, ival_p;
+  mir_llong lo, hi;
+  op_t v;
+  MIR_label_t ok, bad;
+  MIR_op_t args[6];
+
+  if (curr_func == NULL || !midopt_audit_claim (r, &null_claim, &ival_p, &lo, &hi)) return;
+  if (midopt_audit_item == NULL)
+    rt_import (c2m_ctx, "_midopt_audit", "midopt_audit", &midopt_audit_proto, &midopt_audit_item,
+               0, "kind file line val lo hi");
+  v = cast (c2m_ctx, val, MIR_T_I64, TRUE);
+  ok = MIR_new_label (ctx);
+  bad = MIR_new_label (ctx);
+  args[1] = guard_file_op (c2m_ctx);
+  args[2] = MIR_new_int_op (ctx, (long) POS (r).lno);
+  args[3] = v.mir_op;
+  if (null_claim != 0) {
+    emit3 (c2m_ctx, null_claim == 2 ? MIR_BNE : MIR_BEQ, MIR_new_label_op (ctx, ok), v.mir_op,
+           MIR_new_int_op (ctx, 0));
+    args[0] = MIR_new_int_op (ctx, null_claim == 2 ? 1 : 2);
+    args[4] = args[5] = MIR_new_int_op (ctx, 0);
+  } else {
+    emit3 (c2m_ctx, MIR_BLT, MIR_new_label_op (ctx, bad), v.mir_op, MIR_new_int_op (ctx, lo));
+    emit3 (c2m_ctx, MIR_BLE, MIR_new_label_op (ctx, ok), v.mir_op, MIR_new_int_op (ctx, hi));
+    emit_label_insn_opt (c2m_ctx, bad);
+    args[0] = MIR_new_int_op (ctx, 3);
+    args[4] = MIR_new_int_op (ctx, lo);
+    args[5] = MIR_new_int_op (ctx, hi);
+  }
+  gen_rt_call_void (c2m_ctx, midopt_audit_proto, midopt_audit_item, 6, args);
+  emit_label_insn_opt (c2m_ctx, ok);
 }
 
 /* The source file name for a guard's _safety_trap call (uncaught
@@ -12177,6 +12227,7 @@ finish:
     type = ((struct expr *) r->attr)->type;
     if (!floating_type_p (type)) {
       res = promote (c2m_ctx, force_val (c2m_ctx, res, type->arr_type != NULL), MIR_T_I64, FALSE);
+      if (r->code == N_ID && c2m_options->midopt_audit_p) gen_midopt_audit (c2m_ctx, r, res);
       emit2 (c2m_ctx, MIR_BT, lab_op, res.mir_op);
     } else if (type->u.basic_type == TP_FLOAT) {
       emit3 (c2m_ctx, MIR_FBNE, lab_op, res.mir_op, MIR_new_float_op (ctx, 0.0));
@@ -12197,6 +12248,9 @@ finish:
     } else {
       res = force_val (c2m_ctx, res, vt->arr_type != NULL);
     }
+    /* -fmidopt-audit: check midopt's fact about this read (midopt.c) */
+    if (r->code == N_ID && c2m_options->midopt_audit_p && vt->arr_type == NULL)
+      gen_midopt_audit (c2m_ctx, r, res);
   }
   /* Midopt R-LICM: memoize this loop-invariant call's finalized value so the
      loop-bottom condition emission reuses it instead of re-calling. */

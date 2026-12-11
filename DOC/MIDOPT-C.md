@@ -572,6 +572,11 @@ Leave **C11** (`do`-while IV) and **C12** (goto CFG) unplanned.
 - `sh bugs/run-bugs.sh` — especially **001** at `-O2`/`-O3` (phi/addr) and
   **009** (shift range)
 - `examples/run-examples.sh` if the stamp is visible to ClassyC code
+- `bash cy-validate/run-audit.sh` — every program built with
+  `-fmidopt-audit`, which checks midopt's null and range facts at each read
+  of a local at run time (`midopt_audit_record`, `gen_midopt_audit`,
+  `_midopt_audit`). A report is a wrong fact; the suites alone rarely show
+  one, since the check it removes only matters on a bad value
 - Safety elision **proof-only**; `-fno-exceptions` is not the A/B
 
 ### 8.2 What to measure

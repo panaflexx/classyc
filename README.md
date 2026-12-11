@@ -889,7 +889,9 @@ sh cy-validate/run-validate.sh
 ```
 
 Regressions: `sh bugs/run-bugs.sh`. Warnings, line by line:
-`sh cy-validate/run-diag.sh`. Rough edges:
+`sh cy-validate/run-diag.sh`. The facts the optimizer removes checks on,
+checked at run time over every program in the repo:
+`bash cy-validate/run-audit.sh`. Rough edges:
 [`cy-validate/SHORTCOMINGS.md`](cy-validate/SHORTCOMINGS.md).
 
 Deeper notes, all under [`DOC/`](DOC/):

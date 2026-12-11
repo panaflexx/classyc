@@ -649,6 +649,31 @@ static int midopt_safety_n_elide;
    diagnostics, no elision stamps (the facts are not final yet). */
 static int midopt_dry_depth;
 
+/* -fmidopt-audit: every check midopt removes rests on a fact ("p is
+   non-null here", "i is in [0,7] here").  A wrong fact shows only when a
+   program reaches the missing check with a bad value, which test programs
+   rarely do; the facts themselves can be checked on any program.  The
+   audit records the fact midopt holds at each read of a local, and gen
+   (at the end of gen ()) emits a check that calls _midopt_audit (cyexc.h)
+   when the value disagrees.  Any report is a soundness bug
+   (cy-validate/run-audit.sh).  A side table: other builds pay nothing. */
+typedef struct midopt_claim {
+  node_t id;               /* the N_ID read */
+  unsigned char null;      /* MN_NULL / MN_NONNULL, or MN_TOP for none */
+  unsigned char ival_p;
+  mir_llong lo, hi;
+} midopt_claim_t;
+DEF_HTAB (midopt_claim_t);
+static HTAB (midopt_claim_t) *midopt_claim_tab;
+static int midopt_audit_p;
+
+static htab_hash_t midopt_claim_hash (midopt_claim_t c, void *arg MIR_UNUSED) {
+  return (htab_hash_t) mir_hash_finish (mir_hash_step (mir_hash_init (0x5a), (uint64_t) c.id));
+}
+static int midopt_claim_eq (midopt_claim_t c1, midopt_claim_t c2, void *arg MIR_UNUSED) {
+  return c1.id == c2.id;
+}
+
 /* Integer / pointer locals whose address the current function takes.  A
    store through any pointer may change them, so they never carry facts:
    `int *pj = &j; *pj = 100; a[j]` kept j == 0 and dropped the bounds check. */
@@ -709,6 +734,62 @@ static node_t midopt_id_decl (node_t id) {
   if (def == NULL) def = e->u.lvalue_node;
   if (def == NULL) return NULL;
   return def;
+}
+
+static struct midopt_fact *midopt_env_find (const struct midopt_env *env, node_t decl);
+
+/* Record the fact ENV holds for the read N (-fmidopt-audit).  A node walked
+   twice keeps what both walks agree on. */
+static void midopt_audit_record (node_t n, struct midopt_env *env) {
+  struct expr *e;
+  struct midopt_fact *f;
+  midopt_claim_t c, el;
+  int have;
+
+  if (!midopt_audit_p || midopt_dry_depth > 0 || n->attr == NULL) return;
+  e = (struct expr *) n->attr;
+  if (e->type == NULL || e->const_p || e->u.lvalue_node == NULL) return;
+  f = midopt_env_find (env, midopt_id_decl (n));
+  c.id = n;
+  c.null = MN_TOP;
+  c.ival_p = 0;
+  c.lo = c.hi = 0;
+  if (f != NULL && e->type->mode == TM_PTR) c.null = (unsigned char) f->nullness;
+  /* Ranges are signed: leave out 64-bit unsigned types. */
+  if (f != NULL && f->ival_p && integer_type_p (e->type)
+      && !(e->type->mode == TM_BASIC
+           && (e->type->u.basic_type == TP_ULONG || e->type->u.basic_type == TP_ULLONG))) {
+    c.ival_p = 1;
+    c.lo = f->lo;
+    c.hi = f->hi;
+  }
+  have = HTAB_DO (midopt_claim_t, midopt_claim_tab, c, HTAB_FIND, el);
+  if (have) {
+    if (el.null != c.null) c.null = MN_TOP;
+    if (el.ival_p && c.ival_p) {
+      if (el.lo < c.lo) c.lo = el.lo;
+      if (el.hi > c.hi) c.hi = el.hi;
+    } else {
+      c.ival_p = 0;
+    }
+    HTAB_DO (midopt_claim_t, midopt_claim_tab, el, HTAB_DELETE, el);
+  }
+  /* An empty claim is recorded too, so a later walk cannot revive one. */
+  HTAB_DO (midopt_claim_t, midopt_claim_tab, c, HTAB_INSERT, el);
+}
+
+static int midopt_audit_claim (node_t id, int *null_p, int *ival_p, mir_llong *lo,
+                               mir_llong *hi) {
+  midopt_claim_t c, el;
+  if (midopt_claim_tab == NULL) return 0;
+  c.id = id;
+  if (!HTAB_DO (midopt_claim_t, midopt_claim_tab, c, HTAB_FIND, el)) return 0;
+  if (el.null == MN_TOP && !el.ival_p) return 0;
+  *null_p = el.null;
+  *ival_p = el.ival_p;
+  *lo = el.lo;
+  *hi = el.hi;
+  return 1;
 }
 
 static struct midopt_fact *midopt_env_find (const struct midopt_env *env, node_t decl) {
@@ -1714,6 +1795,7 @@ static void midopt_safety_expr (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
   mir_llong lo, hi;
 
   if (n == NULL) return;
+  if (n->code == N_ID) midopt_audit_record (n, env);
 
   /* Pre-order checks on this node after children for most ops; for assign
      process rhs first then update. */
@@ -4611,6 +4693,14 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
 
   alloc = c2m_alloc (c2m_ctx);
   midopt_dump_p = c2m_options != NULL && c2m_options->dump_midopt_p;
+  midopt_audit_p = c2m_options != NULL && c2m_options->midopt_audit_p;
+  if (midopt_audit_p) {
+    if (midopt_claim_tab == NULL)
+      HTAB_CREATE (midopt_claim_t, midopt_claim_tab, alloc, 4096, midopt_claim_hash,
+                   midopt_claim_eq, NULL);
+    else
+      HTAB_CLEAR (midopt_claim_t, midopt_claim_tab);
+  }
   midopt_verbose_p = (c2m_options != NULL && c2m_options->verbose_p) || midopt_dump_p;
   /* Latch after dump flags so -O0 can log the skip.  optimize_level==0 is a
      real -O0; unspecified (-1) becomes 2. */

@@ -37,6 +37,26 @@ midopt's safety diagnostics (null dereference, out-of-bounds index) can also be
 checked by a run test: under `/* REQUIRES: -fsafety-errors */` a false one is a
 compile error (`val-082-loop-facts.cy`).
 
+## midopt audit
+
+midopt removes a null, bounds, division or shift check only where it has
+proved a fact about the value. A wrong fact shows only when a program reaches
+the missing check with a bad value, which a test rarely does. Under
+`-fmidopt-audit` every read of a local that midopt holds a fact about checks the
+fact at run time instead, and the first failure at each site prints
+
+```
+MIDOPT-AUDIT file.c:12: claimed [4,4], is 3
+```
+
+and carries on. Any report is a midopt soundness bug, on any program that runs.
+The runner audits every program in the repo (this suite, `examples/`,
+`cy-testhard/`, `bugs/`, MIR's C tests) and fails on any report:
+
+```sh
+bash cy-validate/run-audit.sh            # or: ... ./bin/classyc file.c ...
+```
+
 ## Files
 
 | File | Focus |

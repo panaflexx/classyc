@@ -220,6 +220,7 @@ static void *import_resolver(const char *name){
     if(strcmp(name,"cy_defer_discard_one")==0) return (void*)cy_defer_discard_one;
     if(strcmp(name,"cy_defer_release_to")==0) return (void*)cy_defer_release_to;
     if(strcmp(name,"_safety_trap")==0) return (void*)_safety_trap;
+    if(strcmp(name,"_midopt_audit")==0) return (void*)_midopt_audit;
     /* __builtin_unreachable: some C headers (e.g. an exhaustive switch with
      * no default case, seen while testing ~/src/GUI/cejson's JsonType
      * switch under jitrunner) end up with a call to this compiler builtin
