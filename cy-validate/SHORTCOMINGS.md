@@ -276,6 +276,13 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A local accessed through a pointer of another type aborted the
+  aarch64 back end, and `-O3` miscompiled a local whose address escaped.**
+  `uint32_t *ix = (uint32_t *) &x;` on a float `x` made the generator put
+  an integer AND on a float register (libvorbis's unitnorm). At `-O3` an
+  escaping local was kept in a register, and oggenc wrote a wrong
+  stream serial. Fixed in `ext/mir`. `val-081-type-pun-local.cy`;
+  oggenc's output is byte-identical to gcc's at `-O0` through `-O3`.
 - **Under `-ei` an exception rethrown from an unmatched inner `catch` was
   never caught.** The interpreter kept one resume point per function for
   `setjmp`, so with a `try` nested in a `try` a longjmp to the outer
