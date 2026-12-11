@@ -276,6 +276,13 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt removed null and bounds checks on paths it never looked at.**
+  It walked a function in source order, so `case 2:` saw `case 1:`'s
+  assignment, a goto label saw only the fall-through, and a `catch` saw
+  the end of the `try` body rather than the throw. A local written
+  through a pointer (`int *pj = &j; *pj = 100; a[j]`) kept its old range.
+  Each lost a check it needed: a segfault, or a silent write out of
+  bounds. `val-083-midopt-sound.cy`.
 - **midopt kept pre-loop facts through a loop, and removed a null check
   it shouldn't have.** `p = &n; for (...) { p->v; p = NULL; }` segfaulted on
   the second iteration instead of throwing. The same stale facts gave

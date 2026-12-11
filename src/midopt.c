@@ -645,6 +645,21 @@ struct midopt_env {
 static int midopt_safety_n_warn;
 static int midopt_safety_n_elide;
 
+/* Integer / pointer locals whose address the current function takes.  A
+   store through any pointer may change them, so they never carry facts:
+   `int *pj = &j; *pj = 100; a[j]` kept j == 0 and dropped the bounds check. */
+#define MIDOPT_ADDR_MAX 256
+static node_t midopt_addr_taken[MIDOPT_ADDR_MAX];
+static int midopt_n_addr_taken;
+static int midopt_addr_overflow_p; /* more than MAX: no local carries facts */
+
+/* The function body being walked (a goto label forgets what it writes) and
+   the enclosing switches' entry states (a case label joins with them). */
+static node_t midopt_curr_body;
+#define MIDOPT_SWITCH_MAX 32
+static struct midopt_env *midopt_switch_entry[MIDOPT_SWITCH_MAX];
+static int midopt_n_switch;
+
 static void midopt_safety_report (c2m_ctx_t c2m_ctx, pos_t pos, const char *fmt, ...) {
   va_list args;
   char buf[512];
@@ -680,10 +695,13 @@ static struct midopt_fact *midopt_env_find (const struct midopt_env *env, node_t
   return NULL;
 }
 
+static int midopt_addr_taken_p (node_t decl);
+
 static struct midopt_fact *midopt_env_get (struct midopt_env *env, node_t decl) {
   struct midopt_fact *p = midopt_env_find (env, decl);
   if (p != NULL) return p;
   if (env->n >= MIDOPT_FACT_MAX) return NULL;
+  if (midopt_addr_taken_p (decl)) return NULL;
   p = &env->f[env->n++];
   p->decl = decl;
   p->nullness = MN_TOP;
@@ -2223,6 +2241,41 @@ static void midopt_loop_havoc (struct midopt_env *env, node_t n) {
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) midopt_loop_havoc (env, c);
 }
 
+static int midopt_addr_taken_p (node_t decl) {
+  int i;
+  if (decl == NULL || (midopt_n_addr_taken == 0 && !midopt_addr_overflow_p)) return 0;
+  if (midopt_addr_overflow_p) return 1;
+  for (i = 0; i < midopt_n_addr_taken; i++)
+    if (midopt_same_decl (midopt_addr_taken[i], decl)) return 1;
+  return 0;
+}
+
+/* Collect the integer / pointer locals whose address N's subtree takes.
+   Class values are left out: a method call on a value object passes `&xs`
+   as its receiver, and those have their own (sym_recv) aliasing rules. */
+static void midopt_scan_addr_taken (node_t n) {
+  if (n == NULL) return;
+  if (n->code == N_ADDR) {
+    node_t op = NL_HEAD (n->u.ops);
+    node_t d = midopt_written_root (op);
+    node_t id = op; /* the local's own N_ID under `x.f` / `x[i]` */
+    struct expr *e;
+    while (id != NULL && id->code != N_ID && midopt_node_has_ops (id->code)) id = NL_HEAD (id->u.ops);
+    e = id != NULL ? (struct expr *) id->attr : NULL;
+    if (d != NULL && e != NULL && e->type != NULL
+        && (integer_type_p (e->type) || e->type->mode == TM_PTR
+            || (e->type->mode == TM_ARR && op != id))
+        && !builtin_string_type_p (e->type)) {
+      if (midopt_n_addr_taken < MIDOPT_ADDR_MAX)
+        midopt_addr_taken[midopt_n_addr_taken++] = d;
+      else
+        midopt_addr_overflow_p = 1;
+    }
+  }
+  if (n->code == N_LAMBDA || !midopt_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) midopt_scan_addr_taken (c);
+}
+
 /* Recognize the counted-loop shape and run the body with the IV fact.
  * Returns 1 when handled (always — caller continues with the post-loop kill).
  *
@@ -3257,8 +3310,36 @@ static void midopt_safety_decl (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
   if (dd != NULL && dd->ctor_call != NULL) midopt_safety_expr (c2m_ctx, dd->ctor_call, env);
 }
 
+/* A labelled statement is entered from somewhere other than the statement
+   before it.  A case / default label: from the switch head, so join the
+   switch's entry state (everything its body writes forgotten).  A goto
+   label: from anywhere, so forget everything the function writes.  The
+   walk used to carry the previous case's facts into the next one
+   (`case 1: p = &n; break; case 2: p->v` lost its null check). */
+static void midopt_stmt_labels (node_t n, struct midopt_env *env) {
+  node_t labels;
+  switch (n->code) {
+  case N_IF: case N_SWITCH: case N_WHILE: case N_DO: case N_FOR: case N_FORIN:
+  case N_GOTO: case N_INDIRECT_GOTO: case N_CONTINUE: case N_BREAK: case N_RETURN:
+  case N_EXPR: case N_BLOCK: case N_TRY:
+    break;
+  default:
+    return;
+  }
+  labels = NL_HEAD (n->u.ops);
+  if (labels == NULL || labels->code != N_LIST) return;
+  for (node_t l = NL_HEAD (labels->u.ops); l != NULL; l = NL_NEXT (l)) {
+    if ((l->code == N_CASE || l->code == N_DEFAULT) && midopt_n_switch > 0
+        && midopt_switch_entry[midopt_n_switch - 1] != NULL)
+      midopt_env_join (env, env, midopt_switch_entry[midopt_n_switch - 1]);
+    else if (l->code == N_CASE || l->code == N_DEFAULT || l->code == N_LABEL)
+      midopt_loop_havoc (env, midopt_curr_body);
+  }
+}
+
 static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
   if (n == NULL) return;
+  midopt_stmt_labels (n, env);
 
   switch (n->code) {
   case N_BLOCK: {
@@ -3336,6 +3417,50 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
        interval facts for the body; falls back to conservative scans inside. */
     midopt_safety_for (c2m_ctx, n, env);
     return;
+  case N_SWITCH: {
+    /* labels, expr, body.  Each case is entered from the head: the entry
+       state with whatever the body writes forgotten (midopt_stmt_labels
+       joins it at every case label).  Leaving: any break, or the end. */
+    node_t cond = NL_EL (n->u.ops, 1);
+    node_t body = NL_EL (n->u.ops, 2);
+    struct midopt_env *sw = (struct midopt_env *) malloc (sizeof (struct midopt_env));
+    if (sw == NULL) return;
+    midopt_safety_expr (c2m_ctx, cond, env);
+    midopt_env_copy (sw, env);
+    midopt_loop_havoc (sw, body);
+    midopt_env_copy (env, sw);
+    if (midopt_n_switch < MIDOPT_SWITCH_MAX) {
+      midopt_switch_entry[midopt_n_switch++] = sw;
+    } else {
+      midopt_switch_entry[MIDOPT_SWITCH_MAX - 1] = NULL; /* labels fall back to havoc */
+      midopt_n_switch++;
+    }
+    midopt_safety_stmt (c2m_ctx, body, env);
+    midopt_n_switch--;
+    midopt_env_join (env, env, sw);
+    free (sw);
+    return;
+  }
+  case N_TRY: {
+    /* labels, body, N_LIST of N_CATCH.  A catch is entered from wherever the
+       body threw: the entry state with whatever the body writes forgotten.
+       After the statement: the body's end or any catch's end. */
+    node_t body = NL_EL (n->u.ops, 1);
+    node_t catches = NL_EL (n->u.ops, 2);
+    struct midopt_env *st = (struct midopt_env *) malloc (2 * sizeof (struct midopt_env));
+    if (st == NULL) return;
+    midopt_env_copy (&st[0], env);
+    midopt_loop_havoc (&st[0], body);
+    midopt_safety_stmt (c2m_ctx, body, env);
+    if (catches != NULL && catches->code == N_LIST)
+      for (node_t c = NL_HEAD (catches->u.ops); c != NULL; c = NL_NEXT (c)) {
+        midopt_env_copy (&st[1], &st[0]);
+        midopt_safety_stmt (c2m_ctx, c, &st[1]);
+        midopt_env_join (env, env, &st[1]);
+      }
+    free (st);
+    return;
+  }
   case N_WHILE:
     if (midopt_opt_level () >= 1) {
       midopt_safety_while (c2m_ctx, n, env);
@@ -3343,11 +3468,10 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
     }
     /* -O0: fall through to conservative loop handling */
     /* FALLTHROUGH */
-  case N_DO: case N_FORIN: case N_SWITCH: {
-    /* Conservative: analyze body with TOP-killed increments unknown.
-       Still check expressions inside for definite const issues.  A loop
-       (not a switch) starts each iteration with what it writes unknown. */
-    if (n->code != N_SWITCH) midopt_loop_havoc (env, n);
+  case N_DO: case N_FORIN: {
+    /* Conservative: analyze body with what the loop writes unknown at
+       the top of each iteration and after the loop. */
+    midopt_loop_havoc (env, n);
     if (midopt_node_has_ops (n->code)) {
       for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
         if (c->code == N_BLOCK || c->code == N_IF || c->code == N_WHILE || c->code == N_DO
@@ -3363,7 +3487,7 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
       int i;
       for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
     }
-    if (n->code != N_SWITCH) midopt_loop_havoc (env, n);
+    midopt_loop_havoc (env, n);
     return;
   }
   case N_EXPR: case N_RETURN: {
@@ -3395,6 +3519,11 @@ static void midopt_safety_func (c2m_ctx_t c2m_ctx, node_t func_def) {
   if (func_def == NULL || func_def->code != N_FUNC_DEF) return;
   env.n = 0;
   midopt_n_safety_func++;
+  midopt_n_addr_taken = 0;
+  midopt_addr_overflow_p = 0;
+  midopt_scan_addr_taken (func_def);
+  midopt_curr_body = FUNC_DEF_BLOCK (func_def);
+  midopt_n_switch = 0;
   if (midopt_dump_p) {
     nm = midopt_func_name (func_def);
     midopt_log ("safety #%d  %s  facts_elide=%d", midopt_n_safety_func,
