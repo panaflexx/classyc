@@ -645,6 +645,10 @@ struct midopt_env {
 static int midopt_safety_n_warn;
 static int midopt_safety_n_elide;
 
+/* > 0 while a loop body is walked only to find its loop-head state: no
+   diagnostics, no elision stamps (the facts are not final yet). */
+static int midopt_dry_depth;
+
 /* Integer / pointer locals whose address the current function takes.  A
    store through any pointer may change them, so they never carry facts:
    `int *pj = &j; *pj = 100; a[j]` kept j == 0 and dropped the bounds check. */
@@ -659,6 +663,26 @@ static node_t midopt_curr_body;
 #define MIDOPT_SWITCH_MAX 32
 static struct midopt_env *midopt_switch_entry[MIDOPT_SWITCH_MAX];
 static int midopt_n_switch;
+
+/* Where `break` and `continue` go: one record per enclosing loop or switch
+   being walked.  The walk goes on past a jump with the same state (an
+   over-approximation); the record collects the state at each jump so the
+   loop can join it where control really arrives: continue before the step
+   and the next test, break after the loop. */
+struct midopt_jump_ctx {
+  int switch_p;
+  int has_cont, has_brk;
+  struct midopt_env *cont, *brk; /* NULL: not collected (do / for-in) */
+};
+#define MIDOPT_JUMP_MAX 64
+static struct midopt_jump_ctx *midopt_jump_stack[MIDOPT_JUMP_MAX];
+static int midopt_n_jump;
+
+static void midopt_jump_push (struct midopt_jump_ctx *j) {
+  if (midopt_n_jump < MIDOPT_JUMP_MAX) midopt_jump_stack[midopt_n_jump] = j;
+  midopt_n_jump++;
+}
+static void midopt_jump_pop (void) { midopt_n_jump--; }
 
 static void midopt_safety_report (c2m_ctx_t c2m_ctx, pos_t pos, const char *fmt, ...) {
   va_list args;
@@ -1472,6 +1496,7 @@ static int midopt_offsetof_p (node_t n) {
 }
 
 static void midopt_check_deref (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
+  if (midopt_dry_depth > 0) return; /* facts not final: no stamps or reports */
   struct expr *e;
   node_t recv;
   enum midopt_null nn;
@@ -1513,6 +1538,7 @@ static void midopt_check_deref (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
 }
 
 static void midopt_check_ind_oob (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
+  if (midopt_dry_depth > 0) return; /* facts not final: no stamps or reports */
   node_t arr, idx;
   struct expr *e, *ae;
   struct type *arr_type;
@@ -1575,6 +1601,7 @@ static void midopt_check_ind_oob (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env
 }
 
 static void midopt_check_div (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
+  if (midopt_dry_depth > 0) return; /* facts not final: no stamps or reports */
   node_t rhs, lhs;
   mir_llong lo, hi, dlo, dhi;
   struct expr *e;
@@ -1614,6 +1641,7 @@ static void midopt_check_div (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *en
 }
 
 static void midopt_check_shift (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
+  if (midopt_dry_depth > 0) return; /* facts not final: no stamps or reports */
   node_t rhs;
   mir_llong lo, hi;
   int width = 64;
@@ -2276,6 +2304,176 @@ static void midopt_scan_addr_taken (node_t n) {
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) midopt_scan_addr_taken (c);
 }
 
+/* Fact equality; a missing fact is the unknown fact. */
+static int midopt_fact_eq (const struct midopt_fact *a, const struct midopt_fact *b) {
+  enum midopt_null na = a != NULL ? a->nullness : MN_TOP, nb = b != NULL ? b->nullness : MN_TOP;
+  int ia = a != NULL && a->ival_p, ib = b != NULL && b->ival_p;
+  node_t sa = a != NULL ? a->sym_recv : NULL, sb = b != NULL ? b->sym_recv : NULL;
+  int ua = a != NULL && a->uniq_ptr_p, ub = b != NULL && b->uniq_ptr_p;
+  int ha = a != NULL && a->heap_len_p, hb = b != NULL && b->heap_len_p;
+  if (na != nb || ia != ib || sa != sb || ua != ub || ha != hb) return 0;
+  if (ia && (a->lo != b->lo || a->hi != b->hi)) return 0;
+  if (sa != NULL && (a->sym_lo != b->sym_lo || a->sym_minus != b->sym_minus)) return 0;
+  if (ha && a->heap_len != b->heap_len) return 0;
+  return 1;
+}
+
+static int midopt_env_eq (const struct midopt_env *a, const struct midopt_env *b) {
+  int i;
+  for (i = 0; i < a->n; i++)
+    if (!midopt_fact_eq (&a->f[i], midopt_env_find (b, a->f[i].decl))) return 0;
+  for (i = 0; i < b->n; i++)
+    if (!midopt_fact_eq (&b->f[i], midopt_env_find (a, b->f[i].decl))) return 0;
+  return 1;
+}
+
+/* Widening for the loop-head fixpoint: an interval that moved between
+   passes (`i = 0` then `i += 3` each iteration) is dropped rather than
+   grown pass by pass; once dropped it stays dropped. */
+static void midopt_env_widen (struct midopt_env *next, const struct midopt_env *prev) {
+  int i;
+  for (i = 0; i < next->n; i++) {
+    struct midopt_fact *f = &next->f[i];
+    const struct midopt_fact *pf = midopt_env_find (prev, f->decl);
+    if (!f->ival_p) continue;
+    if (pf == NULL || !pf->ival_p || pf->lo != f->lo || pf->hi != f->hi) f->ival_p = 0;
+  }
+}
+
+/* A goto or a label anywhere in STMT: control may enter or leave the loop
+   sideways, so neither the head fixpoint nor the exit state can be trusted. */
+static int midopt_has_goto_p (node_t n) {
+  if (n == NULL) return 0;
+  switch (n->code) {
+  case N_GOTO: case N_INDIRECT_GOTO: case N_LABEL: return 1;
+  case N_LAMBDA: return 0;
+  default: break;
+  }
+  if (!midopt_node_has_ops (n->code)) return 0;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (midopt_has_goto_p (c)) return 1;
+  return 0;
+}
+
+/* The induction-variable fact a counted loop puts on its body. */
+struct midopt_iv_set {
+  node_t keys[2];
+  int nk;
+  int ival_p;
+  mir_llong lo, hi;
+  node_t sym_recv;
+  mir_llong sym_lo;
+  int sym_minus;
+};
+
+static void midopt_iv_apply (struct midopt_env *env, const struct midopt_iv_set *iv) {
+  int ki;
+  if (iv == NULL) return;
+  for (ki = 0; ki < iv->nk; ki++) {
+    struct midopt_fact *f = midopt_env_get (env, iv->keys[ki]);
+    if (f == NULL) continue;
+    if (iv->ival_p) {
+      f->ival_p = 1;
+      f->lo = iv->lo;
+      f->hi = iv->hi;
+    }
+    if (iv->sym_recv != NULL) {
+      f->sym_recv = iv->sym_recv;
+      f->sym_lo = iv->sym_lo;
+      f->sym_minus = iv->sym_minus;
+    }
+  }
+}
+
+static void midopt_safety_expr (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env);
+
+/* One iteration from HEAD: COND (into *AFTER_COND), then on *BODY_END the
+   condition taken true, the IV fact, STMT and ITER. */
+static void midopt_loop_once (c2m_ctx_t c2m_ctx, const struct midopt_env *head, node_t cond,
+                              node_t stmt, node_t iter, const struct midopt_iv_set *iv,
+                              struct midopt_env *after_cond, struct midopt_env *body_end,
+                              struct midopt_jump_ctx *jc) {
+  int has_cond = cond != NULL && cond->code != N_IGNORE;
+  midopt_env_copy (after_cond, head);
+  if (has_cond) midopt_safety_expr (c2m_ctx, cond, after_cond);
+  midopt_env_copy (body_end, after_cond);
+  if (has_cond) midopt_refine_cond (body_end, cond, 1);
+  midopt_iv_apply (body_end, iv);
+  jc->has_cont = jc->has_brk = 0;
+  midopt_jump_push (jc);
+  if (stmt != NULL) midopt_safety_stmt (c2m_ctx, stmt, body_end);
+  midopt_jump_pop ();
+  if (jc->has_cont) midopt_env_join (body_end, body_end, jc->cont);
+  if (iter != NULL && iter->code != N_IGNORE) midopt_safety_expr (c2m_ctx, iter, body_end);
+}
+
+#define MIDOPT_LOOP_PASSES 6
+
+/* A pre-tested loop (`for`, `while`) entered with ENV.  The loop-head state
+   is a fixpoint: start from ENV, walk an iteration without stamps, join its
+   end back into the head, repeat until the head stops changing.  Then one
+   real walk from that head.  Leaving through the condition, the state is
+   the head after the condition, with the condition false.
+   Falls back to forgetting whatever the loop writes (midopt_loop_havoc)
+   when the head does not settle, when a continue / goto / label makes the
+   bottom of the body not the only way back to the head, and inside another
+   loop's dry run (one level of fixpoint at a time keeps nested loops
+   linear).  A break (or goto) out of the body also makes the exit state the
+   havoc'd one. */
+static void midopt_safety_loop (c2m_ctx_t c2m_ctx, struct midopt_env *env, node_t cond,
+                                node_t stmt, node_t iter, const struct midopt_iv_set *iv) {
+  /* Each call owns its states: a nested loop runs inside this one's walk. */
+  struct midopt_env *st = (struct midopt_env *) malloc (7 * sizeof (struct midopt_env));
+  struct midopt_env *entry, *head, *next, *after_cond, *body_end;
+  struct midopt_jump_ctx jc;
+  int converged = 0, k, jumps;
+
+  if (st == NULL) return;
+  entry = &st[0];
+  head = &st[1];
+  next = &st[2];
+  after_cond = &st[3];
+  body_end = &st[4];
+  memset (&jc, 0, sizeof (jc));
+  jc.cont = &st[5];
+  jc.brk = &st[6];
+  midopt_env_copy (entry, env);
+  jumps = midopt_has_goto_p (stmt) || midopt_n_jump >= MIDOPT_JUMP_MAX;
+  if (midopt_dry_depth == 0 && !jumps) {
+    midopt_env_copy (head, entry);
+    for (k = 0; k < MIDOPT_LOOP_PASSES; k++) {
+      midopt_dry_depth++;
+      midopt_loop_once (c2m_ctx, head, cond, stmt, iter, iv, after_cond, body_end, &jc);
+      midopt_dry_depth--;
+      midopt_env_join (next, entry, body_end);
+      midopt_env_widen (next, head);
+      if (midopt_env_eq (next, head)) {
+        converged = 1;
+        break;
+      }
+      midopt_env_copy (head, next);
+    }
+  }
+  if (!converged) {
+    midopt_env_copy (head, entry);
+    midopt_loop_havoc (head, stmt);
+    midopt_loop_havoc (head, iter);
+    midopt_loop_havoc (head, cond);
+  }
+  midopt_loop_once (c2m_ctx, head, cond, stmt, iter, iv, after_cond, body_end, &jc);
+  if (converged) {
+    midopt_env_copy (env, after_cond);
+    if (cond != NULL && cond->code != N_IGNORE) midopt_refine_cond (env, cond, 0);
+    if (jc.has_brk) midopt_env_join (env, env, jc.brk);
+  } else {
+    midopt_env_copy (env, entry);
+    midopt_loop_havoc (env, stmt);
+    midopt_loop_havoc (env, iter);
+    midopt_loop_havoc (env, cond);
+  }
+  free (st);
+}
+
 /* Recognize the counted-loop shape and run the body with the IV fact.
  * Returns 1 when handled (always — caller continues with the post-loop kill).
  *
@@ -2290,8 +2488,6 @@ static void midopt_safety_for (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *e
   node_t bound_call = NULL; /* the direct `recv.Count()` call node, if any (R-LICM) */
   mir_llong init_lo = 0, init_hi = 0, bound_lo = 0, bound_hi = 0, bound_minus = 0;
   int init_p = 0, bound_ival_p = 0, strict = 1, step_ok = 0, allow_sym = 0;
-  struct midopt_env body_env;
-  struct midopt_fact *f;
 
   init = NL_EL (n->u.ops, 1);
   cond = init != NULL ? NL_NEXT (init) : NULL;
@@ -2409,92 +2605,71 @@ static void midopt_safety_for (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *e
     }
   }
 
-  /* ── analyze cond for diagnostics, then the body with the IV fact ── */
-  if (cond != NULL && cond->code != N_IGNORE)
-    midopt_safety_expr (c2m_ctx, cond, env);
+  /* ── the IV fact for the body, then the loop (midopt_safety_loop) ── */
+  {
+    struct midopt_iv_set ivs;
+    int have_iv = 0;
 
-  midopt_env_copy (&body_env, env);
-  midopt_loop_havoc (&body_env, stmt);
-  midopt_loop_havoc (&body_env, iter);
-  midopt_loop_havoc (&body_env, cond);
-  /* The condition holds at the top of every iteration. */
-  if (cond != NULL && cond->code != N_IGNORE) midopt_refine_cond (&body_env, cond, 1);
-
-  if (iv_decl != NULL && step_ok && (bound_ival_p || bound_recv != NULL)
-      && init_p && init_lo >= 0
-      && !midopt_iv_hazard_p (stmt, iv_decl, bound_decl, bound_recv)) {
-    /* recv must never be address-taken (an alias could shrink it unseen). */
-    int recv_escaped = 0;
-    if (bound_recv != NULL) {
-      struct midopt_fact *rf = midopt_env_find (env, bound_recv);
-      recv_escaped = rf != NULL && rf->addr_taken_p;
-    }
-    /* Store the IV fact under every key form N_ID lookups may resolve to. */
-    node_t keys[2];
-    int nk = 0, ki;
-    keys[nk++] = iv_decl;
-    if (iv_spec != NULL && iv_spec != iv_decl) keys[nk++] = iv_spec;
-    for (ki = 0; ki < nk; ki++) {
-      f = midopt_env_get (&body_env, keys[ki]);
-      if (f == NULL) continue;
+    memset (&ivs, 0, sizeof (ivs));
+    if (iv_decl != NULL && step_ok && (bound_ival_p || bound_recv != NULL)
+        && init_p && init_lo >= 0
+        && !midopt_iv_hazard_p (stmt, iv_decl, bound_decl, bound_recv)) {
+      /* recv must never be address-taken (an alias could shrink it unseen). */
+      int recv_escaped = 0;
+      if (bound_recv != NULL) {
+        struct midopt_fact *rf = midopt_env_find (env, bound_recv);
+        recv_escaped = rf != NULL && rf->addr_taken_p;
+      }
+      /* Store the IV fact under every key form N_ID lookups may resolve to. */
+      ivs.keys[ivs.nk++] = iv_decl;
+      if (iv_spec != NULL && iv_spec != iv_decl) ivs.keys[ivs.nk++] = iv_spec;
       if (bound_ival_p) {
-        f->ival_p = 1;
-        f->lo = init_lo;
-        f->hi = bound_hi - (strict ? 1 : 0);
+        ivs.ival_p = 1;
+        ivs.lo = init_lo;
+        ivs.hi = bound_hi - (strict ? 1 : 0);
       }
       if (allow_sym && !recv_escaped && init_lo == init_hi) {
-        f->sym_recv = bound_recv;
-        f->sym_lo = init_lo;
-        f->sym_minus = (int) bound_minus;
+        ivs.sym_recv = bound_recv;
+        ivs.sym_lo = init_lo;
+        ivs.sym_minus = (int) bound_minus;
+      }
+      have_iv = 1;
+      /* R-LICM: the loop bound is a direct `recv.Count()` whose receiver is
+         neither escaped nor mutated anywhere in the body/iter → the count is
+         loop-invariant.  Stamp the call so gen memoizes its pre-header value and
+         stops re-calling it every iteration.  This is STRICTER than the OOB proof
+         above (which tolerates growth): here any mutation, incl. Add, disqualifies. */
+      if (midopt_dry_depth == 0 && bound_call != NULL && bound_call->attr != NULL) {
+        if (bound_recv != NULL && !recv_escaped
+            && !midopt_recv_mutated_p (stmt, bound_recv)
+            && !midopt_recv_mutated_p (iter, bound_recv)) {
+          ((struct expr *) bound_call->attr)->hoist_call_p = 1;
+          if (midopt_verbose_p)
+            fprintf (stderr, "  [midopt] R-LICM hoist loop-invariant Count() bound\n");
+        }
       }
     }
-    /* R-LICM: the loop bound is a direct `recv.Count()` whose receiver is
-       neither escaped nor mutated anywhere in the body/iter → the count is
-       loop-invariant.  Stamp the call so gen memoizes its pre-header value and
-       stops re-calling it every iteration.  This is STRICTER than the OOB proof
-       above (which tolerates growth): here any mutation, incl. Add, disqualifies. */
-    if (bound_call != NULL && bound_call->attr != NULL) {
-      if (bound_recv != NULL && !recv_escaped
-          && !midopt_recv_mutated_p (stmt, bound_recv)
-          && !midopt_recv_mutated_p (iter, bound_recv)) {
+
+    /* C14: hoist loop-invariant pure libc bound (`strlen(s)`) even when we
+       have no integer interval for the IV (the call's value is unknown). */
+    if (midopt_dry_depth == 0 && bound_call != NULL && bound_call->attr != NULL
+        && bound_recv == NULL && midopt_libc_pure_p (midopt_call_name (bound_call))) {
+      node_t fn = NL_HEAD (bound_call->u.ops);
+      node_t ag = fn != NULL ? NL_NEXT (fn) : NULL;
+      node_t a0 = (ag != NULL && ag->code == N_LIST) ? NL_HEAD (ag->u.ops) : NULL;
+      node_t ad;
+      if (a0 != NULL && a0->code == N_ADDR) a0 = NL_HEAD (a0->u.ops);
+      ad = midopt_id_decl (a0);
+      if ((ad == NULL || (!midopt_recv_mutated_p (stmt, ad)
+                          && !midopt_recv_mutated_p (iter, ad)))) {
         ((struct expr *) bound_call->attr)->hoist_call_p = 1;
         if (midopt_verbose_p)
-          fprintf (stderr, "  [midopt] R-LICM hoist loop-invariant Count() bound\n");
+          fprintf (stderr, "  [midopt] C14 hoist loop-invariant libc call bound\n");
       }
     }
-  }
 
-  /* C14: hoist loop-invariant pure libc bound (`strlen(s)`) even when we
-     have no integer interval for the IV (the call's value is unknown). */
-  if (bound_call != NULL && bound_call->attr != NULL && bound_recv == NULL
-      && midopt_libc_pure_p (midopt_call_name (bound_call))) {
-    node_t fn = NL_HEAD (bound_call->u.ops);
-    node_t ag = fn != NULL ? NL_NEXT (fn) : NULL;
-    node_t a0 = (ag != NULL && ag->code == N_LIST) ? NL_HEAD (ag->u.ops) : NULL;
-    node_t ad;
-    if (a0 != NULL && a0->code == N_ADDR) a0 = NL_HEAD (a0->u.ops);
-    ad = midopt_id_decl (a0);
-    if ((ad == NULL || (!midopt_recv_mutated_p (stmt, ad)
-                        && !midopt_recv_mutated_p (iter, ad)))) {
-      ((struct expr *) bound_call->attr)->hoist_call_p = 1;
-      if (midopt_verbose_p)
-        fprintf (stderr, "  [midopt] C14 hoist loop-invariant libc call bound\n");
-    }
+    midopt_safety_loop (c2m_ctx, env, cond, stmt, iter, have_iv ? &ivs : NULL);
   }
-
-  if (stmt != NULL) midopt_safety_stmt (c2m_ctx, stmt, &body_env);
-  if (iter != NULL && iter->code != N_IGNORE)
-    midopt_safety_expr (c2m_ctx, iter, &body_env);
-
-  /* Loops invalidate intervals in the continuing env (existing rule), and
-     whatever the loop writes is unknown after it. */
-  {
-    int i;
-    for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
-  }
-  midopt_loop_havoc (env, stmt);
-  midopt_loop_havoc (env, iter);
-  midopt_loop_havoc (env, cond);
 }
 
 /* True when N is a non-decreasing step of IV (`i++`, `++i`, `i += k>=0`,
@@ -2539,7 +2714,7 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
   node_t list = NULL, last = NULL, s;
   int strict = 1, step_ok = 0, allow_sym = 0, bound_ival_p = 0, init_p = 0, hazard = 0;
   mir_llong init_lo = 0, init_hi = 0, bound_lo = 0, bound_hi = 0, bound_minus = 0;
-  struct midopt_env body_env;
+  struct midopt_iv_set ivs;
   struct midopt_fact *f, *bf;
 
   cond = NL_EL (n->u.ops, 1);
@@ -2609,13 +2784,7 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
     step_ok = midopt_nondec_step_p (env, stmt, iv_decl);
   }
 
-  if (cond != NULL && cond->code != N_IGNORE) midopt_safety_expr (c2m_ctx, cond, env);
-  midopt_env_copy (&body_env, env);
-  midopt_loop_havoc (&body_env, stmt);
-  midopt_loop_havoc (&body_env, cond);
-  /* The condition holds at the top of every iteration. */
-  if (cond != NULL && cond->code != N_IGNORE) midopt_refine_cond (&body_env, cond, 1);
-
+  memset (&ivs, 0, sizeof (ivs));
   if (iv_decl != NULL && step_ok && init_p && init_lo == init_hi
       && (bound_ival_p || allow_sym)) {
     if (list != NULL) {
@@ -2635,20 +2804,18 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
         struct midopt_fact *rf = midopt_env_find (env, bound_recv);
         recv_escaped = rf != NULL && rf->addr_taken_p;
       }
-      f = midopt_env_get (&body_env, iv_decl);
-      if (f != NULL) {
-        if (bound_ival_p) {
-          f->ival_p = 1;
-          f->lo = init_lo;
-          f->hi = bound_hi - (strict ? 1 : 0);
-        }
-        if (allow_sym && !recv_escaped) {
-          f->sym_recv = bound_recv;
-          f->sym_lo = init_lo;
-          f->sym_minus = (int) bound_minus;
-        }
+      ivs.keys[ivs.nk++] = iv_decl;
+      if (bound_ival_p) {
+        ivs.ival_p = 1;
+        ivs.lo = init_lo;
+        ivs.hi = bound_hi - (strict ? 1 : 0);
       }
-      if (bound_call != NULL && bound_recv != NULL && !recv_escaped
+      if (allow_sym && !recv_escaped) {
+        ivs.sym_recv = bound_recv;
+        ivs.sym_lo = init_lo;
+        ivs.sym_minus = (int) bound_minus;
+      }
+      if (midopt_dry_depth == 0 && bound_call != NULL && bound_recv != NULL && !recv_escaped
           && bound_call->attr != NULL) {
         int mut = 0;
         if (list != NULL) {
@@ -2669,13 +2836,7 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
     }
   }
 
-  if (stmt != NULL) midopt_safety_stmt (c2m_ctx, stmt, &body_env);
-  {
-    int i;
-    for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
-  }
-  midopt_loop_havoc (env, stmt);
-  midopt_loop_havoc (env, cond);
+  midopt_safety_loop (c2m_ctx, env, cond, stmt, NULL, ivs.nk > 0 ? &ivs : NULL);
 }
 
 /* Stamp elide_oob_p on collection accesses guarded by a proven IV bound:
@@ -2683,6 +2844,7 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
  *   xs.Get(i) / xs.GetMut(i) — N_CALL on a TM_CLASS value receiver
  * gen reads elide_oob_p on these nodes (N_CALL intercept / subscript flags). */
 static void midopt_check_class_iv (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
+  if (midopt_dry_depth > 0) return; /* facts not final: no stamps or reports */
   struct expr *e;
   node_t recv, idx, rdecl, idecl;
   struct midopt_fact *f;
@@ -3435,7 +3597,15 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
       midopt_switch_entry[MIDOPT_SWITCH_MAX - 1] = NULL; /* labels fall back to havoc */
       midopt_n_switch++;
     }
-    midopt_safety_stmt (c2m_ctx, body, env);
+    {
+      /* break in a switch leaves the switch; sw already covers its state */
+      struct midopt_jump_ctx jc;
+      memset (&jc, 0, sizeof (jc));
+      jc.switch_p = 1;
+      midopt_jump_push (&jc);
+      midopt_safety_stmt (c2m_ctx, body, env);
+      midopt_jump_pop ();
+    }
     midopt_n_switch--;
     midopt_env_join (env, env, sw);
     free (sw);
@@ -3470,7 +3640,11 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
     /* FALLTHROUGH */
   case N_DO: case N_FORIN: {
     /* Conservative: analyze body with what the loop writes unknown at
-       the top of each iteration and after the loop. */
+       the top of each iteration and after the loop.  Its break / continue
+       are its own (not collected: the havoc covers them). */
+    struct midopt_jump_ctx jc;
+    memset (&jc, 0, sizeof (jc));
+    midopt_jump_push (&jc);
     midopt_loop_havoc (env, n);
     if (midopt_node_has_ops (n->code)) {
       for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
@@ -3482,12 +3656,33 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
           midopt_safety_expr (c2m_ctx, c, env);
       }
     }
-    /* Kill all ival after loop (iteration unknown) */
-    {
-      int i;
-      for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
-    }
+    midopt_jump_pop ();
+    /* What the loop writes is unknown after it; the rest keeps its facts
+       (address-taken locals carry none, so a write through a pointer
+       cannot leave a stale one). */
     midopt_loop_havoc (env, n);
+    return;
+  }
+  case N_BREAK: case N_CONTINUE: {
+    /* Record the state where the jump lands (midopt_jump_ctx).  A continue
+       belongs to the innermost loop, a break to the innermost loop or
+       switch.  Beyond the stack's depth nothing is recorded: those loops
+       took the havoc path. */
+    int i;
+    for (i = (midopt_n_jump < MIDOPT_JUMP_MAX ? midopt_n_jump : MIDOPT_JUMP_MAX) - 1; i >= 0; i--) {
+      struct midopt_jump_ctx *j = midopt_jump_stack[i];
+      if (n->code == N_CONTINUE && j->switch_p) continue;
+      if (n->code == N_CONTINUE && j->cont != NULL) {
+        if (j->has_cont) midopt_env_join (j->cont, j->cont, env);
+        else midopt_env_copy (j->cont, env);
+        j->has_cont = 1;
+      } else if (n->code == N_BREAK && j->brk != NULL) {
+        if (j->has_brk) midopt_env_join (j->brk, j->brk, env);
+        else midopt_env_copy (j->brk, env);
+        j->has_brk = 1;
+      }
+      break;
+    }
     return;
   }
   case N_EXPR: case N_RETURN: {
@@ -3524,6 +3719,8 @@ static void midopt_safety_func (c2m_ctx_t c2m_ctx, node_t func_def) {
   midopt_scan_addr_taken (func_def);
   midopt_curr_body = FUNC_DEF_BLOCK (func_def);
   midopt_n_switch = 0;
+  midopt_n_jump = 0;
+  midopt_dry_depth = 0;
   if (midopt_dump_p) {
     nm = midopt_func_name (func_def);
     midopt_log ("safety #%d  %s  facts_elide=%d", midopt_n_safety_func,

@@ -276,6 +276,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt forgot every range at the end of any loop, and lost facts a
+  loop never disturbed.** A loop body now starts from a fixpoint of the
+  loop head (joining `continue` and the bottom of the body), and the exit
+  keeps whatever the loop doesn't write: `k = 0; while (...) g++;
+  a[k - 1]` is reported, and `buf = tmp` after `if (!tmp) break;` keeps
+  `buf` non-null. `cy-validate/diag/midopt-loops.c` (`run-diag.sh`).
 - **midopt removed null and bounds checks on paths it never looked at.**
   It walked a function in source order, so `case 2:` saw `case 1:`'s
   assignment, a goto label saw only the fall-through, and a `catch` saw

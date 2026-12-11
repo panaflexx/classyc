@@ -240,7 +240,27 @@ while (i < n) { …; i++; }                  /* if n’s interval is known */
 ```
 
 `do { } while` is explicitly out of scope (first iteration unguarded).
-`switch` is walked then **all intervals are killed**.
+
+**Control flow in the walk.** The walk is structured, not a CFG, so every
+statement entered from somewhere other than the statement before it gets
+its state explicitly:
+
+- `for` / `while`: the loop-head state is a fixpoint (`midopt_safety_loop`).
+  Walk an iteration with stamps and reports off (`midopt_dry_depth`), join
+  its end back into the head, repeat until the head stops changing (an
+  interval that moves is dropped, not grown). `continue` states join before
+  the step, `break` states into the exit; the exit is the head after the
+  condition, with the condition false. A loop inside a dry run, a body with a
+  `goto` or label, or a head that doesn't settle falls back to forgetting
+  whatever the loop writes (`midopt_loop_havoc`). Facts about anything the
+  loop does not write survive it.
+- `do` / for-in: forget what the loop writes, at the top and after.
+- `switch`: each `case` / `default` joins the entry state with what the body
+  writes forgotten; so does the exit.
+- A goto label forgets everything the function writes; a `catch` starts from
+  the `try`'s entry with what the body writes forgotten.
+- Integer and pointer locals whose address is taken carry no facts (a store
+  through any pointer may change them).
 
 R1’s `sym_recv` is class `Count()`. A C array’s declared length is used
 only through the constant/interval path in `midopt_check_ind_oob`, not as a
@@ -333,7 +353,7 @@ Other current holes (lattice already close):
 | `int n = 5; x / n` | Interval known; gen still emits div0 (no `const_p` on the `N_ID`) |
 | `i += 2` | Kills ival (`++` updates only when `lo == hi`) |
 | `if (!p) abort(); *p` | `abort` is not `return`; join → TOP |
-| `switch (x) { case 0: … }` | Intervals killed after the statement |
+| `switch (x) { case 0: … }` | Cases join the entry state; no per-case VRP (C9) |
 | `for (int *q = a; q < a + n; q++) *q` | Not an IV (`i` must be `N_ID` vs a bound) |
 | `static` unused helpers | C16 prunes user-level `static` **when methods were kept**; skipped on pure-C TUs |
 
