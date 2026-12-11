@@ -1438,6 +1438,21 @@ static void midopt_on_assign (c2m_ctx_t c2m_ctx, struct midopt_env *env, node_t 
   }
 }
 
+/* N is `((T *) 0)->f`, possibly `.g` or `[k]` further on: a member chain
+   whose base is a constant null pointer. */
+static int midopt_offsetof_p (node_t n) {
+  while (n != NULL && (n->code == N_FIELD || n->code == N_IND)) n = NL_HEAD (n->u.ops);
+  if (n == NULL || n->code != N_DEREF_FIELD) return 0;
+  n = NL_HEAD (n->u.ops);
+  while (n != NULL && n->code == N_CAST) {
+    struct expr *e = (struct expr *) n->attr;
+    if (e != NULL && e->const_p) return e->c.u_val == 0;
+    n = NL_EL (n->u.ops, 1);
+  }
+  if (n == NULL || n->attr == NULL) return 0;
+  return ((struct expr *) n->attr)->const_p && ((struct expr *) n->attr)->c.u_val == 0;
+}
+
 static void midopt_check_deref (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *env) {
   struct expr *e;
   node_t recv;
@@ -1741,6 +1756,10 @@ static void midopt_safety_expr (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
     /* &decl observed — monotone: an alias could shrink the collection later,
        unseen by the loop-body hazard scan.  Record on the decl's fact. */
     node_t d;
+    /* `&((T *) 0)->f` is offsetof: address arithmetic on a constant null
+       pointer, no access.  Walking it reported "definite null dereference"
+       for every offsetof (SQLite's SAVE_SZ, callFinaliser). */
+    if (midopt_offsetof_p (NL_HEAD (n->u.ops))) return;
     if (midopt_node_has_ops (n->code)) {
       for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
         midopt_safety_expr (c2m_ctx, c, env);
@@ -2130,6 +2149,80 @@ static int midopt_iv_hazard_p (node_t n, node_t iv_decl, node_t bound_decl, node
   return 0;
 }
 
+/* Forget what is known about every local a loop writes.  The facts a loop
+   body starts from hold on the first iteration only; on later ones, and
+   after the loop, a local the body or step assigns (`p = q`, `i += 3`,
+   `i++`, `&p` handed out) may hold anything.  Without this the body kept
+   the pre-loop facts on every iteration and the loop's exit kept them
+   too: `prev = NULL; for (...) { if (i) prev->next = x; prev = x; }` was a
+   "definite null dereference", `i = 0` stayed [0,0] so `a[i - 1]` was a
+   "definite out-of-bounds index" (SQLite), and a non-null fact from before
+   the loop removed a null check that fires on the second iteration. */
+static void midopt_kill_decl (struct midopt_env *env, node_t d, int keep_null_p) {
+  int i;
+  if (d == NULL) return;
+  for (i = 0; i < env->n; i++) {
+    struct midopt_fact *f = &env->f[i];
+    if (!midopt_same_decl (f->decl, d)) continue;
+    if (!keep_null_p) f->nullness = MN_TOP;
+    f->ival_p = 0;
+    f->sym_recv = NULL;
+    f->uniq_ptr_p = 0;
+    f->heap_len_p = 0;
+  }
+}
+
+/* The local a written lvalue is rooted at: `x`, `x.f`, `x[i]` (an array);
+   not `p->f` or `*p`, which write the pointee and leave p as it was. */
+static node_t midopt_written_root (node_t n) {
+  while (n != NULL) {
+    if (n->code == N_ID) return midopt_id_decl (n);
+    if (n->code == N_FIELD) { n = NL_HEAD (n->u.ops); continue; }
+    if (n->code == N_IND) {
+      node_t b = NL_HEAD (n->u.ops);
+      struct expr *be = b != NULL ? (struct expr *) b->attr : NULL;
+      if (be == NULL || be->type == NULL || be->type->mode != TM_ARR) return NULL;
+      n = b;
+      continue;
+    }
+    if (n->code == N_CAST) { n = NL_EL (n->u.ops, 1); continue; }
+    return NULL;
+  }
+  return NULL;
+}
+
+static void midopt_loop_havoc (struct midopt_env *env, node_t n) {
+  if (n == NULL) return;
+  switch (n->code) {
+  case N_ADD_ASSIGN: case N_SUB_ASSIGN:
+  case N_INC: case N_DEC: case N_POST_INC: case N_POST_DEC: {
+    /* `p++`, `p += k` on a pointer: arithmetic on a non-null pointer stays
+       non-null, so keep p's nullness (`while (*p) p++;` after a null
+       guard).  On an integer they are ordinary writes. */
+    node_t lhs = NL_HEAD (n->u.ops);
+    struct expr *le = lhs != NULL ? (struct expr *) lhs->attr : NULL;
+    int ptr_p = le != NULL && le->type != NULL && le->type->mode == TM_PTR;
+    midopt_kill_decl (env, midopt_written_root (lhs), ptr_p);
+    break;
+  }
+  case N_ASSIGN: case N_MUL_ASSIGN:
+  case N_DIV_ASSIGN: case N_MOD_ASSIGN: case N_LSH_ASSIGN: case N_RSH_ASSIGN:
+  case N_AND_ASSIGN: case N_OR_ASSIGN: case N_XOR_ASSIGN:
+  case N_ADDR: case N_MOVE:
+    midopt_kill_decl (env, midopt_written_root (NL_HEAD (n->u.ops)), FALSE);
+    break;
+  case N_SPEC_DECL:
+    /* A declaration in the body is re-run each iteration; its own walk
+       sets its facts. */
+    midopt_kill_decl (env, n, FALSE);
+    break;
+  default:
+    break;
+  }
+  if (!midopt_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) midopt_loop_havoc (env, c);
+}
+
 /* Recognize the counted-loop shape and run the body with the IV fact.
  * Returns 1 when handled (always — caller continues with the post-loop kill).
  *
@@ -2268,6 +2361,11 @@ static void midopt_safety_for (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *e
     midopt_safety_expr (c2m_ctx, cond, env);
 
   midopt_env_copy (&body_env, env);
+  midopt_loop_havoc (&body_env, stmt);
+  midopt_loop_havoc (&body_env, iter);
+  midopt_loop_havoc (&body_env, cond);
+  /* The condition holds at the top of every iteration. */
+  if (cond != NULL && cond->code != N_IGNORE) midopt_refine_cond (&body_env, cond, 1);
 
   if (iv_decl != NULL && step_ok && (bound_ival_p || bound_recv != NULL)
       && init_p && init_lo >= 0
@@ -2335,11 +2433,15 @@ static void midopt_safety_for (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *e
   if (iter != NULL && iter->code != N_IGNORE)
     midopt_safety_expr (c2m_ctx, iter, &body_env);
 
-  /* Loops invalidate intervals in the continuing env (existing rule). */
+  /* Loops invalidate intervals in the continuing env (existing rule), and
+     whatever the loop writes is unknown after it. */
   {
     int i;
     for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
   }
+  midopt_loop_havoc (env, stmt);
+  midopt_loop_havoc (env, iter);
+  midopt_loop_havoc (env, cond);
 }
 
 /* True when N is a non-decreasing step of IV (`i++`, `++i`, `i += k>=0`,
@@ -2456,6 +2558,10 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
 
   if (cond != NULL && cond->code != N_IGNORE) midopt_safety_expr (c2m_ctx, cond, env);
   midopt_env_copy (&body_env, env);
+  midopt_loop_havoc (&body_env, stmt);
+  midopt_loop_havoc (&body_env, cond);
+  /* The condition holds at the top of every iteration. */
+  if (cond != NULL && cond->code != N_IGNORE) midopt_refine_cond (&body_env, cond, 1);
 
   if (iv_decl != NULL && step_ok && init_p && init_lo == init_hi
       && (bound_ival_p || allow_sym)) {
@@ -2515,6 +2621,8 @@ static void midopt_safety_while (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env 
     int i;
     for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
   }
+  midopt_loop_havoc (env, stmt);
+  midopt_loop_havoc (env, cond);
 }
 
 /* Stamp elide_oob_p on collection accesses guarded by a proven IV bound:
@@ -3237,7 +3345,9 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
     /* FALLTHROUGH */
   case N_DO: case N_FORIN: case N_SWITCH: {
     /* Conservative: analyze body with TOP-killed increments unknown.
-       Still check expressions inside for definite const issues. */
+       Still check expressions inside for definite const issues.  A loop
+       (not a switch) starts each iteration with what it writes unknown. */
+    if (n->code != N_SWITCH) midopt_loop_havoc (env, n);
     if (midopt_node_has_ops (n->code)) {
       for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
         if (c->code == N_BLOCK || c->code == N_IF || c->code == N_WHILE || c->code == N_DO
@@ -3253,6 +3363,7 @@ static void midopt_safety_stmt (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
       int i;
       for (i = 0; i < env->n; i++) env->f[i].ival_p = 0;
     }
+    if (n->code != N_SWITCH) midopt_loop_havoc (env, n);
     return;
   }
   case N_EXPR: case N_RETURN: {

@@ -276,6 +276,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt kept pre-loop facts through a loop, and removed a null check
+  it shouldn't have.** `p = &n; for (...) { p->v; p = NULL; }` segfaulted on
+  the second iteration instead of throwing. The same stale facts gave
+  false "definite" null and out-of-bounds diagnostics
+  (`prev->next` in a list-linking loop, `a[i - 1]`), and `offsetof`'s
+  `&((T *) 0)->f` was a "definite null dereference". `val-082-loop-facts.cy`.
 - **Plain C drew hundreds of false "use of uninitialized value" warnings.**
   A loop's back edge met as uninitialized on the first pass, so a local
   assigned before a loop was "possibly uninitialized" inside it. `f (&p)`
