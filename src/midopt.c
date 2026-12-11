@@ -2072,17 +2072,41 @@ static void midopt_safety_expr (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
       midopt_safety_expr (c2m_ctx, fexpr, env);
       return;
     }
-    midopt_safety_expr (c2m_ctx, texpr, env);
-    midopt_safety_expr (c2m_ctx, fexpr, env);
+    {
+      /* Only one arm runs: each from the condition's outcome, then join.
+         Walking both in one env made `x < y ? x++ : y++` count both
+         increments (gcc 20000715-1). */
+      struct midopt_env *te = (struct midopt_env *) malloc (sizeof (struct midopt_env));
+      if (te == NULL) return;
+      midopt_env_copy (te, env);
+      midopt_refine_cond (te, cond, 1);
+      midopt_safety_expr (c2m_ctx, texpr, te);
+      midopt_refine_cond (env, cond, 0);
+      midopt_safety_expr (c2m_ctx, fexpr, env);
+      midopt_env_join (env, te, env);
+      free (te);
+    }
     return;
   }
+  case N_STMTEXPR:
+    /* `({ ... })` holds statements: if-joins, loops, labels.  The default
+       walk treated them as one straight-line expression. */
+    midopt_safety_stmt (c2m_ctx, NL_HEAD (n->u.ops), env);
+    return;
   case N_COALESCE: {
     node_t a = NL_HEAD (n->u.ops);
     node_t b = a != NULL ? NL_NEXT (a) : NULL;
 
     midopt_safety_expr (c2m_ctx, a, env);
-    if (midopt_cond_known (a) != 1 || !c11_dead_skippable_p (b))
+    if (midopt_cond_known (a) != 1 || !c11_dead_skippable_p (b)) {
+      /* b runs only when a is null: join with the path that skips it */
+      struct midopt_env *skip = (struct midopt_env *) malloc (sizeof (struct midopt_env));
+      if (skip == NULL) return;
+      midopt_env_copy (skip, env);
       midopt_safety_expr (c2m_ctx, b, env);
+      midopt_env_join (env, skip, env);
+      free (skip);
+    }
     return;
   }
   default:

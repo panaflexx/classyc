@@ -276,6 +276,13 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt walked both arms of `?:`, all of `??`, and a statement
+  expression as straight-line code.** `x < y ? x++ : y++` counted both
+  increments, `p ?? (k = 0, q)` always set `k`, and an `if` inside
+  `({ ... })` always ran; each claimed a value the variable didn't have
+  and dropped a bounds check. The arms of `?:` now each start from their
+  side of the condition (so `q?.x` on a null `q` is no longer a "definite
+  null dereference"). `val-085-midopt-arms.cy`.
 - **midopt bounded `j` by the smallest `i` under `i > j`.** The true side of
   `i > j` (or `j < i`) proves only `j <= max(i) - 1`; with `i` in [0,3]
   midopt claimed `j <= -1`, so `100 / (j - 1)` lost its division check and
