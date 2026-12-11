@@ -1007,6 +1007,8 @@ static int midopt_ival_fits_type (struct type *t, mir_llong lo, mir_llong hi) {
   else return 0;
   switch (bt) {
   case TP_BOOL: return lo >= 0 && hi <= 1;
+  case TP_CHAR:
+    return signed_integer_type_p (t) ? lo >= -128 && hi <= 127 : lo >= 0 && hi <= 255;
   case TP_SCHAR: return lo >= -128 && hi <= 127;
   case TP_UCHAR: return lo >= 0 && hi <= 255;
   case TP_SHORT: return lo >= -32768 && hi <= 32767;
@@ -1535,7 +1537,11 @@ static void midopt_on_assign (c2m_ctx_t c2m_ctx, struct midopt_env *env, node_t 
     struct midopt_fact *f = midopt_env_find (env, decl);
     if (f != NULL) f->nullness = MN_TOP;
   }
-  if (midopt_expr_ival (env, rhs, &lo, &hi))
+  /* The value converts to the target's type: `int i = 0xf0000000` is
+     negative, `unsigned char c = 300` is 44.  Keep a range only when it
+     fits; otherwise the converted value is not the range's. */
+  if (midopt_expr_ival (env, rhs, &lo, &hi) && lhs->attr != NULL
+      && midopt_ival_fits_type (((struct expr *) lhs->attr)->type, lo, hi))
     midopt_set_ival (env, decl, lo, hi);
   else
     midopt_kill_ival (env, decl);
@@ -3581,8 +3587,9 @@ static void midopt_safety_decl (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
     if (f != NULL) {
       nn = midopt_expr_nullness (env, initializer);
       if (nn != MN_TOP) f->nullness = nn;
-      if (midopt_expr_ival (env, initializer, &lo, &hi)) {
-        f->ival_p = 1;
+      if (midopt_expr_ival (env, initializer, &lo, &hi) && n->attr != NULL
+          && midopt_ival_fits_type (((decl_t) n->attr)->decl_spec.type, lo, hi)) {
+        f->ival_p = 1; /* only a range that survives the conversion (on_assign) */
         f->lo = lo;
         f->hi = hi;
       }

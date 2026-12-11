@@ -276,6 +276,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **midopt kept a range through a conversion that changes it.** `signed
+  char c = 200` holds -56 and `unsigned char u = 260` holds 4, but midopt
+  kept [200,200] and [260,260] and dropped the bounds checks those proved.
+  A range now survives an assignment or initializer only when it fits the
+  variable's type. `val-087-midopt-convert.cy`.
 - **midopt kept facts about globals, statics and volatiles.** `idx = 0;
   bump (); arr[idx]` kept `idx == 0` after `bump` set it to 100, and a
   volatile read after `setjmp` returned again kept its value from before
