@@ -276,6 +276,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A `volatile` local lost its value across a plain C `longjmp`.**
+  `volatile int v = 0; if (setjmp (j) == 0) { v = 5; longjmp (j, 1); }`
+  left `v` at 0: the variable was a MIR register, and the longjmp put it
+  back to its value at the setjmp. A `volatile` scalar now always gets a
+  stack slot. Functions with a `try` already did this for every scalar.
+  `val-078-setjmp-volatile.cy`.
 - **Threaded programs crashed under `-ei` and `-el`.** The interpreter
   shared its call buffers across threads and built a function's code on
   first call without a lock. Lazy generation ran the one code generator

@@ -9973,8 +9973,12 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
              register-homed variable modified in the try body and read in a
              catch handler would see a stale/garbage value.  Memory-backed
              locals hold their last store and behave intuitively.  Only decls
-             already registered here get a frame offset, so this is safe. */
-          if (!(c2m_options->exceptions_p && curr_func_has_try)) {
+             already registered here get a frame offset, so this is safe.
+             A `volatile` scalar always lives in memory: C requires it to keep
+             its last stored value after a plain C longjmp back into the
+             function, and another thread or a signal handler may write it. */
+          if (!(c2m_options->exceptions_p && curr_func_has_try)
+              && !type->type_qual.volatile_p) {
             decl->reg_p = TRUE;
             continue;
           }
