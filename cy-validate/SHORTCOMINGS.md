@@ -276,6 +276,12 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Plain C drew hundreds of false "use of uninitialized value" warnings.**
+  A loop's back edge met as uninitialized on the first pass, so a local
+  assigned before a loop was "possibly uninitialized" inside it. `f (&p)`
+  counted as reading `p`, and so did `sizeof (*p)`. SQLite drew 1,325, now
+  8 (real path-correlated maybes). `cy-validate/diag/da-uninit.c`
+  (`run-diag.sh`).
 - **A local accessed through a pointer of another type aborted the
   aarch64 back end, and `-O3` miscompiled a local whose address escaped.**
   `uint32_t *ix = (uint32_t *) &x;` on a float `x` made the generator put

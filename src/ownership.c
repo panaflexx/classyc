@@ -692,7 +692,11 @@ typedef enum {
 typedef enum {
   DA_UNINIT = 0,   /* no write on any path reaching this point */
   DA_INIT,         /* definitely written on every path */
-  DA_MAYBE         /* written on some paths, not others (join) */
+  DA_MAYBE,        /* written on some paths, not others (join) */
+  DA_UNREACHED     /* fixpoint top: no path computed yet (a loop's back edge
+                      on the first pass).  Without it the back edge met as
+                      UNINIT and every local read in a loop was "possible
+                      use of uninitialized value" (1,251 of them in SQLite). */
 } da_state_t;
 
 static const char *owstate_name (owstate_t s) {
@@ -740,6 +744,8 @@ static owstate_t state_meet (owstate_t a, owstate_t b) {
 }
 
 static da_state_t da_meet (da_state_t a, da_state_t b) {
+  if (a == DA_UNREACHED) return b;
+  if (b == DA_UNREACHED) return a;
   if (a == b) return a;
   return DA_MAYBE;   /* INIT ⊓ UNINIT = MAYBE */
 }
@@ -2278,6 +2284,24 @@ static void analyze (flowctx_t *ctx, node_t n) {
     /* A lambda's body is its own function (analyzed as such): its `return`
        is not this function's. */
     return;
+  case N_SIZEOF: case N_EXPR_SIZEOF: case N_ALIGNOF:
+    /* Not evaluated: `sizeof (*p)` before `p = malloc (...)` reads nothing
+       (SQLite's KeyInfo and Bitvec allocations). */
+    return;
+  case N_ADDR: {
+    /* `&x` hands out x's address, usually for a callee to fill in
+       (`rc = sqlite3PagerGet (pPager, pgno, &pPg);`).  Whatever writes
+       through it is out of sight, so x counts as initialized from here on,
+       as gcc's -Wuninitialized treats an address-taken variable.  Only a
+       bare `&x`: `&p->f` reads p. */
+    node_t op = NL_HEAD (n->u.ops);
+    if (op != NULL && op->code == N_ID) {
+      int idx = cand_lookup (ctx, id_resolves_to_decl (op));
+      if (idx >= 0) VARR_ADDR (candidate_t, ctx->cands)[idx].da_state = DA_INIT;
+    }
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) analyze (ctx, c);
+    return;
+  }
   case N_SPEC_DECL: {
     /* Ownership candidates become Owned at the declaration if they have a
        real initializer (or are managed/auto-defer acquires).  Definite
@@ -3106,6 +3130,8 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
     bbs[i].state_out = (owstate_t *) calloc (ncands, sizeof (owstate_t));
     bbs[i].da_state_in  = (da_state_t *) calloc (ncands, sizeof (da_state_t));
     bbs[i].da_state_out = (da_state_t *) calloc (ncands, sizeof (da_state_t));
+    for (size_t k = 0; k < ncands; k++)
+      bbs[i].da_state_in[k] = bbs[i].da_state_out[k] = DA_UNREACHED;
   }
 
   ctx->quiet_p = 1;
@@ -3154,7 +3180,7 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
           if (entry_p)
             da_in_buf[k] = ca[k].da_state;   /* already set correctly at candidate creation */
           else
-            da_in_buf[k] = DA_UNINIT;
+            da_in_buf[k] = DA_UNREACHED;
         }
       }
       size_t npreds = VARR_LENGTH (int, bb->preds);
@@ -3253,10 +3279,19 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
         prev_buf = heap_prev;
       }
       memcpy (prev_buf, bb->state_out, ncands * sizeof (owstate_t));
+      da_state_t prev_da[64];
+      da_state_t *prev_da_buf = ncands > 64 ? (da_state_t *) calloc (ncands, sizeof (da_state_t))
+                                            : prev_da;
+      memcpy (prev_da_buf, bb->da_state_out, ncands * sizeof (da_state_t));
       cfg_apply_block (ctx, bb);
       int out_diff = 0;
       for (size_t k = 0; k < ncands; k++)
         if (prev_buf[k] != bb->state_out[k]) { out_diff = 1; break; }
+      /* DA converges on its own lattice: an ownership-quiet pass may still
+         be lowering a DA state. */
+      for (size_t k = 0; k < ncands && !out_diff; k++)
+        if (prev_da_buf[k] != bb->da_state_out[k]) out_diff = 1;
+      if (prev_da_buf != prev_da) free (prev_da_buf);
       if (out_diff) changed = 1;
       if (heap_prev != NULL) free (heap_prev);
     }

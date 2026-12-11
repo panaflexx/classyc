@@ -22,6 +22,21 @@ sh cy-validate/run-validate.sh
 Each file prints `PASS`/`FAIL` lines and exits with the number of failed
 assertions (0 == all passed). The runner prints a per-file summary.
 
+## Diagnostics
+
+`diag/` holds files that are compiled, not run, to check the compiler's
+warnings line by line. Every line that should draw a warning or error carries a
+`/* WARN */` comment; a diagnostic on any other line is a false positive and
+fails the file, as does a marked line without one:
+
+```sh
+sh cy-validate/run-diag.sh
+```
+
+midopt's safety diagnostics (null dereference, out-of-bounds index) can also be
+checked by a run test: under `/* REQUIRES: -fsafety-errors */` a false one is a
+compile error (`val-082-loop-facts.cy`).
+
 ## Files
 
 | File | Focus |

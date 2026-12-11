@@ -888,7 +888,8 @@ Behavior claimed here is supposed to stay true in
 sh cy-validate/run-validate.sh
 ```
 
-Regressions: `sh bugs/run-bugs.sh`. Rough edges:
+Regressions: `sh bugs/run-bugs.sh`. Warnings, line by line:
+`sh cy-validate/run-diag.sh`. Rough edges:
 [`cy-validate/SHORTCOMINGS.md`](cy-validate/SHORTCOMINGS.md).
 
 Deeper notes, all under [`DOC/`](DOC/):
