@@ -276,6 +276,10 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **A trailing array bounded by a `short` or `char` count failed to
+  load: "wrong type for var D_5: got 'i16'".** The bounds check loaded
+  the count into a 16-bit temp, which came out named as a long double
+  register. SQLite's structs have this shape. `val-079-narrow-fam-bound.cy`.
 - **A local accessed through a pointer of another type aborted the
   aarch64 back end, and `-O3` miscompiled a local whose address escaped.**
   `uint32_t *ix = (uint32_t *) &x;` on a float `x` made the generator put

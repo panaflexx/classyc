@@ -3079,7 +3079,11 @@ static node_t peel_signed_index_const (node_t idx, mir_llong *delta) {
 static op_t gen_load_member_i64 (c2m_ctx_t c2m_ctx, op_t base_ptr, decl_t member) {
   MIR_context_t ctx = c2m_ctx->ctx;
   MIR_type_t mt = get_mir_type (c2m_ctx, member->decl_spec.type);
-  op_t tmp = get_new_temp (c2m_ctx, mt);
+  /* A temp is 32 or 64 bits wide; a narrower length field (a short or char
+     count, as in SQLite's structs) is loaded from its own memory type, which
+     MIR widens, into a promoted temp.  get_new_temp (I16) made a register
+     named as a long double ("wrong type for var D_633: got 'i16'"). */
+  op_t tmp = get_new_temp (c2m_ctx, promote_mir_int_type (mt));
   MIR_op_t mem
     = MIR_new_mem_op (ctx, mt, (MIR_disp_t) member->offset, base_ptr.mir_op.u.reg, 0, 1);
   emit2 (c2m_ctx, MIR_MOV, tmp.mir_op, mem);
