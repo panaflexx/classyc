@@ -276,6 +276,11 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Under `-ei` an exception rethrown from an unmatched inner `catch` was
+  never caught.** The interpreter kept one resume point per function for
+  `setjmp`, so with a `try` nested in a `try` a longjmp to the outer
+  buffer resumed at the inner one. val-010 and val-062 failed under `-ei`.
+  Fixed in `ext/mir`. `val-078-setjmp-volatile.cy`, `sketch/ei-exc/`.
 - **A `volatile` local lost its value across a plain C `longjmp`.**
   `volatile int v = 0; if (setjmp (j) == 0) { v = 5; longjmp (j, 1); }`
   left `v` at 0: the variable was a MIR register, and the longjmp put it
