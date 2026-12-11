@@ -3288,9 +3288,11 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
       for (size_t k = 0; k < ncands; k++)
         if (prev_buf[k] != bb->state_out[k]) { out_diff = 1; break; }
       /* DA converges on its own lattice: an ownership-quiet pass may still
-         be lowering a DA state. */
-      for (size_t k = 0; k < ncands && !out_diff; k++)
-        if (prev_da_buf[k] != bb->da_state_out[k]) out_diff = 1;
+         be lowering a DA state.  DA only feeds diagnostics, so the silent
+         inference passes (several per function) don't wait for it. */
+      if (!ownership_silent_pass_p)
+        for (size_t k = 0; k < ncands && !out_diff; k++)
+          if (prev_da_buf[k] != bb->da_state_out[k]) out_diff = 1;
       if (prev_da_buf != prev_da) free (prev_da_buf);
       if (out_diff) changed = 1;
       if (heap_prev != NULL) free (heap_prev);
