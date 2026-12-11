@@ -276,6 +276,13 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
+- **Threaded programs crashed under `-ei` and `-el`.** The interpreter
+  shared its call buffers across threads and built a function's code on
+  first call without a lock. Lazy generation ran the one code generator
+  on any thread. On Linux/aarch64, writing code took execute permission
+  off the page that other threads were running. All three are fixed in
+  `ext/mir`. `sketch/ei-threads/stress.sh` (val-076, val-054 and val-055
+  plus a plain C repro, in both modes).
 - **JIT code and the runtime used different allocators when `malloc`
   was replaced.** The JIT's import resolver took `malloc`/`free` straight
   from a dlopen'd libc, while the runtime compiled into classyc used
