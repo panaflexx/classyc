@@ -276,10 +276,6 @@ Each item below used to be broken; it isn't anymore. One line + the
 regression test that proves it — see git history / `src/classyc.c` if you
 need the "why."
 
-- **A trailing array bounded by a `short` or `char` count failed to
-  load: "wrong type for var D_5: got 'i16'".** The bounds check loaded
-  the count into a 16-bit temp, which came out named as a long double
-  register. SQLite's structs have this shape. `val-079-narrow-fam-bound.cy`.
 - **A local accessed through a pointer of another type aborted the
   aarch64 back end, and `-O3` miscompiled a local whose address escaped.**
   `uint32_t *ix = (uint32_t *) &x;` on a float `x` made the generator put
@@ -287,6 +283,17 @@ need the "why."
   escaping local was kept in a register, and oggenc wrote a wrong
   stream serial. Fixed in `ext/mir`. `val-081-type-pun-local.cy`;
   oggenc's output is byte-identical to gcc's at `-O0` through `-O3`.
+- **Plain C `clear (p); free (p);` and `memset (p, 0, n); free (p);`
+  were "double-free risk" errors.** `memset`, `memcpy`, `strcpy` and the
+  like weren't known to keep no reference to their pointer. A function
+  whose only use of a parameter sat under `if (p)` wasn't summarized as
+  borrowing it. A call through a prototype declared before the
+  definition found no summary at all. libvorbis and libogg (oggenc) hit
+  all three. `val-080-c-free-patterns.cy`.
+- **A trailing array bounded by a `short` or `char` count failed to
+  load: "wrong type for var D_5: got 'i16'".** The bounds check loaded
+  the count into a 16-bit temp, which came out named as a long double
+  register. SQLite's structs have this shape. `val-079-narrow-fam-bound.cy`.
 - **Under `-ei` an exception rethrown from an unmatched inner `catch` was
   never caught.** The interpreter kept one resume point per function for
   `setjmp`, so with a `try` nested in a `try` a longjmp to the outer

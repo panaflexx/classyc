@@ -318,6 +318,19 @@ static int is_non_retaining_consumer (const char *fn) {
   /* Memory inspection (read-only on these args). */
   if (strcmp (fn, "memcmp")     == 0) return 1;
   if (strcmp (fn, "memchr")     == 0) return 1;
+  /* Fill / copy into a buffer: they write through the pointer but keep no
+     reference to it.  Without these, C's `memset (p, 0, sizeof *p); free (p);`
+     (libvorbis, SQLite) was reported as a double free. */
+  if (strcmp (fn, "memset")     == 0) return 1;
+  if (strcmp (fn, "memcpy")     == 0) return 1;
+  if (strcmp (fn, "memmove")    == 0) return 1;
+  if (strcmp (fn, "bzero")      == 0) return 1;
+  if (strcmp (fn, "explicit_bzero") == 0) return 1;
+  if (strcmp (fn, "strcpy")     == 0) return 1;
+  if (strcmp (fn, "strncpy")    == 0) return 1;
+  if (strcmp (fn, "strcat")     == 0) return 1;
+  if (strcmp (fn, "strncat")    == 0) return 1;
+  if (strcmp (fn, "qsort")      == 0) return 1;
   /* Buffered I/O reads — they write into the user's buffer but don't
      retain a pointer to it after returning. */
   if (strcmp (fn, "fread")      == 0) return 1;
@@ -1348,6 +1361,52 @@ static int ow_inference_p = 0;             /* 1 = silent inference (track + enqu
 static int ow_last_install_changed_p = 0;  /* summary changed during curr analysis */
 static int ow_last_trivial_p = 0;          /* curr analysis took the trivial exit */
 
+/* Function name -> its N_FUNC_DEF.  A call resolves to the first declaration
+   the check pass saw, which is the prototype when there is one, but
+   summaries belong to the definition: without this, `clear (p); free (p);`
+   with clear prototyped earlier (libogg) found no summary, treated `p` as
+   handed off, and reported the free as a double-free risk.  Filled before
+   inference so a call reaching a definition further down still finds it. */
+typedef struct ow_fname {
+  const char *name;
+  node_t def;
+} ow_fname_t;
+DEF_HTAB (ow_fname_t);
+static HTAB (ow_fname_t) *ow_fname_tab = NULL;
+
+static htab_hash_t ow_fname_hash (ow_fname_t e, void *arg MIR_UNUSED) {
+  return (htab_hash_t) mir_hash (e.name, strlen (e.name), 0x52);
+}
+static int ow_fname_eq (ow_fname_t e1, ow_fname_t e2, void *arg MIR_UNUSED) {
+  return strcmp (e1.name, e2.name) == 0;
+}
+
+/* The N_ID naming a N_FUNC_DEF or a N_SPEC_DECL: op 1 is the declarator. */
+static const char *ow_decl_name (node_t n) {
+  node_t declarator, id;
+
+  if (n == NULL || (n->code != N_FUNC_DEF && n->code != N_SPEC_DECL)) return NULL;
+  declarator = NL_EL (n->u.ops, 1);
+  if (declarator == NULL || declarator->code != N_DECL) return NULL;
+  id = NL_HEAD (declarator->u.ops);
+  return id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+}
+
+static void ow_collect_func_defs (node_t n) {
+  if (n == NULL) return;
+  if (n->code == N_FUNC_DEF) {
+    ow_fname_t el, key;
+    if ((key.name = ow_decl_name (n)) != NULL
+        && !HTAB_DO (ow_fname_t, ow_fname_tab, key, HTAB_FIND, el)) {
+      key.def = n;
+      HTAB_DO (ow_fname_t, ow_fname_tab, key, HTAB_INSERT, el);
+    }
+    return; /* no function definitions nested in a body */
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) ow_collect_func_defs (c);
+}
+
 static htab_hash_t ow_fidx_hash (ow_fidx_t e, void *arg MIR_UNUSED) {
   return (htab_hash_t) mir_hash_finish (mir_hash_step (mir_hash_init (0x51), (uint64_t) e.def));
 }
@@ -1608,6 +1667,15 @@ static param_attr_t classify_param_attr (node_t param) {
   return PA_DEFAULT;
 }
 
+/* TRUE when some parameter of a prototype carries ((borrows)) / ((releases)). */
+static int decl_has_param_attrs_p (node_t decl) {
+  for (size_t i = 0;; i++) {
+    node_t p = param_at_pos (decl, i);
+    if (p == NULL) return FALSE;
+    if (classify_param_attr (p) != PA_DEFAULT) return TRUE;
+  }
+}
+
 /* Resolve a call's callee N_ID to its declaring N_FUNC_DEF or N_SPEC_DECL
  * prototype.  Returns NULL for indirect calls (function-pointer expressions)
  * and for anything we can't statically resolve. */
@@ -1615,7 +1683,16 @@ static node_t callee_def_of (node_t callee) {
   node_t def = callee_def_node (callee);
   if (def == NULL) return NULL;
   if (def->code == N_FUNC_DEF) return def;
-  if (def->code == N_SPEC_DECL) return def;
+  if (def->code == N_SPEC_DECL) {
+    ow_fname_t el, key;
+    /* A prototype: use the definition, which owns the summary -- unless the
+       prototype's own parameters carry explicit attributes, which win. */
+    if (ow_fname_tab != NULL && (key.name = ow_decl_name (def)) != NULL
+        && HTAB_DO (ow_fname_t, ow_fname_tab, key, HTAB_FIND, el)
+        && !decl_has_param_attrs_p (def))
+      return el.def;
+    return def;
+  }
   return NULL;
 }
 
@@ -3452,9 +3529,15 @@ static void cfg_emit_diagnostics (flowctx_t *ctx, cfg_t *cfg) {
         param_attr_t inferred = PA_DEFAULT;
         if (c->state == OS_RELEASED && !c->escapes_p) {
           inferred = PA_RELEASES;
-        } else if (c->state == OS_OWNED && !c->escapes_p) {
+        } else if ((c->state == OS_OWNED
+                    || (c->state == OS_MAYBE_OWNED && !c->released_p))
+                   && !c->escapes_p) {
           /* Param wasn't released, never escaped, never had its state
-             clobbered — the function read it (possibly) and that's it. */
+             clobbered — the function read it (possibly) and that's it.
+             MaybeOwned without a release on any path comes only from a
+             null-guard (`if (os) { ... }`): still a borrow.  Without this,
+             C's `clear (p); free (p);` (libogg's ogg_stream_destroy) was a
+             "double-free risk" error. */
           inferred = PA_BORROWS;
         }
         if (c->param_pos < param_count) attrs[c->param_pos] = inferred;
@@ -4226,13 +4309,16 @@ static int ownership_run (c2m_ctx_t c2m_ctx, node_t module) {
     VARR_CREATE (ow_funcinfo_t, ow_funcs, alloc, 128);
     VARR_CREATE (int, ow_worklist, alloc, 64);
     HTAB_CREATE (ow_fidx_t, ow_fidx_tab, alloc, 512, ow_fidx_hash, ow_fidx_eq, NULL);
+    HTAB_CREATE (ow_fname_t, ow_fname_tab, alloc, 512, ow_fname_hash, ow_fname_eq, NULL);
   } else {
     for (size_t i = 0; i < VARR_LENGTH (ow_funcinfo_t, ow_funcs); i++)
       VARR_DESTROY (int, VARR_ADDR (ow_funcinfo_t, ow_funcs)[i].dependents);
     VARR_TRUNC (ow_funcinfo_t, ow_funcs, 0);
     VARR_TRUNC (int, ow_worklist, 0);
     HTAB_CLEAR (ow_fidx_t, ow_fidx_tab);
+    HTAB_CLEAR (ow_fname_t, ow_fname_tab);
   }
+  ow_collect_func_defs (module);
 
   /* ---- Inference (silent): one full walk + call-graph worklist drain ---- */
   ownership_silent_pass_p = 1;
