@@ -32,9 +32,9 @@ int main() {
     defer delete parts;
     printf("%d parts, joined: %s\n", parts.Count(), parts.join(" | "));
 
-    /* equality: equals() compares contents; == on Strings compares pointers */
+    /* == / != compare text, the same rule as equals() */
     String x = "abc";
     String y = (String) "ab" + "c";
-    printf("equals %d, == %d, strcmp %d\n", x.equals(y), x == y, strcmp(x, y));
+    printf("equals %d, == %d, != %d, strcmp %d\n", x.equals(y), x == y, x != y, strcmp(x, y));
     return 0;
 }

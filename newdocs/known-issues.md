@@ -19,7 +19,6 @@ None open in [`bugs/`](../bugs/). Known gaps:
 - `"literal" + int` is pointer arithmetic. It is an error where the result
   becomes a String, but silent where it is a `char *` (e.g. a `printf`
   argument), even past the end of the literal ([03](03-strings.md)).
-- `==` on Strings compares pointers, while collections compare content.
 - `if (s.find(x))` reads backwards.
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).

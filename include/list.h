@@ -67,10 +67,10 @@
 #include <string.h>
 
 /* Content-aware element equality (mirrors Map MAP_EQ):
- *   String  → strcmp (C# string / content equality)
+ *   String  → strcmp (same text rule as the language `==`)
  *   else    → memcmp of the raw T bits (scalars, pointers, by-value types)
- * Using bare `==` on String compares pointers and makes Contains/IndexOf of
- * string *literals* silently fail ("AURORA" vs heap copy of "AURORA"). */
+ * The helpers take void * of one signature for every T, so they strcmp
+ * the bytes themselves instead of using the `==` operator. */
 static inline int list_eq_bytes(const void* a, const void* b, size_t n) {
     return memcmp(a, b, n) == 0;
 }

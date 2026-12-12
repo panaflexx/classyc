@@ -7320,6 +7320,32 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     struct type *type1 = ((struct expr *) NL_HEAD (r->u.ops)->attr)->type;
     struct type *type2 = ((struct expr *) NL_EL (r->u.ops, 1)->attr)->type;
     struct type type_s, ptr_type_s = get_ptr_int_type (FALSE);
+    /* String == String and String == "literal": character equality, the same
+       rule as equals() (a null String counts as "").  Null tests and char *
+       comparisons are not this case; they fall through to pointer identity.
+       < <= > >= on Strings stay pointer compares. */
+    if ((r->code == N_EQ || r->code == N_NE)
+        && string_content_cmp_p (NL_HEAD (r->u.ops), NL_EL (r->u.ops, 1), type1, type2)) {
+      MIR_op_t args[2];
+      op_t eq;
+
+      op1 = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_HEAD (r->u.ops)), MIR_T_I64);
+      op2 = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_EL (r->u.ops, 1)), MIR_T_I64);
+      args[0] = op1.mir_op;
+      args[1] = op2.mir_op;
+      string_ensure_imports (c2m_ctx);
+      eq = gen_rt_call (c2m_ctx, str_equals_proto, str_equals_item, 2, args);
+      res = get_new_temp (c2m_ctx, MIR_T_I64);
+      /* c2m_str_equals returns 1 or 0.  != is that result compared with 0. */
+      emit3 (c2m_ctx, r->code == N_EQ ? MIR_NE : MIR_EQ, res.mir_op, eq.mir_op,
+             MIR_new_int_op (ctx, 0));
+      if (true_label != NULL) {
+        emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, true_label), res.mir_op);
+        emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, false_label));
+        true_label = false_label = NULL;
+      }
+      break;
+    }
     /* By-value aggregate equality (`a == b` / `a != b` where a, b are
        class/struct/union values): lower to memcmp(&a, &b, sizeof) and compare
        the int result against 0.  Shallow, byte-wise equality. */
@@ -7342,9 +7368,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       break;
     }
-    /* dict, slice and managed String are all pointer-sized identity values;
-       compare them as integers/pointers (arithmetic_conversion only accepts
-       arithmetic operands). */
+    /* dict, slice, and a String that is not a content compare (a null test,
+       or < <= > >=) are pointer-sized identity values.  Compare them as
+       integers/pointers (arithmetic_conversion only accepts arithmetic
+       operands). */
 #define CMP_PTR_LIKE(t)                                                   \
   ((t)->mode == TM_PTR || (t)->mode == TM_DICT || (t)->mode == TM_SLICE  \
    || builtin_string_type_p (t))

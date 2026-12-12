@@ -116,7 +116,7 @@ class List<T> {
 
     /* Return the index of the first element equal to `item` (using ==),
        or -1 if not found.
-       For String, == is pointer equality; for int/double it is value equality. */
+       For String, == is content equality; for int/double it is value equality. */
     int IndexOf(T item) {
         for (int i = 0; i < this.length; i++)
             if (this.data[i] == item) return i;
@@ -178,7 +178,8 @@ class List<T> {
 
     /* Remove the first element equal to `item` (using ==).
        Returns 1 if an element was removed, 0 if not found.
-       For String, == is pointer equality; pass the pointer from Get()/Add(). */
+       For String, == compares text, so a different String with the same
+       characters matches. */
     int Remove(T item) {
         int idx = this->IndexOf(item);
         if (idx < 0) return 0;

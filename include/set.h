@@ -10,13 +10,12 @@
  *   Iteration (Count/Get)   : O(1) per element
  *
  * Hashing & equality strategy:
- *   ClassyC's `==` on String is *pointer* identity, not content equality, and
- *   string literals are not interned.  A hash set therefore needs content-based
- *   hashing AND content-based comparison for String, while every other type is
- *   hashed/compared by its raw value bytes.  We pick the right pair at compile
- *   time with C11 `_Generic`: the associations select between two helper
- *   functions that share one signature, so the single call site type-checks for
- *   every specialization T (int, double, pointers, String, small PODs, ...).
+ *   String values are hashed and compared by content (FNV-1a / strcmp), the
+ *   same text rule as the language `==`.  Every other type is hashed and
+ *   compared by its raw value bytes.  These helpers cannot call `==`: they
+ *   share one void * signature for every specialization.  `_Generic` picks
+ *   the pair, so the single call site type-checks for every T (int, double,
+ *   pointers, String, small PODs, ...).
  *
  * Usage:
  *   #include "set.h"

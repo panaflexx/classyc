@@ -16,13 +16,12 @@
  *   KeyAt / ValAt (indexed)       : O(1)
  *
  * Hashing & equality strategy (same approach as set.h):
- *   ClassyC's `==` on String is *pointer* identity, not content equality, and
- *   string literals are not interned.  A hash map therefore needs content-based
- *   hashing AND comparison for String keys, while every other key type is
- *   hashed/compared by its raw value bytes.  We pick the right pair at compile
- *   time with C11 `_Generic`: each association selects between two helpers that
- *   share one signature, so the single call site type-checks for every key
- *   specialization K (int, double, pointers, String, small PODs, ...).
+ *   String keys are hashed and compared by content (FNV-1a / strcmp), the
+ *   same text rule as the language `==`.  Every other key type is hashed and
+ *   compared by its raw value bytes.  These helpers cannot call `==`: they
+ *   share one void * signature for every specialization.  `_Generic` picks
+ *   the pair, so the single call site type-checks for every key K (int,
+ *   double, pointers, String, small PODs, ...).
  *
  *     Map<String, V>  -> keys hashed/compared by *content* (FNV-1a / strcmp)
  *     Map<int, V>, …  -> keys hashed/compared by *value bytes*

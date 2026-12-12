@@ -57,20 +57,26 @@ parts.join(" | ")                    // "a | b | c"
 
 ## Comparing
 
-`==` on two Strings **compares pointers**, not text. Two equal Strings
-built at run time are not `==`:
+`==` and `!=` on a `String` compare **text**, the same rule as `equals()`:
+a null String counts as `""`. That includes a String compared with a
+string literal.
 
 ```c
 String x = "abc";
 String y = (String) "ab" + "c";
+x == y           // 1
+x != y           // 0
+x == "abc"       // 1
 x.equals(y)      // 1
-x == y           // 0
-strcmp(x, y)     // 0
 ```
 
+`s == 0`, `s == NULL`, and `s == (String) 0` are still null tests, not
+comparisons with `""`. `char *` compared with `char *`, and a `String`
+compared with a `char *` variable, still compare addresses. `<` `<=` `>`
+`>=` on Strings also still compare addresses.
+
 `List` / `Set` / `Map` compare String elements by content (`Contains`,
-`IndexOf`, keys), so `==` in your code and lookup in a collection can
-disagree. `s == 0` / `s == NULL` is a null test as usual.
+`IndexOf`, keys), same as `==`.
 
 ## Lifetimes
 
@@ -123,7 +129,9 @@ first gets an error, and only where it becomes a String.
    `(String) "rows: " + 3`, `f"rows: {n}"`, or start from a String variable.
 2. **`if (s.find(x))` is backwards:** a match at 0 is false and a miss
    (`(size_t) -1`) is true. Use `contains`.
-3. **`==` compares pointers** (above).
+3. **`s == 0` is a null test**, not `s == ""`. A null String and `""` are
+   `==` to each other (both empty text) and a null String is `== 0`.
+   Comparing a String with a `char *` variable compares addresses.
 4. **`upper` / `lower` are ASCII-only** (the old README's `"Schöne Grüße"`
    example shows full Unicode case mapping, which doesn't happen).
 5. **A String can't be indexed:** `s[1]` is an error ("subscripted value is

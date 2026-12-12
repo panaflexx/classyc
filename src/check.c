@@ -1685,6 +1685,43 @@ static int null_const_p (struct expr *expr, struct type *type) {
               && type_qual_eq_p (&type->type_qual, &zero_type_qual)));
 }
 
+/* A null test: 0, NULL, or (String)0.  Unwrapping casts catches NULL and
+   (String)0 even when the cast result is not an integer constant. */
+static int cmp_null_operand_p (node_t n) {
+  struct expr *e;
+  if (n == NULL) return 0;
+  while (n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+  if (n == NULL) return 0;
+  if (n->code == N_I || n->code == N_L) return n->u.l == 0;
+  if (n->code == N_LL) return n->u.ll == 0;
+  if (n->code == N_U || n->code == N_UL) return n->u.ul == 0;
+  if (n->code == N_ULL) return n->u.ull == 0;
+  e = n->attr;
+  return e != NULL && e->const_p && e->c.u_val == 0
+         && (integer_type_p (e->type) || void_ptr_p (e->type)
+             || builtin_string_type_p (e->type));
+}
+
+/* Text c2m_str_equals can read: a String, or a string literal (still an
+   array, or decayed to char *).  A general char * is not one. */
+static int string_text_operand_p (const struct type *type, node_t op) {
+  if (builtin_string_type_p (type)) return 1;
+  if (op != NULL && op->code == N_STR) return 1;
+  if (type != NULL && type->pos_node != NULL && type->pos_node->code == N_STR
+      && (type->mode == TM_ARR || type->mode == TM_PTR))
+    return 1;
+  return 0;
+}
+
+/* == / != should compare characters, not addresses.  Requires a real String
+   on at least one side so `"a" == "b"` and `char *` comparisons stay C
+   pointer identity.  A null operand stays a null test. */
+static int string_content_cmp_p (node_t op1, node_t op2, struct type *t1, struct type *t2) {
+  if (cmp_null_operand_p (op1) || cmp_null_operand_p (op2)) return 0;
+  if (!string_text_operand_p (t1, op1) || !string_text_operand_p (t2, op2)) return 0;
+  return builtin_string_type_p (t1) || builtin_string_type_p (t2);
+}
+
 static void cast_value (struct expr *to_e, struct expr *from_e, struct type *to) {
   assert (to_e->const_p && from_e->const_p);
   struct type *from = from_e->type;
@@ -11061,11 +11098,18 @@ static int char_ptr_string_p (struct type *t) {
                    || (t2->mode == TM_DICT && integer_type_p (t1))) {
           /* dict is a pointer — allow comparison with integers and other dicts */
         } else if (builtin_string_type_p (t1) && builtin_string_type_p (t2)) {
-          /* String == String: pointer-equality comparison is valid. */
+          /* String with String.  == / != compare characters (c2m_str_equals
+             in gen); < <= > >= still compare the pointers.  A null constant
+             is accepted above and stays a null test. */
         } else if (builtin_string_type_p (t1) && t2->mode == TM_PTR) {
-          /* String == char* (e.g. comparing with a literal that decayed to ptr). */
+          /* String with char *.  A decayed string literal is content
+             equality for == / !=; a char * variable stays pointer identity. */
         } else if (t1->mode == TM_PTR && builtin_string_type_p (t2)) {
-          /* char* == String */
+          /* char * with String.  Same split as above. */
+        } else if ((r->code == N_EQ || r->code == N_NE)
+                   && string_content_cmp_p (op1, op2, t1, t2)) {
+          /* String == "literal": the literal is still an array here.
+             Content equality, lowered to c2m_str_equals. */
         } else if ((r->code == N_EQ || r->code == N_NE)
                    && (t1->mode == TM_CLASS || t1->mode == TM_STRUCT || t1->mode == TM_UNION)
                    && (t2->mode == TM_CLASS || t2->mode == TM_STRUCT || t2->mode == TM_UNION)

@@ -13,10 +13,11 @@ int main() {
     String s = "hello";
     printf("if-find hello: %d, contains: %d\n", s.find("hello") ? 1 : 0, s.contains("hello"));
 
-    /* 3. == compares pointers.  Two Strings with the same text built at run
-          time are not ==; equals() and strcmp compare text. */
+    /* 3. == compares text.  s == 0 is a null test, not a comparison with "".
+          A String compared with a char * variable compares addresses. */
     String a = (String) "x" + 1, b = (String) "x" + 1;
-    printf("== %d, equals %d\n", a == b, a.equals(b));
+    char *p = (char *) b;
+    printf("== %d, equals %d, null %d, ptr %d\n", a == b, a.equals(b), a == 0, a == p);
 
     /* 4. upper() / lower() change ASCII letters only. */
     printf("%s\n", "grüße".upper());
