@@ -832,6 +832,9 @@ enum { PCW_ASSIGN, PCW_ADDR, PCW_METHOD, PCW_MOVE };
 struct decl {
   /* true if address is taken, reg can be used or is used: */
   unsigned addr_p : 1, reg_p : 1, asm_p : 1, used_p : 1;
+  /* Named in a `defer` body: kept in memory (not a MIR register), because the
+     body also runs in a landing pad reached by longjmp (bugs/024). */
+  unsigned pad_mem_p : 1;
   /* Marked by the check pass when this is a local declaration whose
      initializer matches a recognized resource-acquire pattern
      (`new T(...)` today; `malloc`/`fopen`/`strdup`/... when the upcoming
@@ -7281,6 +7284,28 @@ static int safe_nav_deref_p (c2m_ctx_t c2m_ctx, node_t n) {
   return FALSE;
 }
 
+/* Mark every local / parameter N names as kept in memory (bugs/024: a
+   `defer` body also runs in a landing pad reached by longjmp, which restores
+   registers to their setjmp-time values). */
+static void mark_pad_mem_decls (node_t n) {
+  if (n == NULL) return;
+  switch (n->code) {
+  case N_ID: {
+    struct expr *e = n->attr;
+    node_t def = e != NULL && e != (void *) (intptr_t) -1 ? e->def_node : NULL;
+    if (def != NULL && def->code == N_SPEC_DECL && def->attr != NULL)
+      ((decl_t) def->attr)->pad_mem_p = TRUE;
+    return;
+  }
+  case N_IGNORE: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL:
+  case N_F: case N_D: case N_LD: case N_CH: case N_CH16: case N_CH32:
+  case N_STR: case N_STR16: case N_STR32: case N_STRING: case N_LAMBDA:
+    return;
+  default:
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) mark_pad_mem_decls (c);
+  }
+}
+
 /* Instantiate a typed N_LAMBDA (params already N_SPEC_DECL list) as a static
    function, or reuse a prior instantiation stashed on lam->attr. */
 static node_t instantiate_typed_lambda (c2m_ctx_t c2m_ctx, node_t lam) {
@@ -9082,6 +9107,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
 
       decl->addr_p = FALSE;
       decl->reg_p = decl->asm_p = decl->used_p = FALSE;
+      decl->pad_mem_p = FALSE;
       decl->offset = 0;
       decl->flex_extra_size = 0;
       decl->bit_offset = -1;
@@ -10179,7 +10205,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
              its last stored value after a plain C longjmp back into the
              function, and another thread or a signal handler may write it. */
           if (!(c2m_options->exceptions_p && curr_func_has_try)
-              && !type->type_qual.volatile_p) {
+              && !type->type_qual.volatile_p && !decl->pad_mem_p) {
             decl->reg_p = TRUE;
             continue;
           }
@@ -16867,6 +16893,9 @@ if (base != NULL && base->code == N_ID) {
 
     check_labels (c2m_ctx, labels, r);
     check (c2m_ctx, stmt, r);
+    /* -fexceptions: gen also runs the body in a landing pad reached by
+       longjmp, so the locals it names must not live in registers. */
+    if (c2m_options != NULL && c2m_options->exceptions_p) mark_pad_mem_decls (stmt);
     /* -fexceptions, `defer delete <class-ptr-expr>;`: also make this cleanup
        reachable via a runtime-callable thunk, so a `throw` that skips this
        scope's normal exit can still run it (see cyexc.h's cy__defer_stack

@@ -10,7 +10,7 @@ are for comparison between rows, not absolute.
 | `cy-validate/run-diag.sh` | **5 / 5** pass (`use-after-free.cy`, `readonly-view.cy`, `string-literal-plus.cy` added) |
 | `examples/run-examples.sh` | 102 as expected, 7 skipped by design, 5 "problems" — all flag or stale-example issues, see below |
 | `cy-bench/run-bench.sh` | all 8 runs complete, every bench prints OK |
-| `bugs/run-bugs.sh` | **21 / 21** pass. Fixed 2026-12-11: 003, 004, 012–014, 016–023; 007 and 015 became diag tests |
+| `bugs/run-bugs.sh` | **22 / 22** pass. Fixed 2026-12-11: 003, 004, 012–014, 016–024; 007 and 015 became diag tests |
 | `newdocs/check.sh` | **27 / 27** snippets match; every runnable one also matches when built AOT |
 
 ## The five example "problems"

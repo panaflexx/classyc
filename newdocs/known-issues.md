@@ -25,8 +25,9 @@ None open in [`bugs/`](../bugs/). Known gaps:
   error CS1654).
 - A read through an alias after `delete` isn't caught statically, or by
   `-fobject-guards`.
-- `defer` (other than `defer delete`) and stack destructors don't run
-  across a throw.
+- A throw runs no cleanup in a function that contains a `goto`, and skips
+  the destructor of a stack value the compiler may move out
+  ([08](08-exceptions.md)).
 
 ## Diagnostics
 

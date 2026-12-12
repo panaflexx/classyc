@@ -34,8 +34,8 @@ for (auto k, v in map) ...                 // Map: key and value
 ## defer
 
 `defer stmt;` runs `stmt` when the enclosing block exits — normal exit,
-`return`, `break`, `continue` — last registered first. Across a *throw*
-only `defer delete p;` runs ([08](08-exceptions.md)).
+`return`, `break`, `continue` — last registered first. A *throw* runs it
+too, except in a function that contains a `goto` ([08](08-exceptions.md)).
 
 ```c
 {

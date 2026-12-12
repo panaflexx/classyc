@@ -1,5 +1,6 @@
-/* What runs while a throw unwinds: defer delete and owned do; other defers,
-   stack-object destructors, and a throwing constructor's memory don't. */
+/* What runs while a throw unwinds: every defer, owned bindings and the
+   destructors of stack values, last registered first; and a throwing
+   constructor's memory is freed. */
 #include <stdio.h>
 #include <malloc.h>
 
@@ -11,8 +12,8 @@ void work() {
     Res *heaped = new Res("defer delete");
     defer delete heaped;                       /* runs across the throw */
     owned auto o = new Res("owned");           /* runs across the throw */
-    defer printf("  plain defer\n");           /* skipped by the throw */
-    Res onstack = Res("stack value");          /* its destructor is skipped */
+    defer printf("  plain defer\n");           /* runs across the throw */
+    Res onstack = Res("stack value");          /* so does its destructor */
     throw new RuntimeException("boom");
 }
 

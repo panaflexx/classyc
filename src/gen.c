@@ -87,6 +87,9 @@ struct gen_ctx {
      function, plus the stack depths to unwind to at `break`/`continue`. */
   VARR (node_t) * defer_stmts;
   size_t defer_break_mark, defer_continue_mark;
+  /* The item list of the block being generated (bugs/024: what follows a
+     cleanup's registration in its scope). */
+  node_t cleanup_block_items;
   /* dict runtime helpers */
   MIR_item_t dict_init_funcs[64]; /* generated __dict_init_* funcs */
   int dict_init_func_count;
@@ -281,6 +284,7 @@ struct gen_ctx {
 #define free_proto gen_ctx->free_proto
 #define free_item gen_ctx->free_item
 #define defer_stmts gen_ctx->defer_stmts
+#define cleanup_block_items gen_ctx->cleanup_block_items
 #define defer_break_mark gen_ctx->defer_break_mark
 #define defer_continue_mark gen_ctx->defer_continue_mark
 #define new_proto_count gen_ctx->new_proto_count
@@ -2613,6 +2617,91 @@ static void gen_run_defers (c2m_ctx_t c2m_ctx, size_t from) {
   }
 }
 
+/* Does the subtree N contain a goto (which can leave a scope without
+   running its exits)? */
+static int gen_subtree_has_goto_p (node_t n) {
+  if (n == NULL) return FALSE;
+  switch (n->code) {
+  case N_GOTO: case N_INDIRECT_GOTO: return TRUE;
+  case N_IGNORE: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL:
+  case N_F: case N_D: case N_LD: case N_CH: case N_CH16: case N_CH32:
+  case N_STR: case N_STR16: case N_STR32: case N_STRING: case N_ID: case N_LAMBDA:
+    return FALSE;
+  default:
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+      if (gen_subtree_has_goto_p (c)) return TRUE;
+    return FALSE;
+  }
+}
+
+/* Register the scope-exit cleanup D (a `defer` body, or a stack value's
+   destructor call) and, with exceptions, give it a landing pad, so a throw
+   out of the scope runs it too (bugs/024):
+
+     buf = cy_exc_push (0); cy_exc_set_marks (...);
+     if (setjmp (buf) != 0) {          // a throw out of this scope
+       m = cy_exc_current_defer_mark (); cy_exc_pop ();
+       cy_defer_release_to (m);         // `defer delete` thunks registered since
+       D; cy_exc_rethrow ();            // to the next pad, or the catching try
+     }
+
+   The pad runs in the throwing function's own frame, so D sees its locals
+   (the ones a `defer` body names are kept in memory: check's pad_mem_p).
+   Each cleanup has its own frame, so a throw runs exactly the cleanups
+   registered so far, in reverse order.  A normal exit pops the frame (the
+   CY_EXC_POP_MARKER pushed after D) and then runs D as before. */
+static op_t gen_str_checkpoint (c2m_ctx_t c2m_ctx);
+static op_t gen_obj_checkpoint (c2m_ctx_t c2m_ctx);
+static int nothrow_node_p (node_t n, int depth);
+/* Can nothing from statement AT to the end of the current block throw?  AT
+   must be in that block's item list (else: unknown, so no). */
+static int gen_rest_nothrow_p (c2m_ctx_t c2m_ctx, node_t at) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  node_t n;
+  if (at == NULL || cleanup_block_items == NULL) return FALSE;
+  for (n = NL_HEAD (cleanup_block_items->u.ops); n != NULL && n != at; n = NL_NEXT (n))
+    ;
+  if (n == NULL) return FALSE;
+  for (n = NL_NEXT (n); n != NULL; n = NL_NEXT (n))
+    if (!nothrow_node_p (n, 3)) return FALSE;
+  return TRUE;
+}
+
+static void gen_register_cleanup (c2m_ctx_t c2m_ctx, node_t d, int pad_p) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  if (pad_p && c2m_options->exceptions_p && curr_func_def != NULL
+      && !gen_subtree_has_goto_p (FUNC_DEF_BLOCK (curr_func_def))) {
+    MIR_label_t pad = MIR_new_label (ctx), cont = MIR_new_label (ctx);
+    MIR_op_t zero = MIR_new_int_op (ctx, 0), mark_args[3];
+    op_t buf, sj, dm;
+    exception_ensure_imports (c2m_ctx);
+    buf = gen_rt_call (c2m_ctx, cy_exc_push_proto, cy_exc_push_item, 1, &zero);
+    buf = force_reg (c2m_ctx, buf, MIR_T_I64);
+    mark_args[0] = gen_str_checkpoint (c2m_ctx).mir_op;
+    mark_args[1] = gen_obj_checkpoint (c2m_ctx).mir_op;
+    mark_args[2] = gen_rt_call (c2m_ctx, cy_defer_checkpoint_proto, cy_defer_checkpoint_item, 0,
+                                NULL).mir_op;
+    gen_rt_call_void (c2m_ctx, cy_exc_set_marks_proto, cy_exc_set_marks_item, 3, mark_args);
+    sj = gen_rt_call (c2m_ctx, cy_setjmp_proto, cy_setjmp_item, 1, &buf.mir_op);
+    emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, pad), sj.mir_op);
+    emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, cont));
+    emit_label_insn_opt (c2m_ctx, pad);
+    dm = gen_rt_call (c2m_ctx, cy_exc_current_defer_mark_proto, cy_exc_current_defer_mark_item, 0,
+                      NULL);
+    gen_rt_call_void (c2m_ctx, cy_exc_pop_proto, cy_exc_pop_item, 0, NULL);
+    gen_rt_call_void (c2m_ctx, cy_defer_release_to_proto, cy_defer_release_to_item, 1, &dm.mir_op);
+    gen (c2m_ctx, d, NULL, NULL, FALSE, NULL, NULL);
+    gen_rt_call_void (c2m_ctx, cy_exc_rethrow_proto, cy_exc_rethrow_item, 0, NULL);
+    emit_label_insn_opt (c2m_ctx, cont);
+    VARR_PUSH (node_t, defer_stmts, d);
+    VARR_PUSH (node_t, defer_stmts, CY_EXC_POP_MARKER);
+    return;
+  }
+  VARR_PUSH (node_t, defer_stmts, d);
+}
+
 /* ========== Dict runtime call helpers ========== */
 
 /* ───────── Runtime-helper import declaration ─────────
@@ -2882,7 +2971,9 @@ static int nothrow_node_p (node_t n, int depth) {
     body = NL_EL (def->u.ops, 3);
     return body != NULL && body->code == N_BLOCK && nothrow_node_p (body, depth - 1);
   }
-  case N_SPEC_DECL: return nothrow_node_p (NL_EL (n->u.ops, 4), depth);
+  case N_SPEC_DECL: /* an implicit constructor call isn't in the tree */
+    return (n->attr == NULL || ((decl_t) n->attr)->ctor_call == NULL)
+           && nothrow_node_p (NL_EL (n->u.ops, 4), depth);
   case N_BLOCK: case N_IF: case N_WHILE: case N_DO: case N_FOR: case N_EXPR: case N_RETURN:
   case N_LIST: case N_COMMA: case N_ANDAND: case N_OROR: case N_COND:
   case N_EQ: case N_NE: case N_LT: case N_LE: case N_GT: case N_GE:
@@ -10263,7 +10354,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         gen_value_temps_flush (c2m_ctx, decl_tmark);
         if (decl->dtor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p) {
           gen_drop_flag_init (c2m_ctx, decl);
-          VARR_PUSH (node_t, defer_stmts, decl->dtor_call);
+          /* No pad for a value the compiler may move out: its drop flag is a
+             register, which a longjmp can restore to a stale value. */
+          gen_register_cleanup (c2m_ctx, decl->dtor_call,
+                                !decl->moved_p && !gen_rest_nothrow_p (c2m_ctx, r));
         }
         /* Managed-ownership (`owned`/`move`) and -fauto-release: register the
            synthesized scope-exit release for this binding.  Done here — after
@@ -10688,11 +10782,17 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           if (pd->ctor_call != NULL) gen (c2m_ctx, pd->ctor_call, NULL, NULL, FALSE, NULL, NULL);
           if (pd->dtor_call != NULL) {
             gen_drop_flag_init (c2m_ctx, pd);
-            VARR_PUSH (node_t, defer_stmts, pd->dtor_call);
+            gen_register_cleanup (c2m_ctx, pd->dtor_call,
+                                  !pd->moved_p && !nothrow_node_p (NL_EL (r->u.ops, 1), 3));
           }
         }
     }
-    gen (c2m_ctx, NL_EL (r->u.ops, 1), NULL, NULL, FALSE, NULL, NULL);
+    {
+      node_t saved_items = cleanup_block_items;
+      cleanup_block_items = NL_EL (r->u.ops, 1);
+      gen (c2m_ctx, NL_EL (r->u.ops, 1), NULL, NULL, FALSE, NULL, NULL);
+      cleanup_block_items = saved_items;
+    }
     /* Run this block's deferred statements (LIFO) on the fall-through exit.
        Exits via return/break/continue already ran them at the jump, so skip if
        the block ends in a terminator. */
@@ -11712,7 +11812,20 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
        which skips every syntactic exit gen_run_defers is emitted at -- can
        still run it.  No-op for any other defer body shape. */
     gen_defer_shadow_push (c2m_ctx, defer_body);
-    VARR_PUSH (node_t, defer_stmts, defer_body);
+    /* Any other defer body gets a landing pad (bugs/024) -- except the
+       `defer F;` of a lowered `try ... finally { F }`: the next statement's
+       `catch (Exception __fin) { F; throw; }` already runs F on a throw. */
+    {
+      node_t nx = NL_NEXT (r), last_cat;
+      int finally_p
+        = (nx != NULL && nx->code == N_TRY
+           && (last_cat = NL_TAIL (NL_EL (nx->u.ops, 2)->u.ops)) != NULL
+           && NL_EL (last_cat->u.ops, 1)->code == N_ID
+           && strcmp (NL_EL (last_cat->u.ops, 1)->u.s.s, "__fin") == 0);
+      gen_register_cleanup (c2m_ctx, defer_body,
+                            !finally_p && defer_shadow_thunk_item (c2m_ctx, defer_body) == NULL
+                              && !gen_rest_nothrow_p (c2m_ctx, r));
+    }
     break;
   }
   case N_GO: {
@@ -13052,6 +13165,7 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (init_el_t, init_els, alloc, 128);
   VARR_CREATE (node_t, node_stack, alloc, 8);
   VARR_CREATE (node_t, defer_stmts, alloc, 16);
+  cleanup_block_items = NULL;
   VARR_CREATE (MIR_op_t, value_temp_ops, alloc, 16);
   VARR_CREATE (node_t, value_temp_nodes, alloc, 8);
   VARR_CREATE (MIR_alias_t, union_alias_done, alloc, 8);

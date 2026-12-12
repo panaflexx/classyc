@@ -78,9 +78,16 @@ Exceptions are `setjmp` / `longjmp` underneath. While a throw unwinds
 
 | runs | doesn't run |
 |---|---|
-| `defer delete p;` | any other `defer` (`defer fclose(f);`, `defer printf(...)`) |
-| `owned` bindings | destructors of class values on the stack |
+| every `defer` (`defer delete p;`, `defer fclose(f);`, `defer { ... }`) | anything in a function that contains a `goto` |
+| destructors of class values on the stack, fields included | the destructor of a value the compiler may move out (`x = move v;` on some path) |
+| `owned` bindings | |
 | String / `Any` arena cleanup | |
+
+Cleanups run in the throwing frames themselves, last registered first,
+and only those registered before the throw. A `defer` or stack value
+whose scope has something after it that may throw costs about as much as
+an empty `try` (~18 ns) on entry; where nothing after it can throw, it
+costs nothing extra. With `-fno-exceptions` there is no cost.
 
 When a constructor throws, the object `new` allocated is freed (its memory
 only: no destructor runs, and what the constructor allocated before the
