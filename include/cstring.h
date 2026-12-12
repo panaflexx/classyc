@@ -47,6 +47,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 /* pthread is used only to sweep a thread's registry at thread exit (TSD
    destructor).  Define C2M_STR_NO_PTHREAD to opt out (thread-exit leftovers
@@ -943,6 +944,38 @@ C2M_STR_API char *c2m_str_from_char (int64_t c) {
   r[0] = (char) (c & 0xff);
   r[1] = '\0';
   return r;
+}
+
+/* printf-style formatting into a new String: what an f-string's
+   {expr:spec} becomes (the preprocessor builds FMT and casts the argument
+   to match it). */
+C2M_STR_API char *c2m_str_format (const char *fmt, ...) {
+  va_list ap;
+  int n;
+  char *r;
+
+  va_start (ap, fmt);
+  n = vsnprintf (NULL, 0, fmt, ap);
+  va_end (ap);
+  if (n < 0) n = 0;
+  r = (char *) c2m__str_alloc ((size_t) n + 1);
+  if (r == NULL) return NULL;
+  va_start (ap, fmt);
+  vsnprintf (r, (size_t) n + 1, fmt, ap);
+  va_end (ap);
+  return r;
+}
+
+/* One per argument kind, so the argument converts like any call argument
+   (an int where %s is asked for is a compile error, not a crash). */
+C2M_STR_API char *c2m_str_format_i (const char *fmt, long long v) { return c2m_str_format (fmt, v); }
+C2M_STR_API char *c2m_str_format_u (const char *fmt, unsigned long long v) {
+  return c2m_str_format (fmt, v);
+}
+C2M_STR_API char *c2m_str_format_d (const char *fmt, double v) { return c2m_str_format (fmt, v); }
+C2M_STR_API char *c2m_str_format_c (const char *fmt, int v) { return c2m_str_format (fmt, v); }
+C2M_STR_API char *c2m_str_format_s (const char *fmt, const char *v) {
+  return c2m_str_format (fmt, v != NULL ? v : "(null)");
 }
 
 /* Render a floating-point value as a String ("%g"). */

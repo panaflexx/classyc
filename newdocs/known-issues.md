@@ -31,9 +31,6 @@ None open in [`bugs/`](../bugs/). Known gaps:
 
 ## Diagnostics
 
-- An f-string format spec (`{n:04d}`) prints a stray `04d:d:` to stdout,
-  then "wrong number: 04d" and a cascade of syntax errors that blame the
-  variable being declared.
 - An object initializer on a value (`T v = T(...) { .x = 1 };`) is a syntax
   error that blames the variable name; on a property it says "no field".
 - `Base b = derived;` first says "use `move d` to hand it over" (which can't
@@ -46,7 +43,8 @@ None open in [`bugs/`](../bugs/). Known gaps:
 
 ## Missing or limited features
 
-- f-strings have no format specifiers.
+- f-string format specs are basic printf specs only: no `{n:5}` without a
+  conversion letter, no `,` grouping, no C#-style `{x:N2}`.
 - Object initializers only after `new`, and only fields (not properties).
 - `upper()` / `lower()` are ASCII-only.
 - A String can't be indexed (`s[i]`); cast to `char *`.

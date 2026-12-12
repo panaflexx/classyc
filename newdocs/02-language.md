@@ -77,9 +77,25 @@ nameof(s)                       // "s"
 ## f-strings
 
 `f"..."` interpolates any expression in braces and is a `String`; `{{` and
-`}}` are literal braces. There are **no format specifiers**: `{pi:.2f}` is
-a syntax error (and the lexer prints a stray fragment such as `04d:d:`
-before the message). Use `printf` for formatting. See [03](03-strings.md).
+`}}` are literal braces. A **format spec** after a colon is a basic printf
+spec: flags (`-+ #0`), width, `.precision`, then a conversion letter
+([`fstring-format.cy`](snippets/fstring-format.cy)):
+
+```c
+f"{n:04d}"   f"{mask:x}"   f"{pi:.2f}"   f"{name:-6s}"   f"{'Q':c}"
+```
+
+| conversion | argument converts to |
+|---|---|
+| `d` `i` | `long long` (any integer: no `l` / `ll` needed) |
+| `u` `x` `X` `o` | `unsigned long long` |
+| `e` `E` `f` `F` `g` `G` | `double` |
+| `c` | `int` |
+| `s` | `String` (a `char *` is fine; an integer is an error) |
+
+The conversion letter is required: `{n:5}` and `{x:.2}` are errors, as is
+an argument of the wrong kind (`{n:s}`, `{s:d}`). A `:` that belongs to a
+`?:` inside the braces isn't a spec. See [03](03-strings.md).
 
 ## Lambdas
 

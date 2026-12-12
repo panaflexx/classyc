@@ -2442,17 +2442,99 @@ static void varr_str_push (VARR (char) * to, const char *s) {
   for (; *s != '\0'; s++) VARR_PUSH (char, to, *s);
 }
 
+/* The format-spec colon of an f-string interpolation E ({expr:spec}): the
+   last `:` outside parentheses, brackets, braces and quotes that doesn't
+   close a `?`.  NULL if none. */
+static const char *fstring_spec_colon (const char *e) {
+  const char *colon = NULL;
+  int depth = 0, pending_q = 0;
+  for (const char *p = e; *p != '\0'; p++) {
+    char c = *p;
+    if (c == '"' || c == '\'') { /* skip a string or character literal */
+      for (p++; *p != '\0' && *p != c; p++)
+        if (*p == '\\' && p[1] != '\0') p++;
+      if (*p == '\0') break;
+    } else if (c == '(' || c == '[' || c == '{') depth++;
+    else if (c == ')' || c == ']' || c == '}') depth--;
+    else if (depth == 0 && c == '?') pending_q++;
+    else if (depth == 0 && c == ':') {
+      if (p[1] == ':') { p++; continue; }
+      if (pending_q > 0) pending_q--;
+      else colon = p;
+    }
+  }
+  return colon;
+}
+
+/* Append the code for one f-string interpolation E to EXP:
+     {expr}       "+(expr)+"
+     {expr:spec}  "+c2m_str_format_K("%<spec>", (expr))+"
+   SPEC is a basic C printf spec -- flags, width, .precision, then a
+   conversion: d i (K = i: long long), u x X o (u: unsigned long long),
+   e E f F g G (d: double), c (c: int), s (s: const char *).  The argument
+   converts as a call argument, so a mismatch is a compile error. */
+static void fstring_put_expr (c2m_ctx_t c2m_ctx, VARR (char) * exp, const char *e, pos_t pos) {
+  const char *colon = fstring_spec_colon (e), *sp, *q, *kind;
+  char conv, fmt[64];
+  size_t n;
+
+  if (colon == NULL) {
+    varr_str_push (exp, "\"+(");
+    varr_str_push (exp, e);
+    varr_str_push (exp, ")+\"");
+    return;
+  }
+  sp = colon + 1;
+  q = sp;
+  while (*q != '\0' && strchr ("-+ #0", *q) != NULL) q++;
+  while (isdigit ((unsigned char) *q)) q++;
+  if (*q == '.') {
+    q++;
+    while (isdigit ((unsigned char) *q)) q++;
+  }
+  conv = *q;
+  if (conv == '\0' || strchr ("diuxXoeEfFgGcs", conv) == NULL || q[1] != '\0'
+      || (size_t) (q - sp) > 40) {
+    error (c2m_ctx, pos,
+           "f-string format spec '%s' is not a basic printf spec: flags (-+ #0), width, "
+           ".precision, then one of d i u x X o e E f F g G c s (e.g. {n:04d}, {x:.2f})",
+           sp);
+    varr_str_push (exp, "\"+\"");
+    return;
+  }
+  n = (size_t) (q - sp);
+  fmt[0] = '%';
+  memcpy (fmt + 1, sp, n);
+  fmt[n + 1] = '\0';
+  if (strchr ("di", conv) != NULL) { strcat (fmt, "ll"); kind = "i"; }
+  else if (strchr ("uxXo", conv) != NULL) { strcat (fmt, "ll"); kind = "u"; }
+  else if (strchr ("eEfFgG", conv) != NULL) kind = "d";
+  else if (conv == 'c') kind = "c";
+  else kind = "s";
+  n = strlen (fmt);
+  fmt[n] = conv;
+  fmt[n + 1] = '\0';
+  varr_str_push (exp, "\"+c2m_str_format_");
+  varr_str_push (exp, kind);
+  varr_str_push (exp, "(\"");
+  varr_str_push (exp, fmt);
+  varr_str_push (exp, "\",(");
+  for (const char *p = e; p < colon; p++) VARR_PUSH (char, exp, *p);
+  varr_str_push (exp, "))+\"");
+}
+
 static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
   MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
   const char *raw = fstr->repr; /* e.g.  f"hello {name}"  */
   size_t len = strlen (raw);
-  VARR (char) * exp;
+  VARR (char) * exp, *ebuf;
   size_t i, end;
 
 #define FS_PUT_S(s) varr_str_push (exp, (s))
 #define FS_PUT_C(ch) VARR_PUSH (char, exp, (char) (ch))
 
   VARR_CREATE (char, exp, alloc, 256);
+  VARR_CREATE (char, ebuf, alloc, 64);
   FS_PUT_S ("((String)\"");
   i = 2;          /* skip the leading  f"  */
   end = len - 1;  /* index of the closing "  */
@@ -2462,7 +2544,7 @@ static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
     if (ch == '}' && i + 1 < end && raw[i + 1] == '}') { FS_PUT_C ('}'); i += 2; continue; }
     if (ch == '{') { /* start of an interpolated expression */
       int depth = 1;
-      FS_PUT_S ("\"+(");   /* close the literal, open the expression */
+      VARR_TRUNC (char, ebuf, 0);
       i++;
       while (i < end && depth > 0) {
         char ec = raw[i];
@@ -2471,9 +2553,9 @@ static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
            Undo that so the expression is valid C source again. */
         if (ec == '\\' && i + 1 < end) {
           char nx = raw[i + 1];
-          if (nx == '"') FS_PUT_C ('"');
-          else if (nx == '\\') FS_PUT_C ('\\');
-          else { FS_PUT_C ('\\'); FS_PUT_C (nx); }
+          if (nx == '"') VARR_PUSH (char, ebuf, '"');
+          else if (nx == '\\') VARR_PUSH (char, ebuf, '\\');
+          else { VARR_PUSH (char, ebuf, '\\'); VARR_PUSH (char, ebuf, nx); }
           i += 2;
           continue;
         }
@@ -2482,10 +2564,11 @@ static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
         } else if (ec == '}') {
           if (--depth == 0) { i++; break; }
         }
-        FS_PUT_C (ec);
+        VARR_PUSH (char, ebuf, ec);
         i++;
       }
-      FS_PUT_S (")+\"");   /* close the expression, reopen a literal */
+      VARR_PUSH (char, ebuf, '\0');
+      fstring_put_expr (c2m_ctx, exp, VARR_ADDR (char, ebuf), fstr->pos);
       continue;
     }
     if (ch == '\\' && i + 1 < end) { /* keep escape sequences intact */
@@ -2513,6 +2596,7 @@ static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
     VARR_PUSH (token_t, recorded_tokens, cv);
   }
   VARR_DESTROY (char, exp);
+  VARR_DESTROY (char, ebuf);
 #undef FS_PUT_S
 #undef FS_PUT_C
 }

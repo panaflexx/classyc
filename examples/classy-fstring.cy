@@ -11,7 +11,10 @@
  * bool, char, double, function results, member / subscript accesses, etc.
  *
  * Notes / limitations:
- *   - Format specifiers (e.g. Python's {x:.2f}) are not supported.
+ *   - Format specs are basic printf specs: {x:.2f}, {n:04d}, {s:-8s}, {u:x}.
+ *     Flags (-+ #0), width, .precision, then a conversion letter (required).
+ *     Any integer works with d/i/u/x/X/o (no l/ll); e/f/g take a double, c a
+ *     char, s a String.  Python's alignment ({x:>5}) is not supported.
  *   - Macros are not expanded inside { ... }.
  *   - Like any String concatenation, an f-string with interpolation is a
  *     runtime value and cannot initialise a file-scope (global) variable.
@@ -109,6 +112,21 @@ int main() {
     /* ---- escape sequences alongside interpolation ---- */
     String s14 = f"a\tb={age}";
     check(strcmp(s14, "a\tb=30") == 0, "14 escape sequence preserved");
+
+    /* ---- format specs ---- */
+    long big = 12345678901;
+    unsigned mask = 255;
+    double pie = 3.14159;
+    String s15 = f"[{age:04d}] [{age:-4d}] [{neg:+d}] [{big:d}]";
+    check(strcmp(s15, "[0030] [30  ] [-7] [12345678901]") == 0, "15 integer specs: 04d -4d +d, a long");
+    String s16 = f"[{mask:x}] [{mask:#X}] [{mask:o}] [{mask:08x}]";
+    check(strcmp(s16, "[ff] [0XFF] [377] [000000ff]") == 0, "16 hex / octal specs");
+    String s17 = f"[{pie:.2f}] [{pie:8.3f}] [{pie:.2e}] [{age:.1f}]";
+    check(strcmp(s17, "[3.14] [   3.142] [3.14e+00] [30.0]") == 0, "17 floating specs (an int as f)");
+    String s18 = f"[{name:6s}] [{name:-6s}] [{'Z':c}] [{greet(\"Al\", 1):.5s}]";
+    check(strcmp(s18, "[   bob] [bob   ] [Z] [Al is]") == 0, "18 string / char specs");
+    String s19 = f"[{age > 18 ? pie : 0.0:.1f}] [{age > 18 ? 1 : 0}] [{{age:04d}}]";
+    check(strcmp(s19, "[3.1] [1] [{age:04d}]") == 0, "19 ?: colon is not a spec; {{ }} literal");
 
     printf("\n=== results: %d passed, %d failed ===\n", passed, failed);
     return failed;

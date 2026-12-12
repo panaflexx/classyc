@@ -913,6 +913,11 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "c2m_str_from_bool") == 0) return (void *) c2m_str_from_bool;
     if (strcmp (name, "c2m_str_from_char") == 0) return (void *) c2m_str_from_char;
     	if (strcmp (name, "c2m_str_from_double") == 0) return (void *) c2m_str_from_double;
+    if (strcmp (name, "c2m_str_format_i") == 0) return (void *) c2m_str_format_i;
+    if (strcmp (name, "c2m_str_format_u") == 0) return (void *) c2m_str_format_u;
+    if (strcmp (name, "c2m_str_format_d") == 0) return (void *) c2m_str_format_d;
+    if (strcmp (name, "c2m_str_format_c") == 0) return (void *) c2m_str_format_c;
+    if (strcmp (name, "c2m_str_format_s") == 0) return (void *) c2m_str_format_s;
     	if (strcmp (name, "c2m_str_copy") == 0) return (void *) c2m_str_copy;
     	fprintf (stderr, "can not load symbol %s\n", name);
     close_std_libs ();

@@ -10855,6 +10855,12 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
    resolve them as ordinary constants, and users can extend the set with their
    own `enum { MyException = 100 };`. */
 static const char *const exception_prelude =
+  /* f"{expr:spec}" (preprocessor.c, fstring_record_expansion). */
+  "String c2m_str_format_i (const char *fmt, long long v);\n"
+  "String c2m_str_format_u (const char *fmt, unsigned long long v);\n"
+  "String c2m_str_format_d (const char *fmt, double v);\n"
+  "String c2m_str_format_c (const char *fmt, int v);\n"
+  "String c2m_str_format_s (const char *fmt, String v); /* an int is an error */\n"
   /* Runtime type information (OOP Stage 2): typeinfo<T>() returns a pointer to
      one static TypeInfo record per type, synthesized on first use (check.c,
      inject_typeinfo).  Field order and offsets are the class/struct layout. */

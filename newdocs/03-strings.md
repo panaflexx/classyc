@@ -18,6 +18,7 @@ String a = "literal";                 // static data, never counted or freed
 String b = buf;                       // a char * / char[] becomes a String by a copy
 String c = name + ": " + 128 + ", ratio " + 0.5;   // "rows: 128, ratio 0.5"
 String d = f"{a} + {b} = {a + b}";    // f-string: any expression in braces
+String e = f"{ratio:.2f} {n:04d}";    // with a printf spec (02-language.md)
 ```
 
 `+` concatenates when **one operand is a String** (a `String` variable or
@@ -127,4 +128,5 @@ first gets an error, and only where it becomes a String.
    example shows full Unicode case mapping, which doesn't happen).
 5. **A String can't be indexed:** `s[1]` is an error ("subscripted value is
    neither array nor pointer"). `((char *) s)[1]` gives a byte.
-6. **No format specs in f-strings** ([02](02-language.md)).
+6. **f-string format specs need a conversion letter:** `{x:.2f}`, not
+   `{x:.2}` ([02](02-language.md)).
