@@ -10913,6 +10913,39 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     emit_label (c2m_ctx, r);
     break_label = MIR_new_label (ctx);
     defer_break_mark = VARR_LENGTH (node_t, defer_stmts);
+    /* A String switch compares text, the same rule as ==.  The expression is
+       evaluated once.  Each case is a string literal (a null String matches
+       case "").  No jump table: a chain of c2m_str_equals tests. */
+    if (switch_attr->string_p) {
+      op_t sv = force_reg (c2m_ctx, val_gen (c2m_ctx, expr), MIR_T_I64);
+      MIR_op_t args[2];
+
+      string_ensure_imports (c2m_ctx);
+      args[0] = sv.mir_op;
+      for (c = DLIST_HEAD (case_t, switch_attr->case_labels); c != NULL;
+           c = DLIST_NEXT (case_t, c)) {
+        MIR_label_t label = get_label (c2m_ctx, c->case_target_node);
+        node_t lit;
+        op_t lv, eq;
+
+        if (c->case_node->code == N_DEFAULT) {
+          assert (DLIST_NEXT (case_t, c) == NULL);
+          emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, label));
+          break;
+        }
+        lit = string_case_literal (NL_HEAD (c->case_node->u.ops));
+        assert (lit != NULL);
+        lv = force_reg (c2m_ctx, val_gen (c2m_ctx, lit), MIR_T_I64);
+        args[1] = lv.mir_op;
+        eq = gen_rt_call (c2m_ctx, str_equals_proto, str_equals_item, 2, args);
+        /* c2m_str_equals returns 1 or 0.  Branch to the arm on a match. */
+        emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, label), eq.mir_op,
+               MIR_new_int_op (ctx, 0));
+      }
+      if (c == NULL) /* no default: */
+        emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, break_label));
+      goto string_switch_done;
+    }
     case_reg_op = val_gen (c2m_ctx, expr);
     type = ((struct expr *) expr->attr)->type;
     signed_p = signed_integer_type_p (type);
@@ -11001,6 +11034,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       if (c == NULL) /* no default: */
         emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, break_label));
     }
+  string_switch_done:
     top_gen (c2m_ctx, stmt, NULL, NULL, NULL);
     emit_label_insn_opt (c2m_ctx, break_label);
     break_label = saved_break_label;

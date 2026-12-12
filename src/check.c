@@ -1096,8 +1096,8 @@ struct case_attr {
 DEF_DLIST (case_t, case_link);
 
 struct switch_attr {
-  struct type type; /* integer promoted type */
-  int ranges_p;
+  struct type type; /* promoted integer, or String when string_p */
+  int ranges_p, string_p;
   case_t min_val_case, max_val_case;
   DLIST (case_t) case_labels; /* default case is always a tail */
 };
@@ -3030,11 +3030,33 @@ static struct type *check_declarator (c2m_ctx_t c2m_ctx, node_t r, int func_def_
   return res;
 }
 
+/* A case label that is a string literal, including `(String) "go"`.
+   A variable or a computed String is not one. */
+static node_t string_case_literal (node_t n) {
+  while (n != NULL && n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+  if (n != NULL && n->code == N_STR) return n;
+  return NULL;
+}
+
+static int string_case_same_p (node_t a, node_t b) {
+  a = string_case_literal (a);
+  b = string_case_literal (b);
+  if (a == NULL || b == NULL || a->u.s.s == NULL || b->u.s.s == NULL) return 0;
+  return strcmp (a->u.s.s, b->u.s.s) == 0;
+}
+
 static int check_case_expr (c2m_ctx_t c2m_ctx, node_t case_expr, struct type *type, node_t target) {
   struct expr *expr;
 
   check (c2m_ctx, case_expr, target);
   expr = case_expr->attr;
+  if (builtin_string_type_p (type)) {
+    if (string_case_literal (case_expr) == NULL) {
+      error (c2m_ctx, POS (case_expr), "case label of a String switch must be a string literal");
+      return FALSE;
+    }
+    return TRUE;
+  }
   if (!expr->const_p) {
     error (c2m_ctx, POS (case_expr), "case-expr is not a constant expression");
     return FALSE;
@@ -3080,9 +3102,14 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
           } else {
             ok_p = check_case_expr (c2m_ctx, case_expr, type, target);
             if (case_expr2 != NULL) {
-              ok_p = check_case_expr (c2m_ctx, case_expr2, type, target) && ok_p;
-              (c2m_options->pedantic_p ? error : warning) (c2m_ctx, POS (l),
-                                                           "range cases are not a part of C standard");
+              if (builtin_string_type_p (type)) {
+                error (c2m_ctx, POS (l), "range cases are not allowed in a String switch");
+                ok_p = FALSE;
+              } else {
+                ok_p = check_case_expr (c2m_ctx, case_expr2, type, target) && ok_p;
+                (c2m_options->pedantic_p ? error : warning) (c2m_ctx, POS (l),
+                                                             "range cases are not a part of C standard");
+              }
             }
           }
           if (ok_p) {
@@ -16627,7 +16654,9 @@ if (base != NULL && base->code == N_ID) {
     check_labels (c2m_ctx, labels, r);
     check (c2m_ctx, expr, r);
     type = ((struct expr *) expr->attr)->type;
-    if (!integer_type_p (type)) {
+    if (builtin_string_type_p (type)) {
+      t = *type; /* String switch: cases are string literals, compared as text */
+    } else if (!integer_type_p (type)) {
       init_type (&t);
       t.mode = TM_BASIC;
       t.u.basic_type = TP_INT;
@@ -16640,9 +16669,26 @@ if (base != NULL && base->code == N_ID) {
     switch_attr = curr_switch->attr = reg_malloc (c2m_ctx, sizeof (struct switch_attr));
     switch_attr->type = t;
     switch_attr->ranges_p = FALSE;
+    switch_attr->string_p = builtin_string_type_p (&switch_attr->type);
     switch_attr->min_val_case = switch_attr->max_val_case = NULL;
     DLIST_INIT (case_t, ((struct switch_attr *) curr_switch->attr)->case_labels);
     check (c2m_ctx, stmt, r);
+    if (switch_attr->string_p) {
+      for (case_t c = DLIST_HEAD (case_t, switch_attr->case_labels); c != NULL;
+           c = DLIST_NEXT (case_t, c)) {
+        node_t a;
+        if (c->case_node->code == N_DEFAULT || NL_EL (c->case_node->u.ops, 1) != NULL) continue;
+        a = NL_HEAD (c->case_node->u.ops);
+        for (case_t c2 = DLIST_HEAD (case_t, switch_attr->case_labels); c2 != c;
+             c2 = DLIST_NEXT (case_t, c2)) {
+          if (c2->case_node->code == N_DEFAULT) continue;
+          if (string_case_same_p (a, NL_HEAD (c2->case_node->u.ops))) {
+            error (c2m_ctx, POS (c->case_node), "duplicate case value");
+            break;
+          }
+        }
+      }
+    } else {
     for (case_t c = DLIST_HEAD (case_t, switch_attr->case_labels); c != NULL;
          c = DLIST_NEXT (case_t, c)) { /* process simple cases */
       if (c->case_node->code == N_DEFAULT || NL_EL (c->case_node->u.ops, 1) != NULL) continue;
@@ -16712,6 +16758,7 @@ if (base != NULL && base->code == N_ID) {
           }
         }
       }
+    }
     }
     curr_switch = saved_switch;
     curr_loop_switch = saved_loop_switch;

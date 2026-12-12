@@ -70,6 +70,24 @@ x == "abc"       // 1
 x.equals(y)      // 1
 ```
 
+A `switch` on a String compares text the same way. The expression is
+evaluated once, and each case label is a string literal (`case "go":`,
+or `(String) "go"`). A null String matches `case ""`. Several labels can
+share an arm, and execution falls through until a `break`, as in an
+integer switch. A variable, a computed String, or a range
+(`case "a" ... "z":`) is an error. A `char *` is not a String switch.
+
+```c
+switch (y) {             // y is "abc", evaluated once
+case "no":
+    break;
+case "abc":              // taken
+    break;
+default:
+    break;
+}
+```
+
 `s == 0`, `s == NULL`, and `s == (String) 0` are still null tests, not
 comparisons with `""`. `char *` compared with `char *`, and a `String`
 compared with a `char *` variable, still compare addresses. `<` `<=` `>`

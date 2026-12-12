@@ -36,5 +36,13 @@ int main() {
     String x = "abc";
     String y = (String) "ab" + "c";
     printf("equals %d, == %d, != %d, strcmp %d\n", x.equals(y), x == y, x != y, strcmp(x, y));
+
+    int sw = 0;
+    switch (y) {
+    case "no": sw = 1; break;
+    case "abc": sw = 2; break;
+    default: sw = 3; break;
+    }
+    printf("switch %d\n", sw);
     return 0;
 }
