@@ -946,7 +946,11 @@ static int c11_const_truth (node_t n, int *truth) {
   struct expr *e;
   struct type *t;
 
-  if (n == NULL || n->attr == NULL || n->attr == (void *) ((intptr_t) -1)) return 0;
+  /* An unchecked generic template body still carries parser markers in attr
+     (-1, or 2 on a `?.` N_COND): not an expr. */
+  if (n == NULL || n->attr == NULL || n->attr == (void *) ((intptr_t) -1)
+      || (uintptr_t) n->attr < 4096)
+    return 0;
   e = (struct expr *) n->attr;
   t = e->type;
   if (!e->const_p || t == NULL) return 0;
@@ -2837,6 +2841,61 @@ static MIR_item_t defer_shadow_thunk_item (c2m_ctx_t c2m_ctx, node_t delete_node
   thunk_decl = (decl_t) thunk_def->attr;
   if (thunk_decl->u.item == NULL) thunk_decl->u.item = MIR_new_forward (ctx, thunk_name);
   return thunk_decl->u.item;
+}
+
+/* Can evaluating N throw?  A conservative whitelist, used to skip the
+   free-on-throw registration of `new` (bugs/018) for constructors that
+   can't throw: plain assignments, arithmetic without / and %, members of
+   `this`, constants and locals, control flow, and calls to bodies that pass
+   the same test (base constructors, field initializers), DEPTH deep.
+   Anything else -- a throw, a call we can't see, an index (bounds check), a
+   dereference (null check), a division -- may throw. */
+static int nothrow_node_p (node_t n, int depth) {
+  if (n == NULL) return TRUE;
+  switch (n->code) {
+  case N_IGNORE: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL:
+  case N_F: case N_D: case N_LD: case N_CH: case N_CH16: case N_CH32:
+  case N_STR: case N_STR16: case N_STR32: case N_ID:
+  case N_SIZEOF: case N_EXPR_SIZEOF: case N_ALIGNOF:
+  case N_BREAK: case N_CONTINUE:
+    return TRUE;
+  case N_CAST: return nothrow_node_p (NL_EL (n->u.ops, 1), depth);
+  case N_FIELD: case N_DEREF_FIELD: {
+    node_t base = NL_HEAD (n->u.ops);
+    /* this->m, and m of a by-value member of this */
+    if (base->code == N_ID) return strcmp (base->u.s.s, "this") == 0;
+    return n->code == N_FIELD && nothrow_node_p (base, depth);
+  }
+  case N_ADDR: {
+    node_t op = NL_HEAD (n->u.ops);
+    return op->code == N_ID || nothrow_node_p (op, depth);
+  }
+  case N_CALL: {
+    node_t fn = NL_HEAD (n->u.ops), args = NL_NEXT (fn), def, body;
+    struct expr *fe = fn->attr;
+    if (depth <= 0 || fe == NULL || fe->vslot > 0 /* an override may throw */
+        || (def = fe->def_node) == NULL || def->code != N_FUNC_DEF)
+      return FALSE;
+    if (fn->code != N_ID && !nothrow_node_p (NL_HEAD (fn->u.ops), depth)) return FALSE;
+    for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a))
+      if (!nothrow_node_p (a, depth)) return FALSE;
+    body = NL_EL (def->u.ops, 3);
+    return body != NULL && body->code == N_BLOCK && nothrow_node_p (body, depth - 1);
+  }
+  case N_SPEC_DECL: return nothrow_node_p (NL_EL (n->u.ops, 4), depth);
+  case N_BLOCK: case N_IF: case N_WHILE: case N_DO: case N_FOR: case N_EXPR: case N_RETURN:
+  case N_LIST: case N_COMMA: case N_ANDAND: case N_OROR: case N_COND:
+  case N_EQ: case N_NE: case N_LT: case N_LE: case N_GT: case N_GE:
+  case N_ADD: case N_SUB: case N_MUL: case N_LSH: case N_RSH:
+  case N_AND: case N_OR: case N_XOR: case N_NOT: case N_BITWISE_NOT:
+  case N_INC: case N_DEC: case N_POST_INC: case N_POST_DEC:
+  case N_ASSIGN: case N_ADD_ASSIGN: case N_SUB_ASSIGN: case N_MUL_ASSIGN:
+  case N_LSH_ASSIGN: case N_RSH_ASSIGN: case N_AND_ASSIGN: case N_OR_ASSIGN: case N_XOR_ASSIGN:
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+      if (!nothrow_node_p (c, depth)) return FALSE;
+    return TRUE;
+  default: return FALSE;
+  }
 }
 
 /* Registration-time half of the exception-path defer shadow stack: when NODE
@@ -6278,9 +6337,9 @@ static int dense_accessor_open_codeable_p (node_t func_def, int n_args) {
                 (scalar/pointer K,V only for by-value loads)
    SAFE_FLAGS: GEN_SAFE_SKIP_NULL / GEN_SAFE_SKIP_OOB when caller proved them.
    Returns 1 and sets *res_out on success; 0 with no MIR emitted on failure. */
-static int try_open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_t this_op,
-                                         op_t *args, int n_args, op_t *agg_dest MIR_UNUSED,
-                                         op_t *res_out, int safe_flags) {
+static int open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_t this_op,
+                                     op_t *args, int n_args, op_t *agg_dest MIR_UNUSED,
+                                     op_t *res_out, int safe_flags) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   decl_t mdecl;
@@ -6464,6 +6523,23 @@ static int try_open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_
     }
   }
   return 0;
+}
+
+/* The guards an open-coded accessor emits report the accessor's own line
+   (POS (func_def)), so report its file too, not the caller's: an
+   out-of-range List.Get said "at caller.cy:220" with list.h's line number
+   (bugs/004). */
+static int try_open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_t this_op,
+                                         op_t *args, int n_args, op_t *agg_dest,
+                                         op_t *res_out, int safe_flags) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  const char *saved_fname = gen_fname;
+  int done;
+  if (func_def != NULL && POS (func_def).fname != NULL) gen_fname = POS (func_def).fname;
+  done = open_code_dense_accessor (c2m_ctx, func_def, this_op, args, n_args, agg_dest, res_out,
+                                   safe_flags);
+  gen_fname = saved_fname;
+  return done;
 }
 
 /* Emit a direct call THIS_OP->method(args...) for a check-resolved class
@@ -8437,6 +8513,30 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       gen_oom_check (c2m_ctx, obj, (long) POS (r).lno);
 
     if (csize > 0) gen_memset (c2m_ctx, 0, obj.mir_op.u.reg, csize);
+    /* A throw from the constructor (or from evaluating its arguments) leaves
+       the object unreachable: register `free (obj)` on the exception-path
+       defer stack, which the catching try runs, and drop it once the
+       constructor returns (bugs/018; C# and C++ release it too). */
+    int ctor_free_pushed_p = FALSE;
+    if (ctor_def != NULL && c2m_options->exceptions_p
+        && !(nothrow_node_p (NL_EL (ctor_def->u.ops, 3), 3) && nothrow_node_p (arg_list, 3))) {
+      MIR_op_t push_args[2];
+      exception_ensure_imports (c2m_ctx);
+      if (free_item == NULL) {
+        MIR_var_t var;
+        MIR_module_t module = curr_func->module;
+        var.name = "ptr";
+        var.type = get_int_mir_type (sizeof (mir_size_t));
+        free_proto = MIR_new_proto_arr (ctx, "__delete_free_p", 0, NULL, 1, &var);
+        free_item = MIR_new_import (ctx, "free");
+        move_item_to_module_start (module, free_proto);
+        move_item_to_module_start (module, free_item);
+      }
+      push_args[0] = MIR_new_ref_op (ctx, free_item);
+      push_args[1] = obj.mir_op;
+      gen_rt_call_void (c2m_ctx, cy_defer_push_proto, cy_defer_push_item, 2, push_args);
+      ctor_free_pushed_p = TRUE;
+    }
     if (ctor_def != NULL) {
       decl_t cdecl = ctor_def->attr;
       struct func_type *ft = cdecl->decl_spec.type->u.func_type;
@@ -8489,6 +8589,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                                    VARR_ADDR (MIR_op_t, call_ops) + ops_start));
       VARR_TRUNC (MIR_op_t, call_ops, ops_start);
     }
+    if (ctor_free_pushed_p)
+      gen_rt_call_void (c2m_ctx, cy_defer_discard_one_proto, cy_defer_discard_one_item, 0, NULL);
     /* Brace-init:  new T{e1, e2, ...} — emit one obj->Add(e) call per element
        (resolved through the same protocol helper as check).
 
@@ -9282,6 +9384,20 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                 emit3 (c2m_ctx, MIR_BGE, MIR_new_label_op (c2m_ctx->ctx, ok2), len_op.mir_op, zero);
                 gen_oob_check (c2m_ctx, len_op, zero, (long) POS (r).lno);
                 emit_label_insn_opt (c2m_ctx, ok2);
+                /* A start past the end is out of bounds too (bugs/003); a start
+                   at the end is the empty tail, and a len that runs past the end
+                   is clamped by the runtime, as in std::string::substr.  The
+                   bound is length + 1 in code points (a null String has 0). */
+                {
+                  MIR_op_t len_vals[1];
+                  op_t str_len, bound;
+                  len_vals[0] = vals[0];
+                  str_len = gen_string_call (c2m_ctx, SM_LENGTH, len_vals, 1);
+                  bound = get_new_temp (c2m_ctx, MIR_T_I64);
+                  emit3 (c2m_ctx, MIR_ADD, bound.mir_op, str_len.mir_op,
+                         MIR_new_int_op (c2m_ctx->ctx, 1));
+                  gen_oob_check (c2m_ctx, pos_op, bound.mir_op, (long) POS (r).lno);
+                }
               }
               vals[1] = pos_op.mir_op;
               vals[2] = len_op.mir_op;

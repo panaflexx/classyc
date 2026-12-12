@@ -67,4 +67,11 @@ int real(int argc) {
     return v;
 }
 
+/* A store through a never-assigned pointer (was bugs/007-null-deref-warning.cy). */
+int store_uninit(void) {
+    int *p;
+    *p = 42;                    /* WARN */
+    return 0;
+}
+
 int main(void) { return 0; }

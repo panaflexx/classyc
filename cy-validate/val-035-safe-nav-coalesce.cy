@@ -16,8 +16,9 @@
  *   - the whole remaining postfix chain is guarded: a?.b?.c and
  *     junk?.engine?.Power() short-circuit at the first NULL
  *   - composes with ??:  p?.name ?? "default"
- *   NOTE: the receiver expression is duplicated into the null guard, so it
- *   is evaluated twice — keep receivers simple (a variable or field).
+ *   - the receiver is evaluated once: a variable or member chain is copied
+ *     into the null guard, anything else goes through a temporary
+ *     (bugs/019-safe-nav-reevaluates.cy)
  *
  * Run:  ./bin/classyc -g -I include cy-validate/val-035-safe-nav-coalesce.cy -eg
  */
@@ -134,6 +135,18 @@ int main() {
        no int? in ClassyC) — so the default is taken.  Documented behavior. */
     check((nil?.Count() ?? -1) == -1,                "6c  ?. null result (0) triggers ?? default");
     check((xs?.Count() ?? -1) == 3,                  "6d  ?. present result passes through ??");
+
+    printf("\n-- 7. ?. on a String, and in a lambda (bugs/022) --\n");
+    String sw = "word";
+    String sn = NULL;
+    check(sw?.length() == 4,                         "7a  s?.length()");
+    check(sn?.length() == 0,                         "7b  null String ?.length() yields 0");
+    check(sw?.substr(1, 2)?.length() == 2,           "7c  s?.substr()?.length() chain");
+    check(kitt?.name?.length() == 4,                 "7d  obj?.Name?.length()");
+    List<String>* ws = new List<String>{"ab", "cde"};
+    defer delete ws;
+    auto lens = ws->Select<long>((String w) => w?.length() ?? -1);
+    check(lens[0] == 2 && lens[1] == 3,              "7e  ?. and ?? inside a lambda");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;

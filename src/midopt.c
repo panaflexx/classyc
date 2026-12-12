@@ -43,6 +43,10 @@ static int midopt_node_has_ops (node_code_t code) {
   case N_STR: case N_STR16: case N_STR32: case N_ID:
   case N_IGNORE:
     return 0;
+  case N_LAMBDA:
+    /* check copied the body into a function of its own, which midopt sees
+       as such; the original here is never checked (parser markers in attr) */
+    return 0;
   default:
     return 1;
   }
@@ -420,6 +424,9 @@ static void midopt_collect_uses (c2m_ctx_t c2m_ctx, node_t n, node_t class_tag) 
 
   /* Method references stashed on expression nodes only (never scopes/decls). */
   midopt_mark_from_expr_node (n);
+  /* A lambda's body was copied into its own function (marked through the
+     lambda's attr above); the original here is never checked. */
+  if (n->code == N_LAMBDA) return;
 
   /* Same-class call by name: this.Foo() / this->Foo() may lack def_node on
      some monomorph paths; mark all Foo overloads on the enclosing class. */
@@ -1822,7 +1829,7 @@ static void midopt_safety_expr (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
   node_t decl;
   mir_llong lo, hi;
 
-  if (n == NULL) return;
+  if (n == NULL || n->code == N_LAMBDA) return; /* its body is its own function */
   if (n->code == N_ID) midopt_audit_record (n, env);
 
   /* Pre-order checks on this node after children for most ops; for assign

@@ -11,6 +11,11 @@
  *
  * Pre-existing on HEAD (verified 2026-08-15, same behavior with and
  * without the defer-across-throw shadow stack).
+ *
+ * Cause: the ownership CFG modelled a try as its body only, so a body that
+ * always throws left everything after the try unreachable.  Fixed
+ * 2026-12-11 (src/ownership.c: the body and each catch handler flow to a
+ * merge block after the try; a catch variable starts definitely assigned).
  */
 
 #include <stdio.h>

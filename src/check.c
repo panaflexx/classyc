@@ -978,6 +978,31 @@ static int type_eq_p (struct type *type1, struct type *type2) {
   }
 }
 
+static int compatible_types_p (struct type *type1, struct type *type2, int ignore_quals_p);
+
+/* A String or a char * (any qualifiers): the same pointer at run time. */
+static int string_or_char_ptr_type_p (struct type *t) {
+  if (t->mode == TM_BASIC) return t->u.basic_type == TP_STRING;
+  return (t->mode == TM_PTR && t->u.ptr_type != NULL && t->u.ptr_type->mode == TM_BASIC
+          && (t->u.ptr_type->u.basic_type == TP_CHAR || t->u.ptr_type->u.basic_type == TP_SCHAR
+              || t->u.ptr_type->u.basic_type == TP_UCHAR));
+}
+
+static int basic_type_size (enum basic_type bt);
+static int func_ret_types_compatible_p (struct type *r1, struct type *r2) {
+  /* a return type still being inferred (an `auto` lambda) */
+  if ((r1->mode == TM_BASIC && r1->u.basic_type == TP_UNDEF)
+      || (r2->mode == TM_BASIC && r2->u.basic_type == TP_UNDEF))
+    return TRUE;
+  if (string_or_char_ptr_type_p (r1) && string_or_char_ptr_type_p (r2)) return TRUE;
+  /* long vs unsigned long: the same register; only the size matters here. */
+  if (integer_type_p (r1) && integer_type_p (r2)
+      && r1->mode == TM_BASIC && r2->mode == TM_BASIC
+      && basic_type_size (r1->u.basic_type) == basic_type_size (r2->u.basic_type))
+    return TRUE;
+  return compatible_types_p (r1, r2, TRUE);
+}
+
 static int compatible_types_p (struct type *type1, struct type *type2, int ignore_quals_p) {
   if (type1->mode != type2->mode) {
     if (type1->mode == TM_CLASS && type2->mode == TM_PTR)
@@ -1010,6 +1035,13 @@ static int compatible_types_p (struct type *type1, struct type *type2, int ignor
 
     if (NL_HEAD (ft1->param_list->u.ops) != NULL && NL_HEAD (ft2->param_list->u.ops) != NULL
         && NL_LENGTH (ft1->param_list->u.ops) != NL_LENGTH (ft2->param_list->u.ops))
+      return FALSE;
+    /* Return types must be compatible too (C11 6.7.6.3p15; qualifiers on a
+       return type don't count).  Without this, a double (*)(int) passed as
+       an int (*)(int) drew no diagnostic and the call read the wrong return
+       register (bugs/016).  String and char * are the same pointer. */
+    if (ft1->ret_type != NULL && ft2->ret_type != NULL
+        && !func_ret_types_compatible_p (ft1->ret_type, ft2->ret_type))
       return FALSE;
     // ??? check parameter types
   } else {
@@ -6278,13 +6310,71 @@ static struct type *func_lam_target (node_t lam) {
   return NULL;
 }
 
+/* Rewrite the returns of a lambda's body for a return type RET: `return e;`
+   becomes `return (RET) (e);`, or `{ e; return; }` when RET is void.  Nested
+   lambdas keep their own returns. */
+static void lambda_cast_returns (c2m_ctx_t c2m_ctx, node_t n, struct type *ret) {
+  if (n == NULL || n->code == N_LAMBDA) return;
+  if (n->code == N_RETURN) {
+    node_t e = NL_EL (n->u.ops, 1);
+    pos_t pos = POS (n);
+    if (e == NULL || e->code == N_IGNORE) return;
+    if (void_type_p (ret)) {
+      node_t blist = new_node (c2m_ctx, N_LIST), blk;
+      DLIST_LINK (node_t) saved_link = n->op_link;
+      NL_REMOVE (n->u.ops, e);
+      op_append (c2m_ctx, blist, new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST), e));
+      op_append (c2m_ctx, blist, new_pos_node2 (c2m_ctx, N_RETURN, pos, new_node (c2m_ctx, N_LIST),
+                                                new_node (c2m_ctx, N_IGNORE)));
+      blk = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST), blist);
+      *n = *blk;
+      n->op_link = saved_link;
+    } else {
+      node_t specs = new_node (c2m_ctx, N_LIST), decl_ops = new_node (c2m_ctx, N_LIST), cast;
+      if (!build_type_spec_nodes (c2m_ctx, ret, pos, specs, decl_ops)) return;
+      cast = new_pos_node2 (c2m_ctx, N_CAST, pos,
+                            new_pos_node2 (c2m_ctx, N_TYPE, pos, specs,
+                                           new_pos_node2 (c2m_ctx, N_DECL, pos,
+                                                          new_node (c2m_ctx, N_IGNORE), decl_ops)),
+                            new_node (c2m_ctx, N_IGNORE));
+      DLIST_INSERT_BEFORE (node_t, n->u.ops, e, cast);
+      NL_REMOVE (n->u.ops, e);
+      NL_REMOVE (cast->u.ops, NL_EL (cast->u.ops, 1));
+      op_append (c2m_ctx, cast, e);
+    }
+    return;
+  }
+  switch (n->code) {
+  case N_IGNORE: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL:
+  case N_F: case N_D: case N_LD: case N_CH: case N_CH16: case N_CH32:
+  case N_STR: case N_STR16: case N_STR32: case N_STRING: case N_ID:
+    return; /* leaves: no operand list */
+  default: break;
+  }
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    lambda_cast_returns (c2m_ctx, c, ret);
+}
+
 /* An untyped lambda  x => ...  placed where Func<R(A...)> is expected takes
    its parameter types from the signature: rewrite its N_ID params into typed
-   ones before it is checked (OOP 4). */
+   ones before it is checked (OOP 4).
+   A typed lambda placed where a function pointer is expected returns the
+   pointer's return type (its values convert, as in a C function's return):
+   without this, `xs.Map ((int x) => x * 0.5)` on a List<int> passed a
+   double-returning function as int (*)(int) and every element was garbage
+   (bugs/016). */
 static void func_prime_lambda (c2m_ctx_t c2m_ctx, node_t lam, struct type *target) {
   struct func_type *ft;
   node_t params, wp, np;
   pos_t pos;
+  if (lam != NULL && lam->code == N_LAMBDA && lam->attr == NULL && target != NULL
+      && target->mode == TM_PTR && target->u.ptr_type != NULL
+      && target->u.ptr_type->mode == TM_FUNC && target->u.ptr_type->u.func_type->ret_type != NULL
+      && lambda_typed_p (NL_HEAD (lam->u.ops))) {
+    lambda_cast_returns (c2m_ctx, NL_NEXT (NL_HEAD (lam->u.ops)),
+                         target->u.ptr_type->u.func_type->ret_type);
+    return;
+  }
   if (lam == NULL || lam->code != N_LAMBDA || lam->attr != NULL || !func_class_type_p (target))
     return;
   params = NL_HEAD (lam->u.ops);
@@ -7094,6 +7184,78 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
   call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, new_name, pos), args);
   (void) mangled;
   return call;
+}
+
+/* Must a by-value member of type T be constructed (bugs/021)?  When T has
+   a type header (virtual methods), or a by-value member of its own that
+   must be.  Other classes keep working zero-filled, as before. */
+static int class_needs_construction_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
+  node_t ml;
+  if (t == NULL || t->mode != TM_CLASS || t->u.tag_type == NULL || depth <= 0) return FALSE;
+  if (class_vslots_of (c2m_ctx, t->u.tag_type) != NULL) return TRUE;
+  ml = TAG_MEMBER_LIST (t->u.tag_type);
+  if (ml == NULL || ml->code == N_IGNORE) return FALSE;
+  for (node_t m = NL_HEAD (ml->u.ops); m != NULL; m = NL_NEXT (m)) {
+    decl_t d;
+    if (m->code != N_MEMBER || (d = m->attr) == NULL || d->decl_spec.static_p
+        || d->decl_spec.type == NULL || d->decl_spec.type->mode != TM_CLASS
+        || d->decl_spec.type->u.tag_type == t->u.tag_type)
+      continue;
+    if (class_needs_construction_p (c2m_ctx, d->decl_spec.type, depth - 1)) return TRUE;
+  }
+  return FALSE;
+}
+
+/* { .__type = &__ti_T, .m = { ... }, ... }: the static initializer that sets
+   the type header of a T value and of its by-value members that need one
+   (bugs/023).  NULL when nothing needs setting. */
+static node_t class_header_init_list (c2m_ctx_t c2m_ctx, struct type *t, pos_t pos, int depth) {
+  node_t list, ml;
+  if (!class_needs_construction_p (c2m_ctx, t, depth)) return NULL;
+  list = new_pos_node (c2m_ctx, N_LIST, pos);
+  if (class_vslots_of (c2m_ctx, t->u.tag_type) != NULL) {
+    const char *sym = inject_typeinfo (c2m_ctx, t);
+    op_append (c2m_ctx, list,
+               new_pos_node2 (c2m_ctx, N_INIT, pos,
+                              new_node1 (c2m_ctx, N_LIST,
+                                         new_pos_node1 (c2m_ctx, N_FIELD_ID, pos,
+                                                        build_id (c2m_ctx, "__type", pos))),
+                              new_pos_node1 (c2m_ctx, N_ADDR, pos, build_id (c2m_ctx, sym, pos))));
+  }
+  ml = TAG_MEMBER_LIST (t->u.tag_type);
+  for (node_t m = NL_HEAD (ml->u.ops); m != NULL; m = NL_NEXT (m)) {
+    decl_t d;
+    node_t sub, mid;
+    const char *mname;
+    if (m->code != N_MEMBER || (d = m->attr) == NULL || d->decl_spec.static_p
+        || d->decl_spec.type == NULL || d->decl_spec.type->mode != TM_CLASS
+        || d->decl_spec.type->u.tag_type == t->u.tag_type
+        || (mname = member_decl_name (m)) == NULL || strcmp (mname, "__type") == 0)
+      continue;
+    if ((sub = class_header_init_list (c2m_ctx, d->decl_spec.type, pos, depth - 1)) == NULL)
+      continue;
+    mid = build_id (c2m_ctx, mname, pos);
+    op_append (c2m_ctx, list,
+               new_pos_node2 (c2m_ctx, N_INIT, pos,
+                              new_node1 (c2m_ctx, N_LIST, new_pos_node1 (c2m_ctx, N_FIELD_ID, pos, mid)),
+                              sub));
+  }
+  return list;
+}
+
+/* Is N a `->` the parser wrote for `?.` (bugs/022)?  Matched by position, so
+   copies (lambda bodies, generic instances) match too: a `->` the user
+   wrote can't be where a `?.` token is. */
+static int safe_nav_deref_p (c2m_ctx_t c2m_ctx, node_t n) {
+  VARR (pos_t) *v = c2m_ctx->parse_ctx->safe_nav_derefs;
+  pos_t p = POS (n);
+  for (size_t i = 0; v != NULL && i < VARR_LENGTH (pos_t, v); i++) {
+    pos_t q = VARR_GET (pos_t, v, i);
+    if (q.lno == p.lno && q.ln_pos == p.ln_pos
+        && (q.fname == p.fname || (q.fname != NULL && p.fname != NULL && strcmp (q.fname, p.fname) == 0)))
+      return TRUE;
+  }
+  return FALSE;
 }
 
 /* Instantiate a typed N_LAMBDA (params already N_SPEC_DECL list) as a static
@@ -9312,6 +9474,22 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
       if (param_p && event_class_type_p (decl->decl_spec.type))
         error (c2m_ctx, POS (decl_node), "an Event can't be passed by value: pass a pointer to it");
+      /* A global or static class value with no initializer gets no
+         constructor call (only locals do): give it a static initializer
+         that sets its type header, and those of its by-value fields, so
+         virtual calls through it work (bugs/023).  Its constructor doesn't
+         run: there are no static constructors yet. */
+      if ((initializer == NULL || initializer->code == N_IGNORE) && decl_node->code == N_SPEC_DECL
+          && (scope == top_scope || decl->decl_spec.static_p) && !decl->decl_spec.extern_p
+          && !decl->decl_spec.typedef_p && !param_p
+          && class_needs_construction_p (c2m_ctx, decl->decl_spec.type, 8)) {
+        node_t hdr_init = class_header_init_list (c2m_ctx, decl->decl_spec.type, POS (decl_node), 8);
+        if (hdr_init != NULL && initializer != NULL) {
+          DLIST_INSERT_BEFORE (node_t, decl_node->u.ops, initializer, hdr_init);
+          NL_REMOVE (decl_node->u.ops, initializer);
+          initializer = hdr_init;
+        }
+      }
       if (initializer == NULL || initializer->code == N_IGNORE) return;
       if (event_class_type_p (decl->decl_spec.type)) {
         error (c2m_ctx, POS (initializer), "an Event can't be assigned or copied: use += and -= to change its handlers");
@@ -10908,6 +11086,13 @@ static int char_ptr_string_p (struct type *t) {
         goto assign;
         break;
       }
+      case N_CONCAT:
+        /* A String `+` this pass already turned into N_CONCAT, checked again:
+           the arguments of a `new` are re-checked when it is lowered
+           (bugs/012).  Check it as the `+` it was; N_ADD makes it N_CONCAT
+           again. */
+        r->code = N_ADD;
+        /* falls through */
       case N_ADD:
       case N_SUB:
         if (NL_NEXT (NL_HEAD (r->u.ops)) == NULL) { /* unary */
@@ -12049,7 +12234,12 @@ static int char_ptr_string_p (struct type *t) {
         e->type->u.ptr_type = &VOID_TYPE;
         VARR_PUSH (node_t, label_uses, r);
         break;
-      case N_ADDR:
+      case N_ADDR: {
+        /* The `this` argument check put in for a method call (borrow_p): a
+           receiver that is a class temporary (`xs.Take (2).Select<U> (f)`) has
+           no lvalue, and its address is that of the call's result slot, valid
+           for the call; gen destroys the temporary afterwards (bugs/017). */
+        int synth_recv_p = r->attr != NULL && ((struct expr *) r->attr)->borrow_p;
         process_unop (c2m_ctx, r, &op1, &e1, &t1, r);
         assert (t1->mode != TM_ARR);
         if (e1 != NULL && e1->prop_name != NULL) { /* OOP 5b */
@@ -12083,6 +12273,13 @@ static int char_ptr_string_p (struct type *t) {
         } else if (e1->type->mode == TM_PTR && e1->type->u.ptr_type->mode == TM_FUNC
                    && e1->type->func_type_before_adjustment_p) {
           *e->type = *e1->type;
+          break;
+        } else if (!e1->u.lvalue_node && synth_recv_p && op1->code == N_CALL
+                   && e1->type->mode == TM_CLASS) {
+          e->borrow_p = TRUE;
+          e->type->mode = TM_PTR;
+          e->type->u.ptr_type = e1->type;
+          set_type_layout (c2m_ctx, e->type);
           break;
         } else if (!e1->u.lvalue_node) {
           e->type->mode = TM_BASIC;
@@ -12129,6 +12326,7 @@ static int char_ptr_string_p (struct type *t) {
           e->type->u.ptr_type = t2;
         }
         break;
+      }
       case N_DEREF:
         process_unop (c2m_ctx, r, &op1, &e1, &t1, r);
         e = create_expr (c2m_ctx, r);
@@ -13207,6 +13405,54 @@ if (base != NULL && base->code == N_ID) {
             e = r->attr;
             break;
           }
+        }
+        /* __member_default (this.m) (parser, bugs/021): a by-value member with
+           no initializer.  When its class has virtual methods (a type header)
+           and a default constructor, construct it: this.m.__ctor_T ().  Else
+           nothing (0): other members stay zero-filled, as before. */
+        if (op1->code == N_ID && strcmp (op1->u.s.s, "__member_default") == 0
+            && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL) {
+          node_t fld = NL_HEAD (NL_NEXT (op1)->u.ops), repl = NULL;
+          struct expr *fe;
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          check (c2m_ctx, fld, r);
+          fe = fld->attr;
+          if (fe != NULL && class_needs_construction_p (c2m_ctx, fe->type, 8)) {
+            node_t cid = NL_HEAD (fe->type->u.tag_type->u.ops);
+            char nm[320];
+            symbol_t ctor_sym;
+            int has_default_ctor = FALSE;
+            if (cid != NULL && cid->code == N_ID) {
+              snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+              if (find_overload_sym (c2m_ctx, build_id (c2m_ctx, nm, POS (r)), curr_scope, &ctor_sym))
+                for (size_t ci = 0; ci < VARR_LENGTH (node_t, ctor_sym.defs) && !has_default_ctor; ci++) {
+                  node_t cand = VARR_GET (node_t, ctor_sym.defs, ci), cp;
+                  decl_t cd;
+                  if (cand == NULL || cand->code != N_FUNC_DEF || (cd = cand->attr) == NULL
+                      || cd->decl_spec.type == NULL || cd->decl_spec.type->mode != TM_FUNC)
+                    continue;
+                  cp = NL_HEAD (cd->decl_spec.type->u.func_type->param_list->u.ops);
+                  if (cp != NULL) cp = NL_NEXT (cp); /* skip 'this' */
+                  if (cp == NULL) has_default_ctor = TRUE;
+                }
+              if (has_default_ctor) {
+                if (class_vslots_of (c2m_ctx, fe->type->u.tag_type) != NULL)
+                  inject_typeinfo (c2m_ctx, fe->type);
+                NL_REMOVE (NL_NEXT (op1)->u.ops, fld);
+                fld->attr = NULL;
+                repl = new_pos_node2 (c2m_ctx, N_CALL, POS (r),
+                                      new_pos_node2 (c2m_ctx, N_FIELD, POS (r), fld,
+                                                     build_id (c2m_ctx, nm, POS (r))),
+                                      new_node (c2m_ctx, N_LIST));
+              }
+            }
+          }
+          if (repl == NULL) repl = new_i_node (c2m_ctx, 0, POS (r));
+          check (c2m_ctx, repl, NULL);
+          *r = *repl;
+          r->op_link = saved_link;
+          e = r->attr;
+          break;
         }
         /* __hdrtype<C>() (constructor header store, OOP 3b): &__ti_C with
            the record only forward-declared, so unused classes (all the
@@ -14393,6 +14639,10 @@ if (base != NULL && base->code == N_ID) {
 	                 instance methods on it just like a String-typed value. */
 	              int str_literal_recv_p = (obj->code == N_STR);
 
+	              /* `s?.m (...)` on a String: the parser wrote `->` (bugs/022). */
+	              if (op1->code == N_DEREF_FIELD && builtin_string_type_p (obj_type)
+	                  && safe_nav_deref_p (c2m_ctx, op1))
+	                op1->code = N_FIELD;
 	              // For N_DEREF_FIELD, dereference the pointer to get the actual type
 	              if (op1->code == N_DEREF_FIELD) {
 	                if (obj_type->mode != TM_PTR) {
@@ -17024,7 +17274,7 @@ if (base != NULL && base->code == N_ID) {
       }
 
       default:
-    printf("ERROR: invalid r->code = %d\n", r->code);
+    fprintf (stderr, "classyc: internal error: check: invalid node code %d\n", r->code);
       abort ();
   }
   if (e != NULL) {

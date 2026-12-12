@@ -881,6 +881,10 @@ typedef struct flowctx {
      structural DA state is then unreliable, so uninitialized-store
      diagnostics stay warnings instead of being escalated to errors. */
   int                 body_has_goto_p;
+  /* Set while analyzing the operand of a null test (`p == 0`, `p != 0`,
+     `!p`): `delete` and `move` null the variable, so testing it afterwards
+     reads null, not freed memory (bugs/020). */
+  int                 null_test_p;
 } flowctx_t;
 
 /* Emit-or-suppress helpers used by the transfer functions below.
@@ -1113,6 +1117,18 @@ static void collect_candidates (c2m_ctx_t c2m_ctx, node_t n, VARR (candidate_t) 
   if (!ownership_node_has_ops (n->code)) return;
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
     collect_candidates (c2m_ctx, c, out);
+  if (n->code == N_CATCH) {
+    /* catch (C e): the parser declares `e` first in the handler block with no
+       initializer; the exception dispatch assigns it before the handler
+       runs, so it starts definitely assigned. */
+    node_t handler = NL_EL (n->u.ops, 2);
+    node_t items = handler != NULL && handler->code == N_BLOCK ? NL_EL (handler->u.ops, 1) : NULL;
+    node_t first = items != NULL ? NL_HEAD (items->u.ops) : NULL;
+    if (first != NULL && first->code == N_SPEC_DECL)
+      for (size_t i = 0; i < VARR_LENGTH (candidate_t, out); i++)
+        if (VARR_ADDR (candidate_t, out)[i].decl == first)
+          VARR_ADDR (candidate_t, out)[i].da_state = DA_INIT;
+  }
 }
 
 /* Seed param-typed candidates so the analyzer can infer summaries.
@@ -1714,6 +1730,7 @@ static node_t callee_def_of (node_t callee) {
  * ──────────────────────────────────────────────────────────────────────── */
 
 static void analyze (flowctx_t *ctx, node_t n);
+static int is_zero_constant (node_t n);
 
 /* Strip leading C casts from an expression.  Used to recognise idioms like
  * `(char *) tf` as still being a direct identifier reference to `tf`. */
@@ -2077,6 +2094,41 @@ static void transfer_return (flowctx_t *ctx, node_t ret) {
  * Currently we don't track `new` in v1's candidate set; the call exists so
  * the analysis is symmetric and ready when we add it.  Recurses for UAF
  * checks. */
+/* Does N (a function body subtree) assign to the binding DECL? */
+static int subtree_assigns_decl_p (node_t n, node_t decl) {
+  if (n == NULL || !ownership_node_has_ops (n->code)) return 0;
+  if (n->code == N_ASSIGN && id_resolves_to_decl (NL_HEAD (n->u.ops)) == decl) return 1;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (subtree_assigns_decl_p (c, decl)) return 1;
+  return 0;
+}
+
+/* `delete` operand that is a readonly view: `readonly x` itself, or a local
+   declared `= readonly x` and never assigned afterwards.  Its owner releases
+   the object, so deleting the view double-frees (bugs/015).  Returns the
+   viewed expression's binding name, or "" when it has none; NULL when EXPR
+   is not a view. */
+static const char *readonly_view_owner (flowctx_t *ctx, node_t expr) {
+  node_t init = NULL, decl;
+  while (expr != NULL && expr->code == N_CAST) expr = NL_EL (expr->u.ops, 1);
+  if (expr == NULL) return NULL;
+  if (expr->code == N_READONLY) {
+    init = expr;
+  } else if ((decl = id_resolves_to_decl (expr)) != NULL && decl->code == N_SPEC_DECL) {
+    init = NL_EL (decl->u.ops, 4);
+    while (init != NULL && init->code == N_CAST) init = NL_EL (init->u.ops, 1);
+    if (init == NULL || init->code != N_READONLY) return NULL;
+    if (subtree_assigns_decl_p (FUNC_DEF_BLOCK (ctx->func_def), decl)) return NULL;
+  } else {
+    return NULL;
+  }
+  {
+    node_t owner = NL_HEAD (init->u.ops);
+    while (owner != NULL && owner->code == N_CAST) owner = NL_EL (owner->u.ops, 1);
+    return owner != NULL && owner->code == N_ID ? owner->u.s.s : "";
+  }
+}
+
 static void transfer_delete (flowctx_t *ctx, node_t del) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() macro hygiene */
   (void) c2m_ctx;
@@ -2084,6 +2136,18 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
   size_t n = VARR_LENGTH (candidate_t, ctx->cands);
   if (expr == NULL) return;
+  {
+    const char *owner = readonly_view_owner (ctx, expr);
+    if (owner != NULL && diag_active_p (ctx)) {
+      if (*owner != '\0')
+        error (ctx->c2m_ctx, POS (del),
+               "`delete` of a `readonly` view: `%s` owns the object and releases it", owner);
+      else
+        error (ctx->c2m_ctx, POS (del),
+               "`delete` of a `readonly` view: its owner releases the object");
+      return;
+    }
+  }
   /* Only release a candidate whose decl is the *direct* operand of delete
      (after peeling casts).  Sub-expression mentions don't count: writing
      `delete cont->head;` releases the `head` field, NOT `cont` itself,
@@ -2284,6 +2348,24 @@ static void analyze (flowctx_t *ctx, node_t n) {
     /* A lambda's body is its own function (analyzed as such): its `return`
        is not this function's. */
     return;
+  case N_EQ: case N_NE: case N_NOT: {
+    /* `p == 0`, `0 != p`, `!p`: p only compared with null (bugs/020). */
+    node_t a = NL_HEAD (n->u.ops), b = a != NULL ? NL_NEXT (a) : NULL, id = NULL;
+    while (a != NULL && a->code == N_CAST) a = NL_EL (a->u.ops, 1);
+    while (b != NULL && b->code == N_CAST) b = NL_EL (b->u.ops, 1);
+    if (n->code == N_NOT) id = a;
+    else if (a != NULL && b != NULL && is_zero_constant (b)) id = a;
+    else if (a != NULL && b != NULL && is_zero_constant (a)) id = b;
+    if (id != NULL && id->code == N_ID) {
+      int saved = ctx->null_test_p;
+      ctx->null_test_p = 1;
+      analyze (ctx, id);
+      ctx->null_test_p = saved;
+      return;
+    }
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) analyze (ctx, c);
+    return;
+  }
   case N_SIZEOF: case N_EXPR_SIZEOF: case N_ALIGNOF:
     /* Not evaluated: `sizeof (*p)` before `p = malloc (...)` reads nothing
        (SQLite's KeyInfo and Bitvec allocations). */
@@ -2620,7 +2702,9 @@ static void analyze (flowctx_t *ctx, node_t n) {
     int idx = cand_lookup (ctx, target);
     if (idx >= 0) {
       candidate_t *c = &VARR_ADDR (candidate_t, ctx->cands)[idx];
-      if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
+      if (ctx->null_test_p) {
+        /* a null test of a deleted / moved-from variable: it is null */
+      } else if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
         error (ctx->c2m_ctx, POS (n),
                "use-after-free: `%s` was released earlier on this path",
                c->name);
@@ -3063,10 +3147,34 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     }
     b->curr_bb = -1;
     return;
-  case N_TRY:
-    /* labels(0), body(1), catch_list(2).  Coarse: analyse the body only. */
+  case N_TRY: {
+    /* labels(0), body(1), catch_list(2) = N_LIST of N_CATCH(sel, var, handler).
+       The body falls through to a merge block after the try.  A throw can
+       leave the body at any point, so each handler starts from the state at
+       the try's entry (coarse: the body's effects before the throw aren't
+       seen) and also flows to the merge.  Without the handler paths, a body
+       that always throws made everything after the try unreachable, and an
+       `owned` binding there was never released (bugs/013). */
+    node_t catch_list = NL_EL (n->u.ops, 2);
+    if (b->curr_bb < 0) return;
+    int entry_bb = b->curr_bb;
+    int body_bb  = bb_new (b);
+    int merge_bb = bb_new (b);
+    bb_link (b, entry_bb, body_bb, EDGE_FALL);
+    b->curr_bb = body_bb;
     cfg_build_node (b, NL_EL (n->u.ops, 1));
+    if (b->curr_bb >= 0) bb_link (b, b->curr_bb, merge_bb, EDGE_FALL);
+    if (catch_list != NULL && catch_list->code == N_LIST)
+      for (node_t cat = NL_HEAD (catch_list->u.ops); cat != NULL; cat = NL_NEXT (cat)) {
+        int handler_bb = bb_new (b);
+        bb_link (b, entry_bb, handler_bb, EDGE_FALL);
+        b->curr_bb = handler_bb;
+        if (cat->code == N_CATCH) cfg_build_node (b, NL_EL (cat->u.ops, 2));
+        if (b->curr_bb >= 0) bb_link (b, b->curr_bb, merge_bb, EDGE_FALL);
+      }
+    b->curr_bb = merge_bb;
     return;
+  }
   case N_SWITCH:
     /* labels(0), expr(1), body(2).  Coarse: analyse body, no case-by-case
        branching yet.  Proper switch handling is on the roadmap. */
@@ -3943,6 +4051,7 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   ctx.returns_owned_inline_p   = 0;
   ctx.returns_release_fn_inline = NULL;
   ctx.body_has_goto_p = subtree_has_goto_p (FUNC_DEF_BLOCK (func_def));
+  ctx.null_test_p = 0;
 
   if (verbose_p) cfg_dump (&cfg);
   cfg_dataflow (&ctx, &cfg);

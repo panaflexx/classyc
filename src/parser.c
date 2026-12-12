@@ -2064,6 +2064,7 @@ struct parse_ctx {
   /* Member lists of classes whose constructors run the field initializers
      (gen then skips its own initializer stores when it calls a constructor). */
   VARR (node_t) * ctor_init_classes;
+  VARR (pos_t) * safe_nav_derefs; /* where each `?.` wrote its `->` (check: String receivers) */
   HTAB (tpname_t) * tpname_tab;
   VARR (node_t) * pending_lambdas; /* lambda N_FUNC_DEFs waiting for module injection */
   unsigned lambda_uid;             /* counter for unique lambda names */
@@ -4801,6 +4802,15 @@ static node_t parse_copy_expr (c2m_ctx_t c2m_ctx, node_t n) {
   return r;
 }
 
+/* `recv?.m`: a receiver that is a variable or a chain of member accesses on
+   one is copied into the null test (cheap, no side effects); anything else is
+   evaluated once into a temporary named __snN. */
+static int safe_nav_tmp_count;
+static int safe_nav_simple_recv_p (node_t n) {
+  while (n != NULL && (n->code == N_FIELD || n->code == N_DEREF_FIELD)) n = NL_HEAD (n->u.ops);
+  return n != NULL && n->code == N_ID;
+}
+
 DA (post_expr_part) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r, n, op, list;
@@ -4882,12 +4892,39 @@ DA (post_expr_part) {
         note_if_reserved_identifier_token (c2m_ctx);
         return err_node;
       }
-      inner
-        = new_pos_node2 (c2m_ctx, N_DEREF_FIELD, pos, parse_copy_expr (c2m_ctx, recv), r);
-      PA (post_expr_part, inner); /* r = remaining postfix chain applied to inner */
-      n = new_pos_node3 (c2m_ctx, N_COND, pos, recv, r, new_i_node (c2m_ctx, 0, pos));
-      n->attr = (void *) (intptr_t) 2; /* safe-navigation marker for the checker */
-      return n;
+      if (safe_nav_simple_recv_p (recv)) {
+        inner
+          = new_pos_node2 (c2m_ctx, N_DEREF_FIELD, pos, parse_copy_expr (c2m_ctx, recv), r);
+        VARR_PUSH (pos_t, parse_ctx->safe_nav_derefs, POS (inner));
+        PA (post_expr_part, inner); /* r = remaining postfix chain applied to inner */
+        n = new_pos_node3 (c2m_ctx, N_COND, pos, recv, r, new_i_node (c2m_ctx, 0, pos));
+        n->attr = (void *) (intptr_t) 2; /* safe-navigation marker for the checker */
+        return n;
+      }
+      /* Any other receiver (a call, an index, ...) is evaluated once into a
+         temporary (bugs/019: pick ()?.a?.b called pick three times):
+           ({ auto __snN = recv; __snN ? __snN->member <rest> : 0; }) */
+      {
+        char tname[32];
+        node_t specs, declr, decl, cond, blist, body;
+        snprintf (tname, sizeof (tname), "__sn%d", safe_nav_tmp_count++);
+        specs = new_node1 (c2m_ctx, N_LIST, new_pos_node (c2m_ctx, N_AUTO, pos));
+        declr = new_pos_node2 (c2m_ctx, N_DECL, pos, build_id (c2m_ctx, tname, pos),
+                               new_node (c2m_ctx, N_LIST));
+        decl = build_spec_decl (c2m_ctx, pos, specs, declr, NULL, NULL, recv);
+        inner = new_pos_node2 (c2m_ctx, N_DEREF_FIELD, pos, build_id (c2m_ctx, tname, pos), r);
+        VARR_PUSH (pos_t, parse_ctx->safe_nav_derefs, POS (inner));
+        PA (post_expr_part, inner);
+        cond = new_pos_node3 (c2m_ctx, N_COND, pos, build_id (c2m_ctx, tname, pos), r,
+                              new_i_node (c2m_ctx, 0, pos));
+        cond->attr = (void *) (intptr_t) 2;
+        blist = new_node (c2m_ctx, N_LIST);
+        op_append (c2m_ctx, blist, decl);
+        op_append (c2m_ctx, blist,
+                   new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST), cond));
+        body = new_pos_node2 (c2m_ctx, N_BLOCK, pos, new_node (c2m_ctx, N_LIST), blist);
+        return new_pos_node1 (c2m_ctx, N_STMTEXPR, pos, body);
+      }
     } else if (MC ('[', pos, code)) {
       op = r;
       P (expr);
@@ -6823,8 +6860,13 @@ static node_t build_header_store (c2m_ctx_t c2m_ctx, const char *cname, pos_t po
   ti = new_pos_node3 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__hdrtype", pos),
                       new_node1 (c2m_ctx, N_LIST, build_id (c2m_ctx, cname, pos)),
                       new_node (c2m_ctx, N_LIST));
-  return new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST),
-                        new_pos_node2 (c2m_ctx, N_ASSIGN, pos, fld, ti));
+  /* if (this.__type == 0) this.__type = __hdrtype<CNAME> (); */
+  return new_pos_node4 (c2m_ctx, N_IF, pos, new_node (c2m_ctx, N_LIST),
+                        new_pos_node2 (c2m_ctx, N_EQ, pos, parse_copy_expr (c2m_ctx, fld),
+                                       new_i_node (c2m_ctx, 0, pos)),
+                        new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST),
+                                       new_pos_node2 (c2m_ctx, N_ASSIGN, pos, fld, ti)),
+                        new_node (c2m_ctx, N_IGNORE));
 }
 
 /* Is STMT the `this.__ctor_B (...)` call chain_base_ctor put first? */
@@ -6846,14 +6888,45 @@ static int base_ctor_call_stmt_p (node_t stmt) {
    base constructor runs).  Synthesizes C () when there is no constructor.
    Brace initializers (declarative dict members) and static members are
    left alone. */
+/* A member with no initializer, declared `T m;` with T a type name (no
+   pointer or array): `__member_default (this.m);`, which check turns into
+   T's default constructor call when T is a class with virtual methods, and
+   drops otherwise (bugs/021: the field had no type header). */
+static node_t member_default_stmt (c2m_ctx_t c2m_ctx, node_t m) {
+  node_t spec, declr, mid, init = MEMBER_INIT (m), type_name = NULL, fld;
+  pos_t pos = POS (m);
+  if (init != NULL && init->code != N_IGNORE) return NULL;
+  spec = MEMBER_SPECS (m);
+  if (spec != NULL && spec->code == N_SHARE) spec = NL_HEAD (spec->u.ops);
+  if (spec == NULL || spec->code != N_LIST) return NULL;
+  for (node_t sp = NL_HEAD (spec->u.ops); sp != NULL; sp = NL_NEXT (sp))
+    if (sp->code == N_STATIC || sp->code == N_TYPEDEF || sp->code == N_EXTERN) return NULL;
+    else if (sp->code == N_ID) type_name = sp;
+  declr = MEMBER_DECL (m);
+  if (type_name == NULL || declr == NULL || declr->code != N_DECL
+      || (mid = NL_HEAD (declr->u.ops)) == NULL || mid->code != N_ID
+      || NL_HEAD (NL_NEXT (mid)->u.ops) != NULL) /* pointer / array / function */
+    return NULL;
+  fld = new_pos_node2 (c2m_ctx, N_FIELD, pos, build_id (c2m_ctx, "this", pos),
+                       build_id (c2m_ctx, mid->u.s.s, pos));
+  return new_pos_node2 (c2m_ctx, N_EXPR, pos, new_node (c2m_ctx, N_LIST),
+                        new_pos_node2 (c2m_ctx, N_CALL, pos,
+                                       build_id (c2m_ctx, "__member_default", pos),
+                                       new_node1 (c2m_ctx, N_LIST, fld)));
+}
+
 static void inject_member_inits (c2m_ctx_t c2m_ctx, node_t cid, node_t members, pos_t pos) {
   node_t inits = new_node (c2m_ctx, N_LIST);
   char nm[320];
-  int has_ctor = FALSE;
+  int has_ctor = FALSE, real_inits_p;
 
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
-    node_t spec, declr, mid, init;
+    node_t spec, declr, mid, init, dflt;
     int static_p = FALSE;
+    if (m->code == N_MEMBER && (dflt = member_default_stmt (c2m_ctx, m)) != NULL) {
+      op_append (c2m_ctx, inits, dflt);
+      continue;
+    }
     if (m->code != N_MEMBER || (init = MEMBER_INIT (m)) == NULL || init->code == N_IGNORE
         || init->code == N_LIST)
       continue;
@@ -6874,7 +6947,10 @@ static void inject_member_inits (c2m_ctx_t c2m_ctx, node_t cid, node_t members, 
                                              parse_copy_expr (c2m_ctx, init))));
   }
   if (NL_HEAD (inits->u.ops) == NULL) return;
-  VARR_PUSH (node_t, c2m_ctx->parse_ctx->ctor_init_classes, members);
+  real_inits_p = FALSE;
+  for (node_t st = NL_HEAD (inits->u.ops); st != NULL; st = NL_NEXT (st))
+    if (NL_EL (st->u.ops, 1)->code == N_ASSIGN) real_inits_p = TRUE;
+  if (real_inits_p) VARR_PUSH (node_t, c2m_ctx->parse_ctx->ctor_init_classes, members);
   snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
   for (node_t m = NL_HEAD (members->u.ops); m != NULL; m = NL_NEXT (m)) {
     const char *fn = class_func_def_name (m);
@@ -7050,14 +7126,14 @@ static node_t setup_virtuals (c2m_ctx_t c2m_ctx, node_t cid, node_t base, node_t
     if (fn == NULL || strcmp (fn, nm) != 0) continue;
     blk = NL_EL (m->u.ops, 3);
     if (blk == NULL || blk->code != N_BLOCK || (items = NL_EL (blk->u.ops, 1)) == NULL) continue;
+    /* First, before the base constructor: the object is zero-filled, so the
+       constructor of the type being created stores the header and its bases'
+       find it set.  A virtual call in a base constructor then reaches the
+       final override, as in C# (README-OOP "Construction and destruction";
+       bugs/014). */
     st = build_header_store (c2m_ctx, cid->u.s.s, POS (m));
-    first = NL_HEAD (items->u.ops);
-    if (base_ctor_call_stmt_p (first) && NL_NEXT (first) != NULL)
-      DLIST_INSERT_BEFORE (node_t, items->u.ops, NL_NEXT (first), st);
-    else if (base_ctor_call_stmt_p (first))
-      op_append (c2m_ctx, items, st);
-    else
-      NL_PREPEND (items->u.ops, st);
+    NL_PREPEND (items->u.ops, st);
+    (void) first;
   }
   return slots;
 }
@@ -10753,6 +10829,7 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (cstr_t, parse_ctx->file_tparam_names, alloc, 16);
   parse_ctx->n_reflect_classes = 0;
   VARR_CREATE (node_t, parse_ctx->ctor_init_classes, alloc, 16);
+  VARR_CREATE (pos_t, parse_ctx->safe_nav_derefs, alloc, 16);
   parse_ctx->curr_class_base = NULL;
   parse_ctx->catch_depth = 0;
   VARR_CREATE (generic_crossref_t, generic_crossrefs, alloc, 4);
@@ -11081,6 +11158,7 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->file_class_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_class_names);
     if (parse_ctx->file_tparam_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_tparam_names);
     if (parse_ctx->ctor_init_classes != NULL) VARR_DESTROY (node_t, parse_ctx->ctor_init_classes);
+    if (parse_ctx->safe_nav_derefs != NULL) VARR_DESTROY (pos_t, parse_ctx->safe_nav_derefs);
     if (generic_crossrefs != NULL)
       VARR_DESTROY (generic_crossref_t, generic_crossrefs);
     if (generic_deferred_specs != NULL)
