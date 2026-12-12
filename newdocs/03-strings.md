@@ -1,0 +1,127 @@
+# 03 Strings
+
+`String` is a built-in type: an immutable, reference-counted, UTF-8,
+NUL-terminated string. In memory a String *is* a `char *` to its bytes,
+with an 8-byte header `{magic, count}` just before them, so it passes to
+any C function that reads a `const char *`, and **`printf("%s", s)` works
+without a cast**. (Older examples write `(char *) s` everywhere; that is
+habit, not a requirement.)
+
+Snippets: [`strings-basics.cy`](snippets/strings-basics.cy),
+[`strings-pitfalls.cy`](snippets/strings-pitfalls.cy),
+[`strings-memory.cy`](snippets/strings-memory.cy).
+
+## Making Strings
+
+```c
+String a = "literal";                 // static data, never counted or freed
+String b = buf;                       // a char * / char[] becomes a String by a copy
+String c = name + ": " + 128 + ", ratio " + 0.5;   // "rows: 128, ratio 0.5"
+String d = f"{a} + {b} = {a + b}";    // f-string: any expression in braces
+```
+
+`+` concatenates when **one operand is a String** (a `String` variable or
+a `(String)` cast); the other may be a String, a literal, a `char *` or a
+number (converted to text).
+
+## Methods
+
+These are the built-in methods (`include/string_builtins.h`):
+
+| | |
+|---|---|
+| `length()` | code points, not bytes (`"Schöne"` is 6; `strlen` gives bytes) |
+| `empty()` | 1 when the length is 0 |
+| `find(s)` | code-point index of the first match, or `(size_t) -1` |
+| `contains(s)`, `starts_with(s)`, `ends_with(s)` | 0 / 1 |
+| `equals(s)` | content equality; a null String counts as `""` |
+| `substr(pos, len)` | a negative `pos` or `len`, or `pos` past the end, throws `OutOfBoundsException`; `pos == length()` gives `""`; a `len` past the end is clamped |
+| `replace(old, new)` | every occurrence |
+| `replace(pos, len, new)` | positional, pairs with `find` |
+| `upper()`, `lower()` | **ASCII letters only**: `"grüße".upper()` is `"GRüßE"` |
+| `trim()` | |
+| `split(sep)` | a new `List<String> *` — `delete` it |
+| `detach()` | see Lifetimes |
+| `String.copy(p, n)` | static: a String from the first `n` bytes of `p` |
+| `String.attach(p)` | static: see Lifetimes |
+| `list.join(sep)` | on a `List<String>` |
+
+```c
+"hello world".find("world")          // 6
+h.replace(0, 5, "HELLO")             // "HELLO world"
+List<String> *parts = "a,b,c".split(",");
+defer delete parts;
+parts.join(" | ")                    // "a | b | c"
+```
+
+## Comparing
+
+`==` on two Strings **compares pointers**, not text. Two equal Strings
+built at run time are not `==`:
+
+```c
+String x = "abc";
+String y = (String) "ab" + "c";
+x.equals(y)      // 1
+x == y           // 0
+strcmp(x, y)     // 0
+```
+
+`List` / `Set` / `Map` compare String elements by content (`Contains`,
+`IndexOf`, keys), so `==` in your code and lookup in a collection can
+disagree. `s == 0` / `s == NULL` is a null test as usual.
+
+## Lifetimes
+
+You don't free Strings. The rules, all verified in
+[`strings-memory.cy`](snippets/strings-memory.cy):
+
+- **Reading** a String into a local (from a field, a global, a collection
+  element, a function result) gives the current scope its own reference.
+  Overwriting the field, removing the element or deleting the owner later
+  doesn't affect the local.
+- **Storing** a String in a class field, a global or a collection slot takes
+  a reference and releases the old value's.
+- A String made in a function is released when the function (or the loop
+  iteration) ends, unless it is returned, stored, or detached. A returned
+  String passes to the caller.
+- Counts are atomic: threads can share Strings ([13](13-concurrency.md)).
+
+```c
+Door *d = new Door();
+d.State = f"closed{1}";
+String was = d.State;
+d.State = "open";
+delete d;
+printf("was %s\n", was);          // was closed1
+```
+
+### Leaving and joining the automatic world
+
+| | |
+|---|---|
+| `s.detach()` | the same String, no longer released by its scope; release it with `c2m_str_drop(s)` (declare `extern void c2m_str_drop(const char *);`) |
+| `String.attach(p)` | adopt a `malloc`'d `char *` (from `strdup`, a C library). It is `realloc`'d to make room for the header, so **`p` is consumed**: don't use or free it afterwards |
+| `strdup((char *) s)` | hand a C function a buffer it will `free` |
+
+**Never `free()` a String** — not one you made, not one you detached. Its
+pointer is 8 bytes past the allocation. `examples/classy-map-bench-fibers.cy`
+still does this and aborts with "free(): invalid pointer".
+
+## Pitfalls
+
+From [`strings-pitfalls.cy`](snippets/strings-pitfalls.cy); none of these
+gets a warning.
+
+1. **`"literal" + int` is pointer arithmetic.** `"rows: " + 3` is `"s: "`;
+   `"message " + 42` points past the literal (undefined behaviour, often an
+   empty string). Write `(String) "rows: " + 3` or start from a String
+   variable. The old README's `"rows: " + 128` example is wrong.
+2. **`if (s.find(x))` is backwards:** a match at 0 is false and a miss
+   (`(size_t) -1`) is true. Use `contains`.
+3. **`==` compares pointers** (above).
+4. **`upper` / `lower` are ASCII-only** (the old README's `"Schöne Grüße"`
+   example shows full Unicode case mapping, which doesn't happen).
+5. **A String can't be indexed:** `s[1]` is an error ("subscripted value is
+   neither array nor pointer"). `((char *) s)[1]` gives a byte.
+6. **No format specs in f-strings** ([02](02-language.md)).

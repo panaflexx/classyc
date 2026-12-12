@@ -1,0 +1,135 @@
+# 05 Classes and values
+
+Snippets: [`classes-basics.cy`](snippets/classes-basics.cy),
+[`class-values.cy`](snippets/class-values.cy),
+[`class-values-errors.cy`](snippets/class-values-errors.cy),
+[`class-values-moved.cy`](snippets/class-values-moved.cy).
+
+## Two kinds of class
+
+| | plain class | polymorphic class |
+|---|---|---|
+| becomes one by | default | having a base class, a `virtual` / `abstract` method, or `[[reflect]]` |
+| layout | a C struct | a hidden type pointer first, then the fields |
+| held by value | yes: stack, field, `List<T>` element | yes, but never *as a base*: `Base b = derived;` is a slicing error |
+| methods | direct calls | direct unless `virtual` (and then devirtualized when nothing overrides) |
+
+Inheritance and dispatch are in [06](06-inheritance.md).
+
+## Members
+
+```c
+class Point {
+    double X, Y;                                         // fields
+    Point(double x, double y) { X = x; Y = y; }          // constructor
+    double Dot(Point o) { return X * o.X + Y * o.Y; }    // may take its own class by value
+    Point Scaled(double k) { return Point(X * k, Y * k); }
+    String ToString() { return f"({X}, {Y})"; }
+    static Point Origin() { return Point(0, 0); }        // Point.Origin()
+};
+```
+
+Inside a method, members are in scope bare, and `this` is the object
+pointer. A class with no constructor gets `C()`, so `C c = C();` always
+works. `~C()` is the destructor.
+
+### Properties (C# syntax)
+
+```c
+double Fahrenheit {
+    get { return celsius * 9 / 5 + 32; }
+    set { celsius = (value - 32) * 5 / 9; }
+}
+int Samples { get; set; } = 0;        // auto-property with an initializer
+String Site { get; }                  // assignable only in a constructor
+double Kelvin => celsius + 273.15;    // read-only, expression-bodied
+```
+
+No access modifiers (`private set`). Field initializers (`= 0`) run in every
+constructor. Properties can be `virtual` / `abstract` / `override`, and can
+appear in interfaces.
+
+### Object initializers
+
+```c
+Point *z = new Point(0, 0) { .Y = 9 };    // constructor first, then designators
+```
+
+Only after `new`, and only fields: a property (`.Samples = 3`) is "no field
+'Samples' to initialize", and the value form `Point p = Point(1, 2) { ... };`
+is a syntax error that blames the variable name
+(see [known issues](known-issues.md)).
+
+## new, delete, defer
+
+```c
+Temperature *t = new Temperature("roof");   // zero-filled, then the constructor
+defer delete t;                             // at scope exit
+```
+
+`new` throws `RuntimeException("out of memory")` on allocation failure.
+`delete` of null does nothing, and `delete p;` sets `p` to null. When a
+constructor throws, `new` frees the object ([08](08-exceptions.md)).
+
+## Class values are values
+
+A class held by value behaves like an `int`: assigning or passing it
+copies it, and each copy owns its own Strings, closures and nested class
+values. The compiler keeps this cheap:
+
+| | |
+|---|---|
+| `Person b = a;` | a copy; its Strings are shared by reference count, not duplicated |
+| `a` not used again afterwards | the compiler **moves** instead of copying |
+| `return local;` | a move |
+| `return field_or_global;` | a copy |
+| `f(p)` where `f` only reads `p` | a borrow: no copy |
+| `f(p)` where `f` assigns to `p` or calls a method on it | `f` gets its own copy on entry |
+| scope exit, reassignment, a discarded call result | the old value is destroyed: destructor, then Strings / Funcs / Events, then nested class values |
+
+A local `C c;` runs `C`'s default constructor. A by-value field with no
+initializer (`class Holder { Base B; }`) is default-constructed when its class
+has virtual methods (or contains such a field), so its virtual calls work;
+other fields start zero-filled. A global or `static` `Base g;` gets its type
+header, so virtual calls work, but its constructor doesn't run (there are no
+static constructors).
+
+`-Wcopy` reports each copy that remains and why:
+
+```
+class-values.cy:19:16: warning -- copies a (a Person: 1 String): it is used again
+afterwards; write `move a` if it doesn't need its value then
+```
+
+### Move-only classes
+
+A class is **move-only** if it has a destructor, or contains a `List` /
+`Map` / `Set`, an `Event`, or a move-only field. Copying one is an error;
+hand it over with `move`:
+
+```c
+Handle h = Handle(3);
+Handle k = move h;        // `Handle k = h;` is "cannot copy h: Handle is move-only"
+consume(move k);          // the callee owns a by-value move-only parameter
+```
+
+Using a value after `move` is an error ("a is used after `move a` took its
+value"). That check runs in a later pass, so it only appears once the file
+has no other errors.
+
+`[[copyable_no_release]]` on a class with a destructor keeps it copyable.
+
+### Where values aren't destroyed yet
+
+Still open (from `cy-validate/SHORTCOMINGS.md`, gotcha 10):
+
+- a call result used in a `while` / `for` / `do` condition leaks what it owns
+  (put it in a local);
+- `move obj.Field` zeroes the field, and the destructor still runs on the
+  zeroed field later;
+- in a function with `goto`, a label or `try`, and in templates, copies
+  aren't turned into moves and use-after-move isn't reported;
+- `*p = v;` / `arr[i] = v;` copy `v` but don't destroy the old value;
+- across a `throw`, stack values aren't destroyed ([08](08-exceptions.md));
+- a one-letter class name that generics use as a type parameter (`T`, `U`,
+  `K`, `V`, `G`) can't be a type argument.
