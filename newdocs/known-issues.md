@@ -16,8 +16,9 @@ None open in [`bugs/`](../bugs/). Known gaps:
 
 ## Gaps with no warning
 
-- `"literal" + int` is pointer arithmetic, even when the offset is past
-  the end of the literal ([03](03-strings.md)).
+- `"literal" + int` is pointer arithmetic. It is an error where the result
+  becomes a String, but silent where it is a `char *` (e.g. a `printf`
+  argument), even past the end of the literal ([03](03-strings.md)).
 - `==` on Strings compares pointers, while collections compare content.
 - `if (s.find(x))` reads backwards.
 - Assigning to a for-in variable over class values changes a copy (C#:
@@ -87,7 +88,7 @@ None open in [`bugs/`](../bugs/). Known gaps:
 
 | claim | reality |
 |---|---|
-| README: `"rows: " + 128` concatenates | pointer arithmetic |
+| README: `"rows: " + 128` concatenates | pointer arithmetic; a compile error when assigned to a String |
 | README: `"  Schöne Grüße  ".trim().upper()` is `SCHÖNE GRÜSSE` | `SCHöNE GRüßE` |
 | README: `b2obj --dwarf4` | no such flag; DWARF is automatic |
 | README: "`attach` ... does not emit a runtime call yet" | `String.attach(p)` works (and consumes `p`) |

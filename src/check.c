@@ -5437,6 +5437,25 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
        be emitted with a static one (no copy); a char * or char array becomes
        `__str_from (arg)`, a copy; each arm of a String ?: is treated the
        same.  Returns the replacement node, or NULL. */
+    /* `String s = "rows: " + 128;`: C pointer arithmetic on a literal (past
+       its end here) about to become a String.  The writer meant
+       concatenation: an error. */
+    static int lit_ptr_arith_p (node_t n) {
+      struct expr *e;
+      node_t a, b, num = NULL;
+      while (n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+      if (n->code != N_ADD || (e = n->attr) == NULL || e->type == NULL || e->type->mode != TM_PTR)
+        return FALSE;
+      a = NL_HEAD (n->u.ops);
+      b = NL_NEXT (a);
+      while (a->code == N_CAST) a = NL_EL (a->u.ops, 1);
+      while (b->code == N_CAST) b = NL_EL (b->u.ops, 1);
+      if (a->code == N_STR) num = b;
+      else if (b->code == N_STR) num = a;
+      return num != NULL && num->attr != NULL && ((struct expr *) num->attr)->type != NULL
+             && arithmetic_type_p (((struct expr *) num->attr)->type);
+    }
+
     static int char_ptr_string_p (struct type *t);
     static node_t try_coerce_to_string (c2m_ctx_t c2m_ctx, node_t parent, node_t arg) {
       struct expr *ae;
@@ -5469,6 +5488,10 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
         ((struct expr *) inner->attr)->str_headed_p = TRUE;
         return NULL;
       }
+      if (lit_ptr_arith_p (arg))
+        error (c2m_ctx, POS (arg),
+               "string literal + number is pointer arithmetic, not a String: "
+               "write f\"...{n}\" or (String) \"...\" + n");
       pos = POS (arg);
       args = new_pos_node (c2m_ctx, N_LIST, pos);
       call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, "__str_from", pos), args);

@@ -110,13 +110,16 @@ still does this and aborts with "free(): invalid pointer".
 
 ## Pitfalls
 
-From [`strings-pitfalls.cy`](snippets/strings-pitfalls.cy); none of these
-gets a warning.
+From [`strings-pitfalls.cy`](snippets/strings-pitfalls.cy); only the
+first gets an error, and only where it becomes a String.
 
 1. **`"literal" + int` is pointer arithmetic.** `"rows: " + 3` is `"s: "`;
-   `"message " + 42` points past the literal (undefined behaviour, often an
-   empty string). Write `(String) "rows: " + 3` or start from a String
-   variable. The old README's `"rows: " + 128` example is wrong.
+   `"message " + 42` points past the literal (undefined behaviour). Where
+   the result would become a String (`String s = "rows: " + n;`, an
+   assignment, a String argument or return) it is a compile error: "string
+   literal + number is pointer arithmetic, not a String". Passed to
+   `printf("%s", ...)` or a `char *` it is still silent C. Write
+   `(String) "rows: " + 3`, `f"rows: {n}"`, or start from a String variable.
 2. **`if (s.find(x))` is backwards:** a match at 0 is false and a miss
    (`(size_t) -1`) is true. Use `contains`.
 3. **`==` compares pointers** (above).
