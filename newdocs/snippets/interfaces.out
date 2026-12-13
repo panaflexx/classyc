@@ -1,0 +1,12 @@
+Ref<I> views (no allocation):
+  [OK]
+  <box 2>
+  size 4
+a List of views:
+  [OK]
+  <box 2>
+Any<I> owns its object:
+  [Go]
+is I x on a polymorphic object:
+  widget doesn't draw
+  widget draws --o-- 0

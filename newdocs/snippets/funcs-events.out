@@ -1,0 +1,8 @@
+g(4) = 25, empty Func == 0: 1
+hi before
+pipeline: -144
+  seen 1
+  log: 1
+  log: 2
+handlers left: 1
+empty: NullException: call of an empty Func

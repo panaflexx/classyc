@@ -1,0 +1,8 @@
+unwinding work():
+  ~Res stack value
+  plain defer
+  ~Res owned
+  ~Res defer delete
+  caught boom
+a throwing constructor:
+  the object leaks: no

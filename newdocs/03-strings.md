@@ -27,6 +27,8 @@ number, a class value/pointer with `ToString()`, or a nullable `T?`.
 
 ### Automatic `.ToString()` in f-strings and `+`
 
+([`tostring.cy`](snippets/tostring.cy))
+
 Any class (value or pointer) that defines a zero-argument `String ToString()`
 (or `char * ToString()`) formats automatically inside `f"{obj}"`,
 `f"{obj:-12s}"`, and `str + obj` — including virtual overrides and inherited

@@ -1,0 +1,9 @@
+ann bob cy | a b c
+body
+deferred 2
+deferred 1
+42 0 Kestrel unnamed
+power or default: -1
+receiver evaluated 1 time(s)
+ok=1 faction=drift type=Faction Ship* s
+host in cfg 1, nope in cfg 0

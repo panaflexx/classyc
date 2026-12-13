@@ -1,0 +1,7 @@
+Account, 2 fields: Owner:String Cents:long
+methods: Deposit/1 Greet/1
+cents 150, hi bob, I'm ann
+Account.Deposit: argument 1 is String, expected long
+{"X":1,"Y":2,"Label":"origin-ish"}
+7 8 parsed
+localhost port 8080, {"host":"localhost","port":8080,"tags":["a","b"],"debug":1}

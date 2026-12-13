@@ -1,0 +1,2 @@
+generics-errors.cy:9:5: error -- class Cage<T : Animal>: Rock does not derive from Animal
+generics-errors.cy:11:5: error -- function Measure<T : Sized>: Rock has no method Size (needed by Sized)

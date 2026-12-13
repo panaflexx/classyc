@@ -1,0 +1,3 @@
+inheritance-errors.cy:8:32: error -- Kind: cannot override a sealed method
+inheritance-errors.cy:9:22: error -- Kind hides virtual method Kind; declare it override
+inheritance-errors.cy:11:20: error -- cannot create an instance of abstract class Shape (Area is abstract)

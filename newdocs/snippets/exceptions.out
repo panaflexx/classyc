@@ -1,0 +1,12 @@
+exceptions.cy:45:26: warning -- definite division by zero
+exceptions.cy:46:26: warning -- definite out-of-bounds index (index in [5,5], length 3)
+exceptions.cy:47:26: warning -- definite null dereference (pointer proven null on this path)
+1. declined, short by 15 (a Declined, line 15)
+2. bad input, inner: ValueException: empty
+3. inner handler rethrows
+3. finally
+3. outer caught Declined
+4. ArithmeticException: division by zero
+5. OutOfBoundsException: out-of-bounds index
+6. NullException: null-pointer dereference
+7. OutOfBoundsException: out-of-bounds index

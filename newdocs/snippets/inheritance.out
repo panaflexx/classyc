@@ -1,0 +1,18 @@
+construct:
+  Shape() for r sees Kind rect
+  Shape() for s sees Kind square
+  Shape() for c sees Kind circle
+dispatch:
+  r (rect)         area  6.00  type Rect
+  [s (square)]     area  4.00  type Square
+  c (circle)       area  3.14  type Circle
+is / as:
+  r: is Rect 1, is Square 0, as Rect ok
+  s: is Rect 1, is Square 1, as Rect ok
+  c: is Rect 0, is Square 0, as Rect null
+destroy (scope exit; virtual ~Shape runs derived first):
+  ~Rect r
+  ~Shape r
+  ~Rect s
+  ~Shape s
+  ~Shape c

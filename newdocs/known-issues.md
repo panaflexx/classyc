@@ -1,12 +1,19 @@
 # Known issues
 
 Everything below was reproduced on 2026-12-11 (`oop` branch, commit
-8c8eff3). Bugs with a self-checking program are in [`bugs/`](../bugs/); each
+8c8eff3); the entries for the features added in `8def1cc` (named arguments,
+`String?`, f-string literals) on 2026-12-12. Bugs with a self-checking program are in [`bugs/`](../bugs/); each
 exits 0 once fixed (`sh bugs/run-bugs.sh`).
 
 ## Compiler and runtime bugs
 
-None open in [`bugs/`](../bugs/). Known gaps:
+Open in [`bugs/`](../bugs/):
+
+- **025** — `String? o = s;` from a `String` *variable* fails in MIR
+  generation ("undeclared reg N of func main"). From a call (`String? o =
+  f();`) and for other types (`int? y = x;`) it works.
+
+Known gaps:
 
 - A by-value field of a polymorphic class that has only parameterized
   constructors (`OnlyArg O;`) is left zero-filled: a virtual call through
@@ -20,6 +27,10 @@ None open in [`bugs/`](../bugs/). Known gaps:
   becomes a String, but silent where it is a `char *` (e.g. a `printf`
   argument), even past the end of the literal ([03](03-strings.md)).
 - `if (s.Find(x))` reads backwards.
+- `f(port = 9000)` is a C assignment, not a named argument: named arguments
+  work only in `new T(...)`. With a local `port` in scope, the call assigns it
+  and passes 9000 to the *first* parameter, silently ([02](02-language.md)).
+- `int? x = 0` has a value; `int? x = NULL` is null ([02](02-language.md)).
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).
 - A read through an alias after `delete` isn't caught statically, or by
@@ -43,6 +54,10 @@ None open in [`bugs/`](../bugs/). Known gaps:
 - f-string format specs are basic printf specs only: no `{n:5}` without a
   conversion letter, no `,` grouping, no C#-style `{x:N2}`.
 - `Upper()` / `Lower()` are ASCII-only.
+- A string literal inside f-string braces is a syntax error:
+  `f"{tls ? "https" : "http"}"` doesn't parse. Put it in a local first.
+- Named arguments only in `new T(...)`: not in value constructor calls
+  (`T(port = 1)`), functions or methods.
 - A String can't be indexed (`s[i]`); cast to `char *`.
 - Binding JSON onto a class with a `Map<K, V> *` field is a compile error.
 - Exception filters (`catch ... when`) don't exist.

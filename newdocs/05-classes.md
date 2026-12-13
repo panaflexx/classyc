@@ -54,7 +54,8 @@ appear in interfaces.
 Object initializers work on **both** heap (`new`) and value-type instances,
 with or without constructor parentheses, using C11/C++23 designated `.Name = val`
 syntax (matching C11 struct initializers) for own fields, inherited fields, and
-writable properties (auto-properties and validating setters):
+writable properties (auto-properties and validating setters)
+([`object-init.cy`](snippets/object-init.cy)):
 
 ```c
 Point *z = new Point(0, 0) { .Y = 9 };                     // heap + ctor + field
@@ -64,7 +65,9 @@ auto q   = Point { .X = 5, .Y = 6 };                       // stack value, no pa
 auto cfg = ServerCfg("api") { .Port = 8443, .Label = "v2" }; // fields + properties
 ```
 
-Initializing a read-only (`get`-only) property is a compile error. Collection
+The leading `.` is required: `T { X = 1 }` is an error ("requires a leading
+'.'"), and so is initializing a read-only (`get`-only) property
+([`object-init-errors.cy`](snippets/object-init-errors.cy)). Collection
 brace-init (`new List<int>{ 1, 2, 3 }`) continues to coexist cleanly alongside
 `new List<Point>{ Point { .X = 1, .Y = 2 } }`.
 
@@ -138,6 +141,7 @@ Still open (from `cy-validate/SHORTCOMINGS.md`, gotcha 10):
 - in a function with `goto`, a label or `try`, and in templates, copies
   aren't turned into moves and use-after-move isn't reported;
 - `*p = v;` / `arr[i] = v;` copy `v` but don't destroy the old value;
-- across a `throw`, stack values aren't destroyed ([08](08-exceptions.md));
+- across a `throw`, a stack value the compiler may move out (`x = move v;` on
+  some path) isn't destroyed; other stack values are ([08](08-exceptions.md));
 - a one-letter class name that generics use as a type parameter (`T`, `U`,
   `K`, `V`, `G`) can't be a type argument.

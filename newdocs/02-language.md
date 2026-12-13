@@ -66,7 +66,7 @@ time. `?.` works on a `String` too: `s?.Length()` is 0 for a null String.
 
 Functions, methods, constructors, static methods, and generic methods may give
 trailing parameters default values (`= expr`), evaluated at each call site when
-the argument is omitted:
+the argument is omitted ([`defaults.cy`](snippets/defaults.cy)):
 
 ```c
 String url(String host = "127.0.0.1", int port = 8080, bool tls = false);
@@ -79,7 +79,16 @@ Endpoint *p = new Endpoint(port = 9000);   // named arg fills earlier defaults
 
 Once a parameter has a default, every following parameter must also have one.
 Exact-arity overloads are preferred over defaulted ones, and virtual calls use
-the static type's declared defaults.
+the static type's declared defaults: with `Base::Size(int n = 1)` overridden as
+`Big::Size(int n = 100)`, `Size()` passes 100 through a `Big *` and 1 through a
+`Base *`.
+
+**Named arguments work only in `new` constructor calls** (`new T(port = 9000)`).
+In a value constructor call (`T(port = 9000)`) or a function or method call, `port = 9000` is an ordinary C
+assignment expression: with no local `port` it is an "undeclared identifier"
+error ([`defaults-errors.cy`](snippets/defaults-errors.cy)), and with a local
+`port` in scope it assigns that local and passes the value *positionally*, with
+no diagnostic ([known issues](known-issues.md)).
 
 ## bool and null
 
@@ -91,11 +100,13 @@ includes `<stdbool.h>` continues to work.
 ## Nullable value types (`T?`)
 
 Append `?` to any value type (`int?`, `double?`, `bool?`, `String?`, `Vec3f?`,
-`Point?`) to represent an optional value that is either null or holds a `T`:
+`Point?`) to represent an optional value that is either null or holds a `T`
+([`nullable.cy`](snippets/nullable.cy)):
 
 ```c
 int? empty;                       // defaults to null (HasValue == false)
 int? z = 0;                       // non-null zero (HasValue == true, Value == 0)
+int? n = NULL;                    // null: NULL and null make a null T?, 0 doesn't
 int? x = 42;                      // implicit wrap from T (or null / NULL)
 
 if (x.HasValue) printf("%d\n", x.Value); // .Value throws NullException when null
@@ -110,6 +121,11 @@ int px = pt?.X ?? -1;                    // ?. safe navigation on T?
 String s = f"{empty}, {x}, {pt}";        // "null, 42, (3, 4)"
 ```
 
+Testing a `T?` directly (`if (opt)`) is a compile error: use `HasValue`.
+`String` is already nullable on its own, so `String?` has two different nulls:
+`String s = null` is a null `String` (equal to `""`), while `String? t = null`
+has no value and `String? u = ""` has one.
+
 `T?` works in parameters, return types, struct/class fields, and generic
 collections (`List<int?>`, `Map<String, Vec3f?>`). Lenient dict bind casts
 keep the `(T)? d` syntax (question mark after the closing parenthesis) so they
@@ -119,7 +135,7 @@ stay unambiguous from `(T?) expr`.
 
 Fixed-length math vectors (`N` in `2..16`, arithmetic scalar `T`) are built
 into the compiler with exact packed C struct layout (`sizeof(vec<float, 3>) == 12`,
-ABI-compatible with C graphics libraries):
+ABI-compatible with C graphics libraries) ([`vectors.cy`](snippets/vectors.cy)):
 
 ```c
 typedef vec<float, 3> Vec3f;
@@ -135,6 +151,9 @@ auto xy = c.xy;                       // read-only swizzles (.xy, .rgb, .zyx)
 auto f  = (Vec3f) Vec3i(1, 2, 3);     // explicit lane-wise cast (or Vec3f(iv))
 float dp = a.Dot(b);                  // Dot, Cross (3D), Length, Normalize, Min, Max, Clamp, Lerp
 ```
+
+Indexing (`v[i]`) is bounds-checked, and integer division by a zero lane
+throws `ArithmeticException`.
 
 `include/vec.h` adds standard aliases (`Vec2f`..`Vec4f`, `Vec2d`..`Vec4d`,
 `Vec2i`..`Vec4i`, `Vec4u8`), `Color`/`Colors`, and column-major `Mat4f`

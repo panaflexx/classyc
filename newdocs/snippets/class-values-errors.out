@@ -1,0 +1,3 @@
+class-values-errors.cy:11:16: error -- cannot copy a: Handle is move-only (it has a destructor); use `move a` to hand it over
+class-values-errors.cy:14:10: error -- cannot copy-initialize collection '__generic_List_int' (shallow copy would double-free); use default construction, Name(...), `move`, or a by-value return
+class-values-errors.cy:16:15: error -- cannot copy a Circle into a Shape value (slicing); use a Shape* pointer

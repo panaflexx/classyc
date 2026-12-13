@@ -1,0 +1,11 @@
+ownership.cy:11:5: warning -- leak: `b` allocated by `new T(...)` is still owned at the end of this function but never `delete`d, returned, or stored elsewhere
+  hint: add `defer delete b;` right after this declaration, or mark the binding `unowned` to silence this check
+owned is released at scope exit:
+  view 2
+  ~Box 2
+defer delete:
+  ~Box 3
+delete nulls the variable, so a second delete is a no-op:
+  ~Box 4
+  u is null
+  leaky uses 1

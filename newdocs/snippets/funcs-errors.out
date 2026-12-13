@@ -1,0 +1,3 @@
+funcs-errors.cy:7:33: error -- cannot assign to captured variable 'count': a lambda captures a copy, made when it is created
+funcs-errors.cy:9:30: error -- lambda captures 'h' by value, but class Handle has a destructor: capture a pointer instead
+funcs-errors.cy:11:5: error -- an Event can't be assigned or copied: use += and -= to change its handlers

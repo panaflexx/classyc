@@ -1,0 +1,4 @@
+p=(3, 4) q=(6, 8) p.q=50
+roof: 100 C = 212 F = 373.15 K, samples 1
+z = (0, 9)
+cellar samples 0, 10 C

@@ -39,6 +39,7 @@ shows up too.
 | [14 Libraries](14-libraries.md) | `file.h`, `sqlite.h` and the other bundled headers |
 | [Known issues](known-issues.md) | every defect and doc mismatch found while writing these pages |
 | [Status](status.md) | test-suite, example and benchmark results for this snapshot |
+| [Language review](CLASSYC_LANGUAGE_REVIEW.md) | design review: strengths, footguns, suggested next steps |
 
 ## Thirty-second tour
 

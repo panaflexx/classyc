@@ -1,0 +1,8 @@
+class-values.cy:19:16: warning -- copies a (a Person: 1 String): it is used again afterwards; write `move a` if it doesn't need its value then
+a=p1 b=changed len=2
+c=p1
+handles:
+  consume 3
+  close 3
+  close 4
+end of main

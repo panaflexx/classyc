@@ -1,0 +1,10 @@
+evens 3, doubled: 4 8 12; sum via ForEach: 21
+Take(3) 3, Find(x==4) 4, Find miss 0, Any(>5) 1, All(>0) 1
+Map(x*0.5)[1] = 1, Select: n1 n2, sorted desc first 6
+tags 2, has rust 1: c rust
+Ada 37, Bob -1, has Alan 1
+Get: KeyException: missing key in Map
+  Ada -> 37
+  Alan -> 41
+Kestrel speed 15 (the local copy still 10)
+json: [1,2,3,4,5,6]

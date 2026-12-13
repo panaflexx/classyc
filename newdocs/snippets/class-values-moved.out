@@ -1,0 +1,1 @@
+class-values-moved.cy:7:12: error -- a is used after `move a` (line 6) took its value; assign it a new value first

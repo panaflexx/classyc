@@ -1,0 +1,4 @@
+Unhandled IOException: no path at exceptions-uncaught.cy:6
+  at Loader.Load(Loader* this, String path)  [exceptions-uncaught.cy:6]
+  at run(Loader* l)  [exceptions-uncaught.cy:8]
+  at main()  [exceptions-uncaught.cy:11]

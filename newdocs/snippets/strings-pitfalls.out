@@ -1,0 +1,5 @@
+[s: ] [rows: 3]
+if-find hello: 0, contains: 1
+== 1, equals 1, null 0, ptr 0
+GRüßE
+byte 1: e

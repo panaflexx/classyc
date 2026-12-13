@@ -1,0 +1,2 @@
+object-init-errors.cy:12:21: error -- object initializer member 'X' requires a leading '.' (write '.X = ...')
+object-init-errors.cy:13:22: error -- property 'Site' of class 'Temp' is read-only

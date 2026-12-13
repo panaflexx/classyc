@@ -30,7 +30,7 @@ The `8def1cc` batch closes several items this review originally raised: naming i
 ### New features (`8def1cc`): design notes
 
 1. **Named arguments collide with C assignment expressions** ([02-language.md](02-language.md))
-   - Named arguments (`new Endpoint(port = 9000)`) work for **constructors**, and correctly ignore a local of the same name. They are **not** supported for free functions: `mk(port = 9000)` with no local `port` is "undeclared identifier port".
+   - Named arguments (`new Endpoint(port = 9000)`) work only in **`new` constructor calls**, and there they correctly ignore a local of the same name. They are **not** supported in value constructor calls (`T(port = 9000)`), functions or methods: `mk(port = 9000)` with no local `port` is "undeclared identifier port".
    - Worse, with a local `port` in scope, `mk(port = 9000)` compiles silently as C: it assigns `port = 9000` and passes 9000 *positionally* to the first parameter (`sketch/review-probe/named-vs-assign.cy` prints `r=900002 port=9000`). The same call means different things for a constructor and for a function.
    - *Recommendation:* use a syntax that can't be C, such as C#'s `port: 9000`, for every call kind; or at least warn when an assignment used as a call argument targets a name that matches a parameter of the callee.
 
@@ -42,7 +42,7 @@ The `8def1cc` batch closes several items this review originally raised: naming i
    - `int? z = 0` is a non-null zero while `int? n = NULL` is null. C programmers treat `0` and `NULL` as interchangeable, so this is easy to get backwards. Testing a `T?` in `if (opt)` is a compile error, which is the right call.
    - `String` is already nullable, so `String?` adds a second null: `String s = null` is a null `String` (equal to `""`), while `String? t = null` has `HasValue == false` and `String? u = ""` has `HasValue == true`.
    - *Recommendation:* document the `0`/`NULL` distinction prominently and consider a warning for `T? x = 0` when `T` is integral; decide whether `String?` should exist or whether `String` itself should become the nullable form.
-   - **Bug:** initializing a `String?` from a `String` *variable* (`String s = "hi"; String? o = s;`) fails in MIR generation with "undeclared reg N of func main" at every `-O` level (`sketch/review-probe/n6.cy`). `int? y = x` and `String? o = f()` both work.
+   - **Bug:** initializing a `String?` from a `String` *variable* (`String s = "hi"; String? o = s;`) fails in MIR generation with "undeclared reg N of func main" at every `-O` level ([`bugs/025-nullable-string-from-var.cy`](../bugs/025-nullable-string-from-var.cy)). `int? y = x` and `String? o = f()` both work.
 
 4. **Doc/test drift on the new features**
    - The `8def1cc` commit message says both `.Name = val` and `Name = val` are accepted in object initializers; the compiler accepts only the dotted form, which is what [05-classes.md](05-classes.md) documents.
@@ -135,7 +135,7 @@ These compile cleanly (or with no warning) and produce surprising behavior or me
 
 - ~~Make `true` and `false` built-in without `<stdbool.h>`.~~ Done in `8def1cc`.
 - Fix the `String? o = s;` MIR "undeclared reg" failure (§1 "New features", item 3).
-- Warn when a call argument is an assignment to a name that matches one of the callee's parameters (§1 "New features", item 1), and support named arguments on free functions and methods, not only constructors.
+- Warn when a call argument is an assignment to a name that matches one of the callee's parameters (§1 "New features", item 1), and support named arguments in value constructor calls, functions and methods, not only `new T(...)`.
 - Fix `classyc-aot.sh` flag parsing so `-fobject-guards`, `-fsafety-errors`, `-Wcopy`, and `-g*` route to `classyc` instead of failing at `gcc` link time ([01-tools.md](01-tools.md)).
 - Warn on `if (s.Find(x))` (boolean test of `Find()` result) — a classic trap ([03-strings.md](03-strings.md)).
 - Return `List<String>` by value from `String.Split()` and `List<dict>` by value from `db.Query()`.

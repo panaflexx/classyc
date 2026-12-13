@@ -1,0 +1,10 @@
+[SCHöNE GRüßE] length 12 code points, 15 bytes
+rows: 128, ratio 0.5
+3 + 4 = 7 {not interpolated}
+find: 6, missing: 1, contains: 1
+starts/ends: 1 1
+a/b/c | HELLO world
+substr: world, lower: mixed
+3 parts, joined: a | b | c
+equals 1, == 1, != 0, strcmp 0
+switch 2

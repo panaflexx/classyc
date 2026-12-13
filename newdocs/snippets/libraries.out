@@ -1,0 +1,7 @@
+14 bytes, exists 1:
+one
+two
+three
+#1 Ada
+#2 Alan
+error: execute/prepare: no such table: nope
