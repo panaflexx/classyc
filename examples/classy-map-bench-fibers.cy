@@ -23,11 +23,14 @@
  *   ./classyc-aot.sh -I include -ffibers examples/classy-map-bench-fibers.cy -o /tmp/mapbench
  * Tune N:        -DBENCH_N=1000000
  * Tune workers:  --workers=8   (default 4; 1 = single-thread scheduler)
+ * @flags: -ffibers
  */
 
 #include "map.h"
 #include "chan.h"
 #include <time.h>
+
+extern void c2m_str_drop(const char *s);
 
 #ifndef BENCH_N
 #define BENCH_N 100000
@@ -219,7 +222,7 @@ int main(int argc, char **argv) {
     printf("  remove   : %9.2f ms   %6.2f M ops/s\n", sdel,  mops(g_n, sdel));
 
     for (long w = 0; w < g_workers; w++) delete g_smaps[w];
-    for (long i = 0; i < g_n; i++) free((void*) g_skeys[i]);
+    for (long i = 0; i < g_n; i++) c2m_str_drop(g_skeys[i]);
     free((void*) g_skeys);
 
     if (failures == 0) printf("\n=== all checks passed ===\n");

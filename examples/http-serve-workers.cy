@@ -22,6 +22,8 @@
  *       examples/http-serve-workers.cy \
  *       examples/http_crud/main.cy examples/http_crud/items.cy \
  *       -eg -- workers --workers=4
+ *
+ * @expect: skip  (multi-TU server module; no main(), linked with an app)
  */
 
 #include "httpserve.h"

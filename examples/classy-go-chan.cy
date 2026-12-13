@@ -16,7 +16,9 @@
  *
  * JIT:  ./bin/classyc -I include -ffibers examples/classy-go-chan.cy -eg
  * AOT:  ./classyc-aot.sh -I include -ffibers examples/classy-go-chan.cy -o /tmp/gochan && /tmp/gochan
+ * @flags: -ffibers
  */
+#include <stdio.h>
 #include "chan.h"
 #include <stdatomic.h>
 

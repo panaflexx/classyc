@@ -8,20 +8,10 @@ are for comparison between rows, not absolute.
 |---|---|
 | `cy-validate/run-validate.sh` | **98 / 98** files pass (val-090..096 added for PascalCase, bool/vec, ToString/T?, defaults/object initializers, Unicode case, String ops/ordering, `Chan<T>` value ownership) |
 | `cy-validate/run-diag.sh` | **8 / 8** pass (`string-switch.cy`, `method-without-call.cy` added) |
-| `examples/run-examples.sh` | 107 as expected, 7 skipped by design, 5 "problems" — all flag or stale-example issues, see below |
+| `examples/run-examples.sh` | **111 / 111** matched expectation, 8 skipped by design (servers/interactive/multi-TU), **0 problems** |
 | `cy-bench/run-bench.sh` | all 10 runs complete (`bench-vec.cy` added), every bench prints OK |
 | `bugs/run-bugs.sh` | **38 / 40** exit 0 (39 fixed; `032` exits 1 on purpose with an uncaught exception pointing at its throw line; `034`, macros inside f-string braces, is `WONTFIX`). Fixed 2026-12-11..13: `003`, `004`, `012`–`014`, `016`–`033`, `035`–`042`; `007` and `015` became diag tests |
 | `newdocs/check.sh` | **38 / 38** snippets match (`static-fields.cy`, defaults, nullable, vectors, object initializers, ToString, lazy generic methods added) |
-
-## The five example "problems"
-
-| example | cause | with the right flags |
-|---|---|---|
-| `classy-go-chan.cy` | needs `-ffibers` | passes |
-| `classy-cchan.cy` | needs `-I ext/ccchan` | passes |
-| `classy-map-bench-fibers.cy` | needs `-ffibers`; then `free()` on detached Strings | aborts: "free(): invalid pointer" |
-| `classy-cchan-fibers.cy` | needs `-I ext/ccchan`; minicoro's `__asm__` | doesn't compile on aarch64 |
-| `http-serve-workers.cy` | a server part, needs an app, `-ffibers`, `-l sqlite3` | not meant to run alone |
 
 ## Benchmarks (ns per operation)
 

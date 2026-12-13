@@ -36,9 +36,10 @@ cy_sched_shutdown();
 
 The snippet ran 20 times without a difference.
 
-`ext/ccchan/` has the C channel library underneath. Using it directly from
-ClassyC with `minicoro.h` (`examples/classy-cchan-fibers.cy`) doesn't
-compile on aarch64: classyc can't parse minicoro's top-level `__asm__`.
+`ext/ccchan/` has `minicoro.h` (used by `cyfiber.h`) and the standalone
+`cchan.h` library. Examples that embed `minicoro.h` directly in ClassyC
+(`examples/classy-cchan-fibers.cy`) define `MCO_USE_UCONTEXT` so they compile
+portably without top-level `__asm__`.
 
 ## Threads
 

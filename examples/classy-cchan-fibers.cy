@@ -27,9 +27,11 @@
  * minicoro's default TLS path works without MCO_PTHREAD_TLS.
  * Pthreads resolve from the host `classyc` process — no -l pthread needed.
  *
+ * @flags: -I ext/ccchan -w
  * @expect: exit 0 and print "FIBER CHANNEL SMOKE PASSED"
  */
 
+#define MCO_USE_UCONTEXT
 #define MINICORO_IMPL
 #include "minicoro.h"
 

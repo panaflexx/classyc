@@ -7,6 +7,7 @@
 #     // @expect: fail     clean error exit (compile or run 1..127)
 #     // @expect: crash    signal termination (exit >= 128)
 #     // @expect: skip     do not run from this harness
+#     // @flags: ...       extra compiler flags for this example only (e.g. -ffibers)
 #
 # First match wins.  Files without a directive default to pass.
 #
@@ -61,20 +62,26 @@ is_signal_exit() {
     [ "$s" -ge 128 ] 2>/dev/null
 }
 
+flags_for() {
+    local file="$1"
+    sed -n 's/.*@flags:[[:space:]]*\([^*]*\).*/\1/p' "$file" 2>/dev/null | head -n 1
+}
+
 run_one() {
     local example="$1"
-    local base
+    local base extra
     base=$(basename "$example")
+    extra=$(flags_for "$example")
 
     # Docsearch: non-interactive smoke (tiny cap so the harness stays quick).
     if [ "$base" = "classy-docsearch.cy" ]; then
         DOCSEARCH_BATCH=1 DOCSEARCH_MAX=80 DOCSEARCH_CDB=/tmp/classy-docsearch-harness.cdb \
-            "$CLASSYC" -I include -g "$example" -eg
+            "$CLASSYC" -I include -g $extra "$example" -eg
         return $?
     fi
 
     # SQLite examples need -l sqlite3; harmless for others that don't resolve it.
-    "$CLASSYC" -I include -l sqlite3 -g "$example" -eg
+    "$CLASSYC" -I include -l sqlite3 -g $extra "$example" -eg
     return $?
 }
 

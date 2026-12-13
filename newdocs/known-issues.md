@@ -78,17 +78,6 @@ Known gaps:
 
 ## Examples and tests
 
-- `examples/run-examples.sh` runs every file with the same flags, so five
-  examples "fail" for lack of flags: `classy-go-chan.cy`,
-  `classy-map-bench-fibers.cy` and `http-serve-workers.cy` need `-ffibers`
-  (the last also needs `-l sqlite3` and an app); `classy-cchan.cy` and
-  `classy-cchan-fibers.cy` need `-I ext/ccchan`. With the right flags
-  `classy-go-chan` and `classy-cchan` pass.
-- `classy-map-bench-fibers.cy` calls `free()` on detached Strings and
-  aborts ("free(): invalid pointer"); since refcounting that must be
-  `c2m_str_drop`.
-- `classy-cchan-fibers.cy` can't compile on aarch64 (minicoro's top-level
-  `__asm__`).
 - `classy-safety2.cy` says `-fexceptions` is needed (it is the default).
 
 ## Old docs that are wrong now

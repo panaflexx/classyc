@@ -17,6 +17,7 @@
  *   - -w quiets false-positive ownership warnings inside cchan.h's free paths
  *     when the ClassyC analyzer walks the included implementation.
  *
+ * @flags: -I ext/ccchan -w
  * @expect: exit 0 and print "ALL CHANNEL SMOKES PASSED"
  */
 
