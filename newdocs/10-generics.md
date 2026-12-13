@@ -19,7 +19,9 @@ class Calc { static T Pick<T>(T a, T b, int first) { ... } };   // generic metho
 ```
 
 Type arguments are inferred from the arguments, including `T *x`
-parameters and `List<T>` arguments.
+parameters and `List<T>` arguments.  They can also be given explicitly,
+for functions as for methods: `Max<double>(1, 2.5)` converts `1`, and a
+`T` that appears only in the return type needs it (`Zero<int>()`).
 
 ## Methods are checked when used
 

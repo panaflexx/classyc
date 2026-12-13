@@ -84,10 +84,16 @@ static inline int set_eq_strkey(const void* a, const void* b, size_t n) {
 /* ───────────────────────────── Set<T> ───────────────────────────── */
 
 class Set<T> {
-    /* Dense array of live elements (for O(1) Get + for-in) */
+    /* Dense array of elements in insertion order (for O(1) Get + for-in).
+     * Remove leaves a hole, as in Map (see map.h): elements occupy
+     * [0, top), `holes` of them dead (dead[i]); `count` is the live count;
+     * compact() runs before positional access and when the array fills. */
     T*   dense;
     int  count;
     int  capacity;
+    int  top;
+    int  holes;
+    unsigned char* dead;
 
     /* Hash table: stores indices into dense[], or -1 (empty) / -2 (tombstone) */
     int* table;
@@ -138,8 +144,31 @@ class Set<T> {
         if (old) free((void*)old);
     }
 
-    /* Keep the table below a 0.7 load factor (integer math: used+1 >= cap*0.7). */
+    /* Squeeze out removed elements, keeping order, and rebuild the table. */
+    void compact() {
+        if (this->holes == 0) return;
+        int j = 0;
+        for (int i = 0; i < this->top; i++) {
+            if (*(this->dead + i)) { *(this->dead + i) = 0; continue; }
+            if (i != j) memcpy((void*)(this->dense + j), (void*)(this->dense + i), sizeof(T));
+            j++;
+        }
+        if (this->top > j) memset((void*)(this->dense + j), 0, sizeof(T) * (this->top - j));
+        this->top = j;
+        this->holes = 0;
+        for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;
+        this->used = 0;
+        for (int i = 0; i < j; i++) {
+            int slot = this->find_slot(*(this->dense + i));
+            this->table[slot] = i;
+            this->used++;
+        }
+    }
+
+    /* Keep the table below a 0.7 load factor (integer math: used+1 >= cap*0.7).
+     * A full array with holes is compacted rather than grown. */
     void ensure_table() {
+        if (this->holes > 0 && this->top == this->capacity) this->compact();
         if (this->table_cap == 0 || (this->used + 1) * 10 >= this->table_cap * 7)
             this->grow_table();
     }
@@ -149,6 +178,9 @@ class Set<T> {
         this->capacity = cap > 4 ? cap : 4;
         this->dense    = (T*)malloc(sizeof(T) * this->capacity);
         this->_owns_ptrs = 0;
+        this->top   = 0;
+        this->holes = 0;
+        this->dead  = (unsigned char*)calloc((size_t)this->capacity, 1);
 
         this->table_cap = 16;
         while (this->table_cap < this->capacity * 2) this->table_cap *= 2;
@@ -186,9 +218,11 @@ class Set<T> {
     }
 
     ~Set() {
-        for (int i = 0; i < this->count; i++) this->destroy_at(i);
+        for (int i = 0; i < this->top; i++)
+            if (!*(this->dead + i)) this->destroy_at(i);
         if (this->dense) free((void*)this->dense);
         if (this->table) free((void*)this->table);
+        if (this->dead)  free((void*)this->dead);
     }
 
     /* ───────────────────── Core API ───────────────────── */
@@ -218,14 +252,18 @@ class Set<T> {
         int slot = this->find_slot(item);
         if (this->table[slot] >= 0) return 0;   /* duplicate */
 
-        if (this->count == this->capacity) {
+        if (this->top == this->capacity) {
+            int old_cap = this->capacity;
             this->capacity *= 2;
             this->dense = (T*)realloc((void*)this->dense, sizeof(T) * this->capacity);
+            this->dead = (unsigned char*)realloc((void*)this->dead, (size_t)this->capacity);
+            if (this->dead) memset((void*)(this->dead + old_cap), 0, (size_t)(this->capacity - old_cap));
         }
-        int idx = this->count;
+        int idx = this->top;
         *(this->dense + idx) = move item;
         __adopt(*(this->dense + idx));
         this->count++;
+        this->top++;
 
         this->table[slot] = idx;
         this->used++;
@@ -251,39 +289,43 @@ class Set<T> {
 
         this->destroy_at(idx);
 
-        /* Swap-remove from dense and repoint the moved element's slot.
-         * Probe for the dense index `last` rather than by key: once
-         * dense[idx] holds the moved element, find_slot would stop at `slot`
-         * (about to become a tombstone) and the survivor's real slot would
-         * keep pointing past the end. */
-        int last = this->count - 1;
-        if (idx != last) {
-            *(this->dense + idx) = move *(this->dense + last);
-            uint64_t h = SET_HASH(*(this->dense + idx));
-            int mask = this->table_cap - 1;
-            int i = (int)(h & (uint64_t)mask);
-            int step = 1;
-            while (this->table[i] != last) {
-                i = (i + step) & mask;
-                step++;
-            }
-            this->table[i] = idx;
-        }
-        memset((void*)(this->dense + last), 0, sizeof(T));
+        /* Leave a hole so the survivors keep insertion order (bugs/045);
+         * trailing holes are trimmed now, the rest at the next compact(). */
+        memset((void*)(this->dense + idx), 0, sizeof(T));
+        *(this->dead + idx) = 1;
+        this->holes++;
         this->count--;
+        while (this->top > 0 && *(this->dead + (this->top - 1))) {
+            *(this->dead + (this->top - 1)) = 0;
+            this->top--;
+            this->holes--;
+        }
 
         this->table[slot] = -2;   /* tombstone */
         return 1;
     }
 
-    T Get(int index) const { return __share(this->dense[index]); }
-    T First() const { return __share(this->dense[0]); }
-    T Last()  const { return __share(this->dense[this->count - 1]); }
+    T Get(int index) const {
+        if (this->holes) this->compact();
+        return __share(this->dense[index]);
+    }
+    T First() const {
+        if (this->holes) this->compact();
+        return __share(this->dense[0]);
+    }
+    T Last() const {
+        if (this->holes) this->compact();
+        return __share(this->dense[this->count - 1]);
+    }
 
     void Clear() {
-        for (int i = 0; i < this->count; i++) this->destroy_at(i);
-        if (this->dense && this->count > 0) memset((void*)this->dense, 0, sizeof(T) * this->count);
+        for (int i = 0; i < this->top; i++)
+            if (!*(this->dead + i)) this->destroy_at(i);
+        if (this->dense && this->top > 0) memset((void*)this->dense, 0, sizeof(T) * this->top);
+        if (this->dead && this->top > 0) memset((void*)this->dead, 0, (size_t)this->top);
         this->count = 0;
+        this->top   = 0;
+        this->holes = 0;
         this->used  = 0;
         for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;
     }
@@ -291,6 +333,7 @@ class Set<T> {
     /* ───────────────────── Set operations ───────────────────── */
 
     Set<T> Union(Set<T>* other) const {
+        if (this->holes) this->compact();
         auto r = Set<T>(this->count + other->Count());
         for (int i = 0; i < this->count; i++)        r.Add(this->dense[i]);
         for (int i = 0; i < other->Count(); i++)     r.Add(other->Get(i));
@@ -298,6 +341,7 @@ class Set<T> {
     }
 
     Set<T> Intersect(Set<T>* other) const {
+        if (this->holes) this->compact();
         auto r = Set<T>(this->count);
         for (int i = 0; i < this->count; i++) {
             T v = this->dense[i];
@@ -307,6 +351,7 @@ class Set<T> {
     }
 
     Set<T> Difference(Set<T>* other) const {
+        if (this->holes) this->compact();
         auto r = Set<T>(this->count);
         for (int i = 0; i < this->count; i++) {
             T v = this->dense[i];
@@ -316,6 +361,7 @@ class Set<T> {
     }
 
     int IsSubsetOf(Set<T>* other) const {
+        if (this->holes) this->compact();
         if (this->count > other->Count()) return 0;
         for (int i = 0; i < this->count; i++)
             if (!other->Contains(this->dense[i])) return 0;
@@ -323,6 +369,7 @@ class Set<T> {
     }
 
     int Equals(Set<T>* other) const {
+        if (this->holes) this->compact();
         if (this->count != other->Count()) return 0;
         for (int i = 0; i < this->count; i++)
             if (!other->Contains(this->dense[i])) return 0;
@@ -332,10 +379,12 @@ class Set<T> {
     /* ───────────────────── Higher-order ───────────────────── */
 
     void ForEach(void(*action)(T)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         for (int i = 0; i < this->count; i++) action(this->dense[i]);
     }
 
     Set<T> Filter(int(*pred)(T)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto r = Set<T>(this->count);
         for (int i = 0; i < this->count; i++)
             if (pred(this->dense[i])) r.Add(this->dense[i]);

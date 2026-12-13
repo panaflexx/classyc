@@ -88,7 +88,10 @@ ages.Get("Bob")                  // throws KeyException: "missing key in Map"
 for (auto k, v in ages) ...      // insertion order
 ```
 
-String keys hash and compare by content. Also: `TryAdd AddOrUpdate
+String keys hash and compare by content. Order is insertion order, and
+`Remove` keeps it: later entries stay in place, and `KeyAt(i)` / `ValAt(i)`
+count only live entries. Removing during a `for-in` over the same Map or
+Set is not supported: collect the keys first. Also: `TryAdd AddOrUpdate
 GetOrAdd TryGet Remove Contains ContainsValue Keys Values KeyAt ValAt
 Where WhereKeys WhereValues SelectKeys<G> SelectValues<W> GroupBy<G> Merge
 Copy ToDict ToJson`.

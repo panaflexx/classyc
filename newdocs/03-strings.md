@@ -25,6 +25,9 @@ String e = f"{ratio:.2f} {n:04d}";    // with a printf spec (02-language.md)
 a `(String)` cast); the other may be a String, a literal, a `char *`, a
 number, a class value/pointer with `ToString()`, or a nullable `T?`.
 `s += x` is `s = s + x`, on a variable, field, property or element.
+`(String) x` gives the same text as `"" + x` for a number, a class with
+`ToString()` or a `T?` (`(String) 42` is `"42"`); `(String) 0` is the null
+String, and a cast of a pointer or class without `ToString()` is an error.
 
 ### Automatic `.ToString()` in f-strings and `+`
 
@@ -63,7 +66,7 @@ These are the built-in methods (`include/string_builtins.h`):
 | `Equals(s)` | content equality; a null String counts as `""` |
 | `Substr(pos, len)` | a negative `pos` or `len`, or `pos` past the end, throws `OutOfBoundsException`; `pos == Length()` gives `""`; a `len` past the end is clamped |
 | `Replace(old, new)` | every occurrence |
-| `Replace(pos, len, new)` | positional, pairs with `Find` |
+| `Replace(pos, len, new)` | positional (code points), pairs with `Find`; returns a new String like the others |
 | `Upper()`, `Lower()` | Unicode, one character to one (like C#'s `ToUpperInvariant`): `"grüße".Upper()` is `"GRÜßE"` |
 | `Trim()` | |
 | `Split(sep)` | a new `List<String> *` — `delete` it |

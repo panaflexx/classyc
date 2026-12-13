@@ -2657,7 +2657,40 @@ static void pre_out (c2m_ctx_t c2m_ctx, token_t t) {
     for (s = last_t->repr + last_t_quot_off; *s != 0; s++) VARR_PUSH (char, temp_string, *s);
     assert (VARR_LAST (char, temp_string) == '"');
     VARR_POP (char, temp_string);
-    for (s = t->repr + t_quot_off + 1; *s != 0; s++) VARR_PUSH (char, temp_string, *s);
+    s = t->repr + t_quot_off + 1;
+    /* Escapes are processed per literal before concatenation (C phases 5,
+       6): when the first literal ends in an open-ended escape (\x..., or
+       an octal one under 3 digits) and the second starts with a hex digit,
+       spell that digit as a 3-digit octal escape (which cannot run on) so
+       the escape stops at the literal's end (bugs/049). */
+    if (isxdigit ((unsigned char) *s) && *s != '"') {
+      const char *b = last_t->repr + last_t_quot_off + 1, *e = b + strlen (b) - 1;
+      int open_p = FALSE;
+      for (const char *q = b; q < e; q++) {
+        if (*q != '\\') continue;
+        if (q[1] == 'x' || q[1] == 'X') {
+          const char *r = q + 2;
+          while (r < e && isxdigit ((unsigned char) *r)) r++;
+          open_p = r == e;
+          q = r - 1;
+        } else if (q[1] >= '0' && q[1] <= '7') {
+          const char *r = q + 1;
+          while (r < e && r < q + 4 && *r >= '0' && *r <= '7') r++;
+          open_p = r == e && r < q + 4;
+          q = r - 1;
+        } else {
+          open_p = FALSE;
+          q++;
+        }
+      }
+      if (open_p) {
+        char hex[8];
+        snprintf (hex, sizeof (hex), "\\%03o", (unsigned char) *s);
+        for (const char *h = hex; *h != 0; h++) VARR_PUSH (char, temp_string, *h);
+        s++;
+      }
+    }
+    for (; *s != 0; s++) VARR_PUSH (char, temp_string, *s);
     t = last_t;
     assert (VARR_LAST (char, temp_string) == '"');
     VARR_PUSH (char, temp_string, '\0');

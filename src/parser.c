@@ -187,7 +187,9 @@ typedef enum {
     N_CATCH,    /* catch(Class? var) { handler } — a single clause of an N_TRY */
     N_THROW,    /* throw(id, message) → cy_exc_throw(longjmp frame)            */
     N_GO,       /* go f(args); — spawn a fiber (-ffibers) → cy_spawn8 pack     */
-    N_AWAIT     /* await [expr]; — pure cooperative yield (-ffibers) → cy_yield */
+    N_AWAIT,    /* await [expr]; — pure cooperative yield (-ffibers) → cy_yield */
+    N_TARGS     /* Name<T, ...>(args): the explicit type arguments of a generic
+                   function call, an extra N_CALL child; check removes it */
   } node_code_t;
 
 #undef REP_SEP
@@ -4881,14 +4883,53 @@ D (primary_expr) {
     record_stop (c2m_ctx, g_mark, TRUE); /* not Name<...>: rewind */
   }
 
-  /* Explicit type arguments on a generic function call (Max<int>(3, 5)) are
-     not yet supported at the call site — type inference (Max(3, 5)) handles
-     the common case.  The parse-time detection of `Name<` for generic classes
-     above does not fire for generic functions because materializing a
-     specialization at parse time would not be checked before the call site
-     (the check phase processes module items in order, and the specialization
-     would be injected after the calling item).  Inference at check time avoids
-     this by materializing in-place via materialize_pending_specs. */
+  /* Explicit type arguments on a generic function call: Max<int>(3, 5),
+     Zero<double>().  Specializing here would inject the function after the
+     calling item, so the type arguments ride on the call as an N_TARGS child
+     and check specializes in place, as it does for inferred ones (bugs/046).
+     Committed only for `Name<types>(`; anything else rewinds. */
+  if (C (T_ID) && curr_token->repr != NULL && is_generic_fn_p (c2m_ctx, curr_token->repr)
+      && !is_generic_class_p (c2m_ctx, curr_token->repr)) {
+    size_t f_mark = record_start (c2m_ctx);
+    pos_t f_pos = curr_token->pos;
+    node_t f_id;
+    MN (T_ID, f_id);
+    if (C (T_CMP) && curr_token->node_code == N_LT) {
+      node_t targs = new_pos_node (c2m_ctx, N_TARGS, f_pos);
+      int ok = 1;
+      M (T_CMP); /* '<' */
+      do {
+        node_t ta = parse_generic_type_arg (c2m_ctx);
+        if (ta == NULL) { ok = 0; break; }
+        op_append (c2m_ctx, targs, ta);
+      } while (M (','));
+      extern int c2m_pending_extra_gt;
+      int closed_p = 0;
+      if (ok && c2m_pending_extra_gt) { /* Wrap<List<int>>: `>>` closed both */
+        c2m_pending_extra_gt = 0;
+        closed_p = 1;
+      } else if (ok && C (T_CMP) && curr_token->node_code == N_GT) {
+        M (T_CMP); /* '>' */
+        closed_p = 1;
+      }
+      if (closed_p) {
+        if (C ('(')) {
+          node_t call;
+          record_stop (c2m_ctx, f_mark, FALSE); /* commit */
+          r = f_id;
+          PA (post_expr_part, r);
+          /* The call is innermost in the postfix chain: N_CALL (f_id, args). */
+          for (call = r; call != NULL && call != f_id; call = NL_HEAD (call->u.ops))
+            if (call->code == N_CALL && NL_HEAD (call->u.ops) == f_id) {
+              op_append (c2m_ctx, call, targs);
+              break;
+            }
+          return r;
+        }
+      }
+    }
+    record_stop (c2m_ctx, f_mark, TRUE); /* not Name<types>(: rewind */
+  }
 
   	if (MN (T_ID, r) || MN (T_NUMBER, r) || MN (T_CH, r) || MN (T_STR, r)) {
   	    return r;

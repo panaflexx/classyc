@@ -1224,6 +1224,39 @@ static void atomic_store_mem (c2m_ctx_t c2m_ctx, op_t mem, op_t val) {
   emit2_noopt (c2m_ctx, MIR_ASTORE, mem.mir_op, val.mir_op);
 }
 
+#if defined(__aarch64__)
+/* Floating value -> unsigned 64-bit.  MIR has only signed F2I/D2I/LD2I, and
+   aarch64's fcvtzs saturates at INT64_MAX, so 2^63 and up came out as
+   0x7fff... (x86-64's cvttsd2si gives 0x8000..., which is right by luck;
+   ext/mir/c-tests/gcc/conversion.c).  Values >= 2^63 are converted as
+   (v - 2^63) with the top bit set back afterwards. */
+static op_t cast_fp_to_u64 (c2m_ctx_t c2m_ctx, op_t op, MIR_type_t op_type,
+                            MIR_insn_code_t cvt) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_insn_code_t mov = op_type == MIR_T_F ? MIR_FMOV : op_type == MIR_T_D ? MIR_DMOV : MIR_LDMOV;
+  MIR_insn_code_t blt = op_type == MIR_T_F ? MIR_FBLT : op_type == MIR_T_D ? MIR_DBLT : MIR_LDBLT;
+  MIR_insn_code_t sub = op_type == MIR_T_F ? MIR_FSUB : op_type == MIR_T_D ? MIR_DSUB : MIR_LDSUB;
+  MIR_op_t limit = op_type == MIR_T_F   ? MIR_new_float_op (ctx, 9223372036854775808.0f)
+                   : op_type == MIR_T_D ? MIR_new_double_op (ctx, 9223372036854775808.0)
+                                        : MIR_new_ldouble_op (ctx, 9223372036854775808.0L);
+  op_t v = get_new_temp (c2m_ctx, op_type), big = get_new_temp (c2m_ctx, op_type);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_insn_t small_l = MIR_new_label (ctx), done_l = MIR_new_label (ctx);
+
+  emit2 (c2m_ctx, mov, v.mir_op, op.mir_op);
+  emit3 (c2m_ctx, blt, MIR_new_label_op (ctx, small_l), v.mir_op, limit);
+  emit3 (c2m_ctx, sub, big.mir_op, v.mir_op, limit);
+  emit2 (c2m_ctx, cvt, res.mir_op, big.mir_op);
+  emit3 (c2m_ctx, MIR_XOR, res.mir_op, res.mir_op,
+         MIR_new_int_op (ctx, (int64_t) 0x8000000000000000ULL));
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done_l));
+  emit_label_insn_opt (c2m_ctx, small_l);
+  emit2 (c2m_ctx, cvt, res.mir_op, v.mir_op);
+  emit_label_insn_opt (c2m_ctx, done_l);
+  return res;
+}
+#endif
+
 static op_t cast (c2m_ctx_t c2m_ctx, op_t op, MIR_type_t t, int new_op_p) {
   op_t res, interm;
   MIR_type_t op_type;
@@ -1382,6 +1415,15 @@ static op_t cast (c2m_ctx_t c2m_ctx, op_t op, MIR_type_t t, int new_op_p) {
     break;
   default: break;
   }
+#if defined(__aarch64__)
+  if (t == MIR_T_U64 && insn_code2 == MIR_INSN_BOUND
+      && (insn_code == MIR_F2I || insn_code == MIR_D2I || insn_code == MIR_LD2I))
+    return cast_fp_to_u64 (c2m_ctx, op,
+                           insn_code == MIR_F2I   ? MIR_T_F
+                           : insn_code == MIR_D2I ? MIR_T_D
+                                                  : MIR_T_LD,
+                           insn_code);
+#endif
   if (!new_op_p && insn_code == MIR_INSN_BOUND && insn_code2 == MIR_INSN_BOUND) return op;
   res = get_new_temp (c2m_ctx, t == MIR_T_I8 || t == MIR_T_U8 || t == MIR_T_I16 || t == MIR_T_U16
                                  ? MIR_T_I64
@@ -6646,6 +6688,35 @@ static int find_dense_buffer_fields (node_t class_tag, decl_t *arr_out, decl_t *
   return 1;
 }
 
+/* Map and Set leave holes on Remove (insertion order, bugs/045): before an
+   open-coded positional read or a for-in, run `this->compact()` when
+   `this->holes != 0`.  A no-op for classes without a `holes` field (List). */
+static void gen_coll_compact_holes (c2m_ctx_t c2m_ctx, node_t class_tag, op_t this_r, pos_t pos) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  decl_t holes_f;
+  node_t compact_def;
+  MIR_type_t ht;
+  op_t hv;
+  MIR_label_t skip;
+
+  if (class_tag == NULL || class_tag->code != N_CLASS) return;
+  holes_f = find_class_field_by_name (class_tag, "holes");
+  if (holes_f == NULL || holes_f->decl_spec.type == NULL
+      || holes_f->decl_spec.type->mode != TM_BASIC)
+    return;
+  compact_def = find_class_protocol_method (c2m_ctx, class_tag, "compact", 0, pos);
+  if (compact_def == NULL) return;
+  ht = get_mir_type (c2m_ctx, holes_f->decl_spec.type);
+  hv = get_new_temp (c2m_ctx, promote_mir_int_type (ht));
+  emit2 (c2m_ctx, tp_mov (ht), hv.mir_op,
+         MIR_new_alias_mem_op (ctx, ht, (MIR_disp_t) holes_f->offset, this_r.mir_op.u.reg, 0, 1,
+                               get_type_alias (c2m_ctx, holes_f->decl_spec.type), 0));
+  skip = MIR_new_label (ctx);
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, skip), hv.mir_op, MIR_new_int_op (ctx, 0));
+  gen_class_method_call_flags (c2m_ctx, compact_def, NULL, this_r, NULL, 0, GEN_SAFE_SKIP_NULL);
+  emit_label_insn_opt (c2m_ctx, skip);
+}
+
 /* Pure predicate: can FUNC_DEF's body be open-coded as a dense List/Set/Map
    accessor with N_ARGS user args?  No MIR; safe to call before evaluating
    the receiver (N_CALL path uses this to avoid gen_class_method_call fallback). */
@@ -6788,6 +6859,7 @@ static int open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_t th
     }
 
     /* Indexed / first / last access into data[] */
+    gen_coll_compact_holes (c2m_ctx, class_tag, this_r, POS (func_def));
     {
       struct type *el_type = data_f->decl_spec.type->u.ptr_type;
       mir_size_t el_size = type_size (c2m_ctx, el_type);
@@ -6879,6 +6951,7 @@ static int open_code_dense_accessor (c2m_ctx_t c2m_ctx, node_t func_def, op_t th
       MIR_type_t el_mir = get_mir_type (c2m_ctx, el_type);
       MIR_alias_t aalias = get_type_alias (c2m_ctx, arr_f->decl_spec.type);
 
+      gen_coll_compact_holes (c2m_ctx, class_tag, this_r, POS (func_def));
       count_v = get_new_temp (c2m_ctx, promote_mir_int_type (ct));
       emit2 (c2m_ctx, tp_mov (ct), count_v.mir_op,
              MIR_new_alias_mem_op (ctx, ct, (MIR_disp_t) count_f->offset, this_r.mir_op.u.reg, 0, 1,
@@ -11110,14 +11183,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
               vals[3] = repl_op.mir_op;
               res = gen_string_call (c2m_ctx, SM_REPLACE, vals, 4);
             }
-            /* replace mutates in place: write the new pointer back into the
-               receiver when it is a plain assignable lvalue. */
-            {
-              op_t lval = gen (c2m_ctx, mobj, NULL, NULL, FALSE, NULL, NULL);
-              if (lval.mir_op.mode == MIR_OP_REG
-                  || (lval.mir_op.mode == MIR_OP_MEM && lval.mir_op.u.mem.index == 0))
-                emit2 (c2m_ctx, MIR_MOV, lval.mir_op, res.mir_op);
-            }
+            /* A new String; the receiver is unchanged (bugs/043). */
             break;
           case SM_REPLACE_ALL:
             /* search-and-replace: replace(needle, repl) -> fresh String.
@@ -12952,6 +13018,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       mir_size_t dense_k_size = 0, dense_v_size = 0;
       MIR_type_t dense_k_mir = MIR_T_I64, dense_v_mir = MIR_T_I64;
 
+      if (dense_list_p || dense_map_p)
+        gen_coll_compact_holes (c2m_ctx, cls_type->u.tag_type,
+                                force_reg (c2m_ctx, this_reg, MIR_T_I64), POS (r));
       if (dense_list_p) {
         /* n = this->length; data_base = this->data */
         MIR_type_t lt = get_mir_type (c2m_ctx, len_field->decl_spec.type);

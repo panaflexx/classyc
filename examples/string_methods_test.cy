@@ -13,7 +13,7 @@ int main() {
     size_t pos = mystring.Find("this");
     printf("find(\"this\") = %lu\n", pos);              /* 9 */
 
-    mystring.Replace(pos, 4, "that");
+    mystring = mystring.Replace(pos, 4, "that");
     printf("after replace= [%s]\n", mystring);         /* Hello, that is a test */
 
     String x;

@@ -145,11 +145,20 @@ class Grouping<K, V> {
 /* ───────────────────────────── Map<K, V> ───────────────────────────── */
 
 class Map<K, V> {
-    /* Parallel dense arrays of live entries (insertion-ordered). */
+    /* Parallel dense arrays of entries, in insertion order.  Remove leaves
+     * a hole (as CPython's compact dict does) so order survives and Remove
+     * stays O(1): entries occupy [0, top), `holes` of them dead (dead[i]),
+     * and `count` is the live count.  compact() squeezes the holes out; it
+     * runs before any positional access (KeyAt/ValAt/ValMut, for-in, the
+     * bulk methods; gen.c open-codes those and calls it when holes != 0)
+     * and when the arrays fill up. */
     K*   keys;
     V*   vals;
     int  count;
     int  capacity;
+    int  top;
+    int  holes;
+    unsigned char* dead;
 
     /* Hash table: stores indices into keys[]/vals[], or -1 (empty) / -2 (tombstone). */
     int* table;
@@ -215,8 +224,37 @@ class Map<K, V> {
         if (old) free((void*)old);
     }
 
-    /* Keep the table below a 0.7 load factor (integer math: used+1 >= cap*0.7). */
+    /* Squeeze out removed entries, keeping order, and rebuild the table. */
+    void compact() {
+        if (this->holes == 0) return;
+        int j = 0;
+        for (int i = 0; i < this->top; i++) {
+            if (*(this->dead + i)) { *(this->dead + i) = 0; continue; }
+            if (i != j) {
+                memcpy((void*)(this->keys + j), (void*)(this->keys + i), sizeof(K));
+                memcpy((void*)(this->vals + j), (void*)(this->vals + i), sizeof(V));
+            }
+            j++;
+        }
+        if (this->top > j) {
+            memset((void*)(this->keys + j), 0, sizeof(K) * (this->top - j));
+            memset((void*)(this->vals + j), 0, sizeof(V) * (this->top - j));
+        }
+        this->top = j;
+        this->holes = 0;
+        for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;
+        this->used = 0;
+        for (int i = 0; i < j; i++) {
+            int slot = this->find_slot(*(this->keys + i));
+            this->table[slot] = i;
+            this->used++;
+        }
+    }
+
+    /* Keep the table below a 0.7 load factor (integer math: used+1 >= cap*0.7).
+     * Full arrays with holes are compacted rather than grown. */
     void ensure_table() {
+        if (this->holes > 0 && this->top == this->capacity) this->compact();
         if (this->table_cap == 0 || (this->used + 1) * 10 >= this->table_cap * 7)
             this->grow_table();
     }
@@ -233,6 +271,9 @@ class Map<K, V> {
         if (this->vals) memset((void*)this->vals, 0, sizeof(V) * this->capacity);
         this->_owns_keys = 0;
         this->_owns_vals = 0;
+        this->top   = 0;
+        this->holes = 0;
+        this->dead  = (unsigned char*)calloc((size_t)this->capacity, 1);
 
         this->table_cap = 16;
         while (this->table_cap < this->capacity * 2) this->table_cap *= 2;
@@ -263,7 +304,8 @@ class Map<K, V> {
      * pointer types. Combined with the _owns_keys / _owns_vals flags (set via
      * ownsValues() / ownsKeys()), this deletes owned pointer keys/values too. */
     ~Map() {
-        for (int i = 0; i < this->count; i++) {
+        for (int i = 0; i < this->top; i++) {
+            if (*(this->dead + i)) continue;
             if (this->_owns_keys && is_pointer<K>()) delete *(this->keys + i);
             else                                     __destroy(*(this->keys + i));
             if (this->_owns_vals && is_pointer<V>()) delete *(this->vals + i);
@@ -272,6 +314,7 @@ class Map<K, V> {
         if (this->keys)  free((void*)this->keys);
         if (this->vals)  free((void*)this->vals);
         if (this->table) free((void*)this->table);
+        if (this->dead)  free((void*)this->dead);
     }
 
     /* ───────────────────── Accessors ───────────────────── */
@@ -343,11 +386,13 @@ class Map<K, V> {
     /* Insertion-ordered indexed access (powers for-in and KeyAt/ValAt loops).
      * Throws OutOfBoundsException if index is not in [0, Count()). */
     K KeyAt(int index) const {
+        if (this->holes) this->compact();
         if (index < 0 || index >= this->count)
             throw new OutOfBoundsException("Map.KeyAt oob");
         return __share(*(this->keys + index));
     }
     V ValAt(int index) const {
+        if (this->holes) this->compact();
         if (index < 0 || index >= this->count)
             throw new OutOfBoundsException("Map.ValAt oob");
         return __share(*(this->vals + index));
@@ -356,6 +401,7 @@ class Map<K, V> {
     /* Pointer into the dense value array — mutate class values in place
      * (Get/ValAt return copies).  Invalidated by rehash/growth. */
     V* ValMut(int index) __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         if (index < 0 || index >= this->count)
             throw new OutOfBoundsException("Map.ValMut oob");
         return this->vals + index;
@@ -398,17 +444,19 @@ class Map<K, V> {
      * Returns 1 (always inserts). */
     int insert_new_at(int slot, K key, V val) {
         int idx = this->table[slot];    /* -1 empty or -2 tombstone */
-        if (this->count == this->capacity) {
+        if (this->top == this->capacity) {
             int old_cap = this->capacity;
             this->capacity *= 2;
             this->keys = (K*)realloc((void*)this->keys, sizeof(K) * this->capacity);
             this->vals = (V*)realloc((void*)this->vals, sizeof(V) * this->capacity);
+            this->dead = (unsigned char*)realloc((void*)this->dead, (size_t)this->capacity);
+            if (this->dead) memset((void*)(this->dead + old_cap), 0, (size_t)(this->capacity - old_cap));
             if (this->keys)
                 memset((void*)(this->keys + old_cap), 0, sizeof(K) * (this->capacity - old_cap));
             if (this->vals)
                 memset((void*)(this->vals + old_cap), 0, sizeof(V) * (this->capacity - old_cap));
         }
-        int n = this->count;
+        int n = this->top;
         const char* kt = nameof<K>();
         int k_is_str = strcmp(kt, "char") == 0; /* String keys: __adopt below */
         if (k_is_str) {
@@ -423,6 +471,7 @@ class Map<K, V> {
         *(this->vals + n) = move val;
         __adopt(*(this->vals + n));
         this->count++;
+        this->top++;
 
         /* idx is -1 (empty) or -2 (tombstone).  `used` counts live+tomb:
          * reclaiming a tomb does not change used; claiming empty does. */
@@ -470,34 +519,19 @@ class Map<K, V> {
         this->destroy_key_at(idx);
         this->destroy_val_at(idx);
 
-        /* Swap-remove from the dense arrays and repoint the moved entry's slot.
-         *
-         * IMPORTANT: after keys[idx] = keys[last], find_slot(moved_key) can hit
-         * `slot` first (keys[idx] already equals the moved key) and return the
-         * entry we're about to tombstone — losing the survivor.  Probe for the
-         * dense index `last` instead of matching by key equality. */
-        int last = this->count - 1;
-        if (idx != last) {
-            *(this->keys + (idx)) = move *(this->keys + (last));
-            *(this->vals + (idx)) = move *(this->vals + (last));
-
-            uint64_t h = MAP_HASH(*(this->keys + (idx)));
-            int mask = this->table_cap - 1;
-            int i = (int)(h & (uint64_t)mask);
-            int step = 1;
-            for (;;) {
-                if (this->table[i] == last) {
-                    this->table[i] = idx;
-                    break;
-                }
-                i = (i + step) & mask;
-                step++;
-            }
-        } else {
-            memset((void*)(this->keys + last), 0, sizeof(K));
-            memset((void*)(this->vals + last), 0, sizeof(V));
-        }
+        /* Leave a hole: later entries keep their places, so iteration stays
+         * in insertion order (bugs/045).  Trailing holes are trimmed now;
+         * the rest go at the next compact(). */
+        memset((void*)(this->keys + idx), 0, sizeof(K));
+        memset((void*)(this->vals + idx), 0, sizeof(V));
+        *(this->dead + idx) = 1;
+        this->holes++;
         this->count--;
+        while (this->top > 0 && *(this->dead + (this->top - 1))) {
+            *(this->dead + (this->top - 1)) = 0;
+            this->top--;
+            this->holes--;
+        }
 
         this->table[slot] = -2;   /* tombstone (used already counted this slot) */
         return 1;
@@ -505,11 +539,14 @@ class Map<K, V> {
 
     /* Drop all entries, destroying keys/values first. */
     void Clear() {
-        for (int i = 0; i < this->count; i++) {
+        for (int i = 0; i < this->top; i++) {
+            if (*(this->dead + i)) { *(this->dead + i) = 0; continue; }
             this->destroy_key_at(i);
             this->destroy_val_at(i);
         }
         this->count = 0;
+        this->top   = 0;
+        this->holes = 0;
         this->used  = 0;
         for (int i = 0; i < this->table_cap; i++) this->table[i] = -1;
     }
@@ -523,11 +560,12 @@ class Map<K, V> {
         int idx = this->table[slot];
         if (idx >= 0) return __share(*(this->vals + (idx)));
         this->insert_new_at(slot, key, move fallback);
-        return __share(*(this->vals + (this->count - 1)));
+        return __share(*(this->vals + (this->top - 1)));
     }
     /* True if any value equals `val`.  String values compare by content (MAP_EQ),
      * matching key equality and C# Dictionary.ContainsValue for strings. */
     bool ContainsValue(V val) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         for (int i = 0; i < this->count; i++)
             if (MAP_EQ(*(this->vals + (i)), val)) return true;
         return false;
@@ -535,8 +573,9 @@ class Map<K, V> {
     int AddOrUpdate(K key, V val, V(*updater)(V)) __mirc_attribute__((da_ignore)) {
         int idx = this->find_index(key);
         if (idx >= 0) {
-            /* ValAt deep-copies move-only V into the updater arg path. */
-            V cur = this->ValAt(idx);
+            /* idx is a raw entry index (holes included), so read it
+             * directly; __share deep-copies a move-only V. */
+            V cur = __share(*(this->vals + (idx)));
             V updated = updater(cur);
             this->destroy_val_at(idx);
             *(this->vals + (idx)) = move updated;
@@ -560,6 +599,7 @@ class Map<K, V> {
 
     /* Shallow copy into a by-value map. Does not copy ownsKeys/ownsValues. */
     Map<K, V> Copy() const {
+        if (this->holes) this->compact();
         auto r = Map<K, V>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++)
             r.Set(*(this->keys + (i)), *(this->vals + (i)));
@@ -568,6 +608,7 @@ class Map<K, V> {
 
     /* ── Higher-order: Where / Any / All ─── */
     Map<K, V> Where(int(*pred)(K, V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto r = Map<K, V>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++)
             if (pred(*(this->keys + (i)), *(this->vals + (i))))
@@ -575,6 +616,7 @@ class Map<K, V> {
         return move r;
     }
     Map<K, V> WhereKeys(int(*pred)(K)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto r = Map<K, V>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++)
             if (pred(*(this->keys + (i))))
@@ -582,6 +624,7 @@ class Map<K, V> {
         return move r;
     }
     Map<K, V> WhereValues(int(*pred)(V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto r = Map<K, V>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++)
             if (pred(*(this->vals + (i))))
@@ -589,22 +632,26 @@ class Map<K, V> {
         return move r;
     }
     int Any(int(*pred)(K, V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         for (int i = 0; i < this->count; i++)
             if (pred(*(this->keys + (i)), *(this->vals + (i)))) return 1;
         return 0;
     }
     int All(int(*pred)(K, V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         for (int i = 0; i < this->count; i++)
             if (!pred(*(this->keys + (i)), *(this->vals + (i)))) return 0;
         return 1;
     }
     Map<K, W> SelectValues<W>(W(*fn)(K, V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto r = Map<K, W>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++)
             r.Set(*(this->keys + (i)), fn(*(this->keys + (i)), *(this->vals + (i))));
         return move r;
     }
     Map<G, V> SelectKeys<G>(G(*fn)(K, V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto r = Map<G, V>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++)
             r.Set(fn(*(this->keys + (i)), *(this->vals + (i))), *(this->vals + (i)));
@@ -615,6 +662,7 @@ class Map<K, V> {
      * deep-Copy a bucket; mutate in place via GetMut/ValMut.
      * One probe per element (was Contains + Set + GetMut = three). */
     Map<G, List<V>> GroupBy<G>(G(*keySelector)(K, V)) const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         auto result = Map<G, List<V>>();
         for (int i = 0; i < this->count; i++) {
             G gk = keySelector(*(this->keys + (i)), *(this->vals + (i)));
@@ -624,7 +672,7 @@ class Map<K, V> {
             if (didx < 0) {
                 auto empty = List<V>();
                 result.insert_new_at(slot, gk, move empty);
-                didx = result.count - 1;
+                didx = result.top - 1;
             }
             result.ValMut(didx)->Add(*(this->vals + (i)));
         }
@@ -633,6 +681,7 @@ class Map<K, V> {
 
     /* Call action(key, value) for each entry, in insertion order. */
     void ForEach(void(*action)(K, V)) const {
+        if (this->holes) this->compact();
         for (int i = 0; i < this->count; i++)
             action(*(this->keys + (i)), *(this->vals + (i)));
     }
@@ -641,12 +690,14 @@ class Map<K, V> {
 
     /* Collect keys/values into by-value Lists (RAII). */
     List<K> Keys() const {
+        if (this->holes) this->compact();
         auto r = List<K>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++) r.Add(*(this->keys + (i)));
         return move r;
     }
 
     List<V> Values() const {
+        if (this->holes) this->compact();
         auto r = List<V>(this->count > 0 ? this->count : 4);
         for (int i = 0; i < this->count; i++) r.Add(*(this->vals + (i)));
         return move r;
@@ -662,6 +713,7 @@ class Map<K, V> {
      *   dict cfg = settings->ToDict();   // {"limit":10,"name":"prod"}
      */
     dict ToDict() const __mirc_attribute__((da_ignore)) {
+        if (this->holes) this->compact();
         dict obj = dict_create_object();
         const char* kt = nameof<K>();
         int k_is_str = (strcmp(kt, "String") == 0 || strcmp(kt, "char") == 0);
@@ -745,7 +797,7 @@ Map<G, List<T>> GroupBy<T, G>(List<T>* self, G(*keySelector)(T))
             if (didx < 0) {
                 auto empty = List<T>();
                 result.insert_new_at(slot, gk, move empty);
-                didx = result.count - 1;
+                didx = result.top - 1;
             }
             result.ValMut(didx)->Add(item);
         }
@@ -769,7 +821,7 @@ Map<G, List<T>> ListGroupBy<T, G>(List<T>* self, G(*keySelector)(T))
             if (didx < 0) {
                 auto empty = List<T>();
                 result.insert_new_at(slot, gk, move empty);
-                didx = result.count - 1;
+                didx = result.top - 1;
             }
             result.ValMut(didx)->Add(item);
         }

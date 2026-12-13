@@ -187,6 +187,22 @@ static int midopt_expr_node_p (node_code_t code) {
 
 /* True when gen will open-code every direct call of DEF (dense List/Set/Map
    Count/Get/…).  Address-of still needs a MIR body. */
+/* gen calls `compact()` before an open-coded positional read or for-in of a
+   class with `holes` (Map/Set): keep it. */
+static void midopt_keep_compact (node_t class_tag) {
+  node_t mlist, mem;
+  const char *nm;
+  if (class_tag == NULL || class_tag->code != N_CLASS
+      || find_class_field_by_name (class_tag, "holes") == NULL)
+    return;
+  mlist = TAG_MEMBER_LIST (class_tag);
+  if (mlist == NULL || mlist->code != N_LIST) return;
+  for (mem = NL_HEAD (mlist->u.ops); mem != NULL; mem = NL_NEXT (mem))
+    if (mem->code == N_FUNC_DEF && (nm = midopt_func_name (mem)) != NULL
+        && strcmp (nm, "compact") == 0)
+      midopt_mark_keep (mem);
+}
+
 static int midopt_open_code_accessor_p (node_t def) {
   const char *nm;
   int n_args;
@@ -202,7 +218,9 @@ static int midopt_open_code_accessor_p (node_t def) {
     n_args = 1;
   else
     return 0;
-  return dense_accessor_open_codeable_p (def, n_args);
+  if (!dense_accessor_open_codeable_p (def, n_args)) return 0;
+  midopt_keep_compact (((decl_t) def->attr)->decl_spec.type->u.func_type->class_scope);
+  return 1;
 }
 
 static void midopt_mark_from_expr_node (node_t n) {
@@ -484,6 +502,7 @@ static void midopt_collect_uses (c2m_ctx_t c2m_ctx, node_t n, node_t class_tag) 
           dense_list = !dense_map && find_dense_buffer_fields (tag, &arr_f, &len_f, NULL);
           if (dense_list || dense_map) {
             /* gen open-codes for-in — no Count/Get/KeyAt/ValAt MIR needed. */
+            midopt_keep_compact (tag);
           } else {
             m = find_class_protocol_method (c2m_ctx, tag, "Count", 0, POS (n));
             if (m) midopt_mark_keep (m);

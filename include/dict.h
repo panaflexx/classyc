@@ -27,6 +27,7 @@
 #include <limits.h>
 #include <ctype.h>
 #include <inttypes.h> // for PRId64
+#include <errno.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -842,6 +843,42 @@ C2M_DICT_API char *dict_parse_json_string(DictJsonParser *p) {
                     else { dict_parser_error(p, "Invalid hex digit in unicode escape"); free(out); return NULL; }
                     codepoint = (codepoint << 4) | val;
                 }
+                /* UTF-16 surrogates: a high one followed by \uDC00-\uDFFF is one
+                   code point past U+FFFF (bugs/048); a lone half is U+FFFD. */
+                if (codepoint >= 0xD800 && codepoint <= 0xDFFF) {
+                    unsigned int low = 0;
+                    int paired = 0;
+                    if (codepoint <= 0xDBFF && p->pos + 6 <= p->buffer_len
+                        && p->buffer[p->pos] == '\\' && p->buffer[p->pos + 1] == 'u') {
+                        paired = 1;
+                        for (int i = 0; i < 4 && paired; i++) {
+                            char h = p->buffer[p->pos + 2 + i];
+                            unsigned int val;
+                            if (h >= '0' && h <= '9') val = h - '0';
+                            else if (h >= 'a' && h <= 'f') val = 10 + h - 'a';
+                            else if (h >= 'A' && h <= 'F') val = 10 + h - 'A';
+                            else { paired = 0; break; }
+                            low = (low << 4) | val;
+                        }
+                        if (paired && (low < 0xDC00 || low > 0xDFFF)) paired = 0;
+                    }
+                    if (paired) {
+                        p->pos += 6;
+                        codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
+                        if (out_length + 4 > out_capacity) {
+                            size_t new_capacity = out_capacity * 2;
+                            char *tmp = (char *)realloc(out, new_capacity);
+                            if (!tmp) { dict_parser_error(p, "Out of memory in unicode string"); free(out); return NULL; }
+                            out = tmp; out_capacity = new_capacity;
+                        }
+                        out[out_length++] = (char)(0xF0 | (codepoint >> 18));
+                        out[out_length++] = (char)(0x80 | ((codepoint >> 12) & 0x3F));
+                        out[out_length++] = (char)(0x80 | ((codepoint >> 6) & 0x3F));
+                        out[out_length++] = (char)(0x80 | (codepoint & 0x3F));
+                        continue;
+                    }
+                    codepoint = 0xFFFD;
+                }
                 if (codepoint <= 0x7F) {
                     decoded = (char)codepoint;
                 } else if (codepoint <= 0x7FF) {
@@ -889,13 +926,21 @@ C2M_DICT_API char *dict_parse_json_string(DictJsonParser *p) {
     return NULL;
 }
 
-C2M_DICT_API int dict_parse_number(DictJsonParser *p, double *out) {
+/* Parse a JSON number.  When IS_INT is non-NULL and the literal is an
+   integer (no '.', 'e' or 'E') that fits int64_t, *IS_INT is set and *IOUT
+   holds it exactly: going through a double would lose the low bits past
+   2^53 (bugs/047). */
+C2M_DICT_API int dict_parse_number_ex(DictJsonParser *p, double *out, int64_t *iout, int *is_int) {
     size_t start_pos = p->pos;
+    int int_text = 1;
+    if (is_int) *is_int = 0;
     if (dict_parser_peek(p) == '-') p->pos++;
     while (p->pos < p->buffer_len) {
         char c = dict_parser_peek(p);
-        if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')
+        if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+            if (!(c >= '0' && c <= '9') && !(c == '-' && p->pos == start_pos)) int_text = 0;
             p->pos++;
+        }
         else
             break;
     }
@@ -914,6 +959,16 @@ C2M_DICT_API int dict_parse_number(DictJsonParser *p, double *out) {
     memcpy(num_buf, p->buffer + start_pos, num_len);
     num_buf[num_len] = '\0';
 
+    if (int_text && is_int && iout) {
+        errno = 0;
+        long long iv = strtoll(num_buf, &endptr, 10);
+        if (*endptr == '\0' && errno != ERANGE) {
+            *iout = (int64_t)iv;
+            *out = (double)iv;
+            *is_int = 1;
+            return 1;
+        }
+    }
     double val = strtod(num_buf, &endptr);
     if (*endptr != '\0') {
         dict_parser_error(p, "Invalid number literal");
@@ -921,6 +976,10 @@ C2M_DICT_API int dict_parse_number(DictJsonParser *p, double *out) {
     }
     *out = val;
     return 1;
+}
+
+C2M_DICT_API int dict_parse_number(DictJsonParser *p, double *out) {
+    return dict_parse_number_ex(p, out, NULL, NULL);
 }
 
 C2M_DICT_API DictValue *dict_parse_array(DictJsonParser *p);
@@ -945,7 +1004,10 @@ C2M_DICT_API DictValue *dict_parse_value(DictJsonParser *p) {
         return dict_parse_array(p);
     } else if ((c == '-') || (c >= '0' && c <= '9')) {
         double num;
-        if (!dict_parse_number(p, &num)) return NULL;
+        int64_t inum;
+        int is_int;
+        if (!dict_parse_number_ex(p, &num, &inum, &is_int)) return NULL;
+        if (is_int) return dict_create_int64(inum);
         /* Use DICT_INT64 when the value is an exact integer (no fractional part)
            so that ClassyC dict field reads work correctly via the i64 union slot. */
         if (num >= (double)INT64_MIN && num <= (double)INT64_MAX && num == (double)(int64_t)num)

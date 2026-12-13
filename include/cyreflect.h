@@ -204,29 +204,46 @@ static void cy__jkey (cy__jbuf *b, const char *p, const cy_rt_type_t *kt) {
 
 /* List<T> / Set<T> / Map<K,V> by their dense layout; 0 if T is not one. */
 static int cy__jcollection (cy__jbuf *b, const char *p, const cy_rt_type_t *t) {
-  const cy_rt_field_t *data, *len, *keys, *vals;
+  const cy_rt_field_t *data, *len, *keys, *vals, *dead;
   if (cy__name_prefix (t, "List<") && (data = cy__field (t, "data")) != NULL
       && (len = cy__field (t, "length")) != NULL && data->Type->Elem != NULL) {
     cy__jarray (b, *(const char *const *) (p + data->Offset), data->Type->Elem,
                 *(const int *) (p + len->Offset));
     return 1;
   }
+  /* Set and Map leave holes on Remove: entries are [0, top), skipping
+     dead[i] (see set.h / map.h). */
   if (cy__name_prefix (t, "Set<") && (data = cy__field (t, "dense")) != NULL
-      && (len = cy__field (t, "count")) != NULL && data->Type->Elem != NULL) {
-    cy__jarray (b, *(const char *const *) (p + data->Offset), data->Type->Elem,
-                *(const int *) (p + len->Offset));
+      && (len = cy__field (t, "top")) != NULL && (dead = cy__field (t, "dead")) != NULL
+      && data->Type->Elem != NULL) {
+    const cy_rt_type_t *et = data->Type->Elem;
+    const char *dp = *(const char *const *) (p + data->Offset);
+    const unsigned char *dd = *(const unsigned char *const *) (p + dead->Offset);
+    int n = *(const int *) (p + len->Offset), first = 1;
+    cy__jput (b, "[", 1);
+    for (int i = 0; i < n && dp != NULL; i++) {
+      if (dd != NULL && dd[i]) continue;
+      if (!first) cy__jput (b, ",", 1);
+      first = 0;
+      cy__jvalue (b, dp + (size_t) i * et->Size, et);
+    }
+    cy__jput (b, "]", 1);
     return 1;
   }
   if (cy__name_prefix (t, "Map<") && (keys = cy__field (t, "keys")) != NULL
-      && (vals = cy__field (t, "vals")) != NULL && (len = cy__field (t, "count")) != NULL
+      && (vals = cy__field (t, "vals")) != NULL && (len = cy__field (t, "top")) != NULL
+      && (dead = cy__field (t, "dead")) != NULL
       && keys->Type->Elem != NULL && vals->Type->Elem != NULL) {
     const cy_rt_type_t *kt = keys->Type->Elem, *vt = vals->Type->Elem;
     const char *kp = *(const char *const *) (p + keys->Offset);
     const char *vp = *(const char *const *) (p + vals->Offset);
-    int n = *(const int *) (p + len->Offset);
+    const unsigned char *dd = *(const unsigned char *const *) (p + dead->Offset);
+    int n = *(const int *) (p + len->Offset), first = 1;
     cy__jput (b, "{", 1);
     for (int i = 0; i < n && kp != NULL && vp != NULL; i++) {
-      if (i) cy__jput (b, ",", 1);
+      if (dd != NULL && dd[i]) continue;
+      if (!first) cy__jput (b, ",", 1);
+      first = 0;
       cy__jkey (b, kp + (size_t) i * kt->Size, kt);
       cy__jput (b, ":", 1);
       cy__jvalue (b, vp + (size_t) i * vt->Size, vt);

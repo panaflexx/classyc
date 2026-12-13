@@ -14274,6 +14274,44 @@ if (base != NULL && base->code == N_ID) {
           e2 = op2->attr;
           t2 = e2->type;
         }
+        /* (String) x of a number, a ToString() class (value or pointer) or a
+           formattable T?: its text, as `+` and f-strings give it, by
+           rewriting to (String) "" + x (bugs/044).  0 stays the null
+           String; text and void * keep their meaning; any other pointer
+           would only reinterpret bits, so it is an error. */
+        if (builtin_string_type_p (decl_spec->type) && t2 != NULL
+            && !builtin_string_type_p (t2) && !cmp_null_operand_p (op2)) {
+          int text_p = arithmetic_type_p (t2) || class_has_tostring_p (c2m_ctx, t2, NULL)
+                       || nullable_formattable_p (c2m_ctx, t2);
+          if (text_p) {
+            DLIST_LINK (node_t) saved_link = r->op_link;
+            node_t empty = new_str_node (c2m_ctx, N_STR, uniq_cstr (c2m_ctx, ""), POS (r));
+            node_t cast = new_pos_node2 (c2m_ctx, N_CAST, POS (r), parse_copy_expr (c2m_ctx, op1),
+                                         empty);
+            node_t add;
+            NL_REMOVE (r->u.ops, op2);
+            add = new_pos_node2 (c2m_ctx, N_ADD, POS (r), cast, op2);
+            check (c2m_ctx, add, context);
+            *r = *add;
+            r->op_link = saved_link;
+            e = r->attr;
+            break;
+          }
+          if (t2->mode == TM_PTR && !char_ptr_string_p (t2) && !void_ptr_p (t2)
+              && !(t2->u.ptr_type != NULL && t2->u.ptr_type->mode == TM_BASIC
+                   && t2->u.ptr_type->u.basic_type == TP_VOID)) {
+            error (c2m_ctx, POS (r),
+                   "cannot convert %s to String: it has no ToString() (a cast would only "
+                   "reinterpret the pointer)",
+                   type_reflection_name (c2m_ctx, t2, TRUE));
+            break;
+          }
+          if (t2->mode == TM_CLASS || t2->mode == TM_STRUCT || t2->mode == TM_UNION) {
+            error (c2m_ctx, POS (r), "cannot convert %s to String: it has no ToString()",
+                   type_reflection_name (c2m_ctx, t2, FALSE));
+            break;
+          }
+        }
 
         /* Dict-to-aggregate bind cast: (T)d or (T)?d where T is a by-value
            class OR a plain struct.  Bypasses the standard "non-scalar
@@ -14426,7 +14464,14 @@ if (base != NULL && base->code == N_ID) {
         int jcall_p = FALSE, jret_p = FALSE, prop_set_p = FALSE, prop_eq_p = FALSE, prop_ne_p = FALSE;
         int method_call_p = FALSE;
         int json_p = FALSE;
+        node_t explicit_targs = NULL; /* Name<T>(...) on a generic function */
 
+        for (node_t x = NL_HEAD (r->u.ops); x != NULL; x = NL_NEXT (x))
+          if (x->code == N_TARGS) {
+            explicit_targs = x;
+            NL_REMOVE (r->u.ops, x);
+            break;
+          }
         op1 = NL_HEAD(r->u.ops);
         /* m.Invoke (obj, args...) on a MethodInfo (OOP 5c) */
         if (invoke_call_p (r)) {
@@ -15268,8 +15313,8 @@ if (base != NULL && base->code == N_ID) {
              it contributes no inference. */
           node_t inferred[4] = {NULL, NULL, NULL, NULL};
           int n_inferred = 0;
-          int infer_ok = 1;
-          if (gtmpl != NULL && gtmpl->func_node != NULL) {
+          int infer_ok = 1, explicit_p = explicit_targs != NULL;
+          if (gtmpl != NULL && gtmpl->func_node != NULL && !explicit_p) {
             node_t tdecl = FUNC_DEF_DECL (gtmpl->func_node);
             node_t tdecl_list = DECL_LIST (tdecl);
             node_t tfunc = (tdecl_list != NULL) ? NL_HEAD (tdecl_list->u.ops) : NULL;
@@ -15509,7 +15554,22 @@ if (base != NULL && base->code == N_ID) {
               }
             }
           }
-          if (gtmpl != NULL) {
+          if (gtmpl != NULL && explicit_targs != NULL) {
+            /* Name<T, ...>(args): the given type arguments replace inference;
+               get_or_create_generic_fn_specialization checks the count. */
+            n_inferred = 0;
+            infer_ok = 1;
+            for (node_t ta = NL_HEAD (explicit_targs->u.ops); ta != NULL; ta = NL_NEXT (ta)) {
+              if (n_inferred < 4) inferred[n_inferred] = ta;
+              n_inferred++;
+            }
+            if (n_inferred > 4) {
+              error (c2m_ctx, POS (op1), "too many type arguments for generic function '%s'",
+                     op1->u.s.s);
+              n_inferred = 4;
+            }
+            explicit_targs = NULL;
+          } else if (gtmpl != NULL) {
             /* Fill any unfilled slots (e.g. a type param not used in any
                parameter signature) with a fallback int arg so mangle/substitute
                still produce a valid name.  This is a best-effort fallback;
@@ -15521,11 +15581,11 @@ if (base != NULL && base->code == N_ID) {
               if (i + 1 > n_inferred) n_inferred = i + 1;
             }
           }
-          if (gtmpl != NULL && infer_ok && n_inferred == gtmpl->n_type_params) {
+          if (gtmpl != NULL && infer_ok && (n_inferred == gtmpl->n_type_params || explicit_p)) {
             size_t pend_mark = VARR_LENGTH (node_t, pending_lambdas);
             node_t spec_id = get_or_create_generic_fn_specialization (
               c2m_ctx, op1->u.s.s, n_inferred, inferred, POS (op1));
-            if (spec_id == NULL) {
+            if (spec_id == NULL || (explicit_p && n_inferred != gtmpl->n_type_params)) {
               /* A constraint error (reported): the call becomes 0, rather
                  than an implicit declaration of the template's name. */
               node_t zero = new_i_node (c2m_ctx, 0, POS (r));
