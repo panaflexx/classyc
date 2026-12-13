@@ -7887,6 +7887,21 @@ static int try_gen_vec_method (c2m_ctx_t c2m_ctx, node_t r, node_t func, node_t 
   return TRUE;
 }
 
+/* The value V being wrapped into a T?: a String? owns its String like any
+   class value's String field, since the wrapper destroys it and a moved
+   temporary isn't copied again.  Without its own reference it pointed into
+   the scope arena and dangled once that was released (bugs/027). */
+static op_t nullable_own_value (c2m_ctx_t c2m_ctx, struct type *inner_t, op_t v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_op_t own_arg;
+
+  if (!builtin_string_type_p (inner_t)) return v;
+  own_arg = force_reg (c2m_ctx, v, MIR_T_I64).mir_op;
+  string_ensure_imports (c2m_ctx);
+  return force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg),
+                    MIR_T_I64);
+}
+
 /* Inline __Nullable_<key>() / __Nullable_<key>(val) straight into desirable_dest
    or a frame temp (no memset, no ctor call). */
 static int try_gen_nullable_ctor (c2m_ctx_t c2m_ctx, struct type *ntype, node_t args,
@@ -7915,6 +7930,7 @@ static int try_gen_nullable_ctor (c2m_ctx_t c2m_ctx, struct type *ntype, node_t 
     MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
     MIR_type_t pt = promote_mir_int_type (mt);
     op_t v = vec_eval_scalar (c2m_ctx, a0, a0_t, mt, pt);
+    v = nullable_own_value (c2m_ctx, inner_t, v);
     op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
     emit2_noopt (c2m_ctx, MIR_MOV,
                  MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, dst_addr.mir_op.u.reg, 0, 1),
@@ -8196,7 +8212,7 @@ static op_t gen_nullable_cast (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest
     if (scalar_type_p (inner_t)) {
       MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
       MIR_type_t pt = promote_mir_int_type (mt);
-      op_t v = vec_eval_scalar (c2m_ctx, src_n, src_t, mt, pt);
+      op_t v = nullable_own_value (c2m_ctx, inner_t, vec_eval_scalar (c2m_ctx, src_n, src_t, mt, pt));
       op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
       emit2_noopt (c2m_ctx, MIR_MOV,
                    MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, dst_addr.mir_op.u.reg, 0, 1),
@@ -13678,8 +13694,16 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          handle that's about to be reclaimed below. */
       gen_rt_call_void (c2m_ctx, cy_defer_release_to_proto, cy_defer_release_to_item, 1,
                         &dispatch_defer_mark.mir_op);
-      gen_str_release_to (c2m_ctx, dispatch_str_mark.mir_op);
-      gen_obj_release_to (c2m_ctx, dispatch_obj_mark.mir_op);
+      /* Not when the body stores into a String (or tracked pointer) declared
+         outside it: that value lives in the arena above the mark, and
+         releasing it would leave the variable dangling in the handler and
+         after the try (bugs/026).  The same rule as the per-iteration loop
+         scope; the function-level scope reclaims it at return. */
+      if (!subtree_assigns_tracked_id_p (c2m_ctx, body)) {
+        gen_str_release_to (c2m_ctx, dispatch_str_mark.mir_op);
+        if (!subtree_retains_object_in_collection_p (body))
+          gen_obj_release_to (c2m_ctx, dispatch_obj_mark.mir_op);
+      }
       op_t excp = gen_rt_call (c2m_ctx, cy_exc_current_proto, cy_exc_current_item, 0, NULL);
       excp = force_reg (c2m_ctx, excp, MIR_T_I64);
       op_t tid = get_new_temp (c2m_ctx, MIR_T_I64);

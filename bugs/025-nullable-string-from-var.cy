@@ -6,6 +6,10 @@
  * and `String? o = f();` from a call both work.
  *
  * Expected output: every line PASS, exit 0.   Found 2026-12-12.
+ * Fixed 2026-12-12 (src/check.c, value_take: only a class value is copied.
+ * The declaration wrapped the String in __copy, the deep copy for class
+ * values, because the target String? is one; gen then block-moved a register
+ * as memory and read an uninitialized index register).
  */
 #include <stdio.h>
 

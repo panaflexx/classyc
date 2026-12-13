@@ -2083,6 +2083,7 @@ struct parse_ctx {
   VARR (cstr_t) * abstract_classes; /* `abstract class Name` */
   VARR (cstr_t) * file_class_names; /* every file-scope `class Name` (pre_register_class_tpnames) */
   VARR (cstr_t) * file_tparam_names; /* every generic type parameter name in the file */
+  VARR (cstr_t) * file_func_tparam_names; /* those of generic functions and methods */
   int n_reflect_classes;        /* [[reflect]] classes (OOP 5c): check adds the Invoke runtime */
   /* Member lists of classes whose constructors run the field initializers
      (gen then skips its own initializer stores when it calls a constructor). */
@@ -2320,6 +2321,15 @@ static tpname_t tpname_add (c2m_ctx_t c2m_ctx, node_t id, node_t scope, int type
   if (HTAB_DO (tpname_t, tpname_tab, tpname, HTAB_FIND, el)) return el;
   HTAB_DO (tpname_t, tpname_tab, tpname, HTAB_INSERT, el);
   return el;
+}
+
+static void tpname_remove (c2m_ctx_t c2m_ctx, node_t id, node_t scope) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  tpname_t tpname;
+
+  tpname.id = id;
+  tpname.scope = scope;
+  HTAB_DO (tpname_t, tpname_tab, tpname, HTAB_DELETE, tpname);
 }
 
 static void tpname_finish (c2m_ctx_t c2m_ctx) {
@@ -3701,6 +3711,16 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
 /* Get or create the specialization of `base_name` with the given type args.
    Pushes the specialized N_CLASS onto pending_lambdas if it's new.
    Returns an N_ID for the mangled class name. */
+
+/* Is NAME a type parameter of a generic function or method (registered as a
+   type name file-wide by the pre-scan)? */
+static int file_func_tparam_name_p (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (parse_ctx->file_func_tparam_names == NULL) return FALSE;
+  for (size_t i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->file_func_tparam_names); i++)
+    if (strcmp (VARR_GET (cstr_t, parse_ctx->file_func_tparam_names, i), name) == 0) return TRUE;
+  return FALSE;
+}
 
 /* Is NAME a type parameter of some generic class, method or function? */
 static int file_tparam_name_p (c2m_ctx_t c2m_ctx, const char *name) {
@@ -7590,6 +7610,8 @@ DA (type_spec) {
     int n_type_params = 0;
     const char *type_params[4] = {NULL, NULL, NULL, NULL};
     const char *type_constraints[4] = {NULL, NULL, NULL, NULL};
+    node_t type_param_ids[4] = {NULL, NULL, NULL, NULL};
+    node_t type_param_scope = curr_scope; /* where the parameters are registered */
     /* Index into generic_templates for the pre-registration done before body parsing.
        (size_t)-1 means no pre-registration was done. */
     size_t generic_tmpl_preidx = (size_t)-1;
@@ -7609,6 +7631,7 @@ DA (type_spec) {
         node_t tp_id; MN (T_ID, tp_id);
         if (n_type_params < 4) {
           type_constraints[n_type_params] = parse_type_param_constraint (c2m_ctx);
+          type_param_ids[n_type_params] = tp_id;
           type_params[n_type_params++] = tp_id->u.s.s;
           /* Register as a temporary typedef so the class body can reference it */
           tpname_add (c2m_ctx, tp_id, curr_scope, TRUE);
@@ -7796,6 +7819,15 @@ DA (type_spec) {
       /* Attach the optional impl clause as the third child (id(0), members(1),
          impl_list(2)).  TAG_ID / TAG_MEMBER_LIST still address ops 0 and 1. */
       if (impl_list != NULL) op_append (c2m_ctx, r, impl_list);
+      /* The type parameters were type names for the class body only.  Left
+         registered, `class Map<K, V>` made K and V type names for the rest of
+         the file, so `(V) + 1` in a method of a class with a field V parsed as
+         a cast and f"{V}" failed (bugs/028).  A generic function's parameter
+         names stay: the pre-scan registers them file-wide because its return
+         type comes before `<T>`. */
+      for (int _i = 0; _i < n_type_params; _i++)
+        if (!file_func_tparam_name_p (c2m_ctx, type_params[_i]))
+          tpname_remove (c2m_ctx, type_param_ids[_i], type_param_scope);
       if (n_type_params > 0) {
         /* Generic class template: store in registry, mark with sentinel attr.
            The base name is registered as a tpname so List<X> can be parsed later.
@@ -11511,6 +11543,7 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   VARR_CREATE (cstr_t, parse_ctx->abstract_classes, alloc, 4);
   VARR_CREATE (cstr_t, parse_ctx->file_class_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->file_tparam_names, alloc, 16);
+  VARR_CREATE (cstr_t, parse_ctx->file_func_tparam_names, alloc, 16);
   parse_ctx->n_reflect_classes = 0;
   VARR_CREATE (node_t, parse_ctx->ctor_init_classes, alloc, 16);
   VARR_CREATE (pos_t, parse_ctx->safe_nav_derefs, alloc, 16);
@@ -11808,6 +11841,7 @@ static void pre_register_generic_fn_tpnames (c2m_ctx_t c2m_ctx) {
     for (int k = 0; k < np; k++) {
       token_t pt = VARR_GET (token_t, recorded_tokens, params[k]);
       tpname_add (c2m_ctx, pt->node, curr_scope, TRUE);
+      VARR_PUSH (cstr_t, parse_ctx->file_func_tparam_names, pt->node->u.s.s);
     }
   }
 }
@@ -11847,6 +11881,8 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->abstract_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->abstract_classes);
     if (parse_ctx->file_class_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_class_names);
     if (parse_ctx->file_tparam_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->file_tparam_names);
+    if (parse_ctx->file_func_tparam_names != NULL)
+      VARR_DESTROY (cstr_t, parse_ctx->file_func_tparam_names);
     if (parse_ctx->ctor_init_classes != NULL) VARR_DESTROY (node_t, parse_ctx->ctor_init_classes);
     if (parse_ctx->safe_nav_derefs != NULL) VARR_DESTROY (pos_t, parse_ctx->safe_nav_derefs);
     if (generic_crossrefs != NULL)

@@ -5433,7 +5433,12 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
     }
     static node_t value_take (c2m_ctx_t c2m_ctx, node_t parent, node_t n, struct type *t) {
       char why[256];
+      struct expr *ne = n->attr;
       if (!class_value_type_p (t) || !value_from_lvalue_p (n)) return n;
+      /* Only a class value is copied: `String? o = s;` takes a String that
+         the T? conversion wraps (and owns) later.  A __copy of it made gen
+         block-move a register as memory (bugs/025). */
+      if (ne == NULL || ne->type == NULL || ne->type->mode != TM_CLASS) return n;
       {
         /* `c ? a : f ()`: copy only the arm that's a variable -- copying the
            whole ?: would copy f ()'s temporary and leak it. */
