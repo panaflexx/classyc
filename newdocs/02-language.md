@@ -100,9 +100,10 @@ includes `<stdbool.h>` continues to work.
 
 ## Nullable value types (`T?`)
 
-Append `?` to any value type (`int?`, `double?`, `bool?`, `String?`, `Vec3f?`,
-`Point?`) to represent an optional value that is either null or holds a `T`
-([`nullable.cy`](snippets/nullable.cy)):
+Append `?` to a value type (`int?`, `double?`, `bool?`, `Vec3f?`, `Point?`)
+to represent an optional value that is either null or holds a `T`.
+`String?` is `String`
+([`nullable.cy`](snippets/nullable.cy)).
 
 ```c
 int? empty;                       // defaults to null (HasValue == false)
@@ -123,9 +124,16 @@ String s = f"{empty}, {x}, {pt}";        // "null, 42, (3, 4)"
 ```
 
 Testing a `T?` directly (`if (opt)`) is a compile error: use `HasValue`.
-`String` is already nullable on its own, so `String?` has two different nulls:
-`String s = null` is a null `String` (equal to `""`), while `String? t = null`
-has no value and `String? u = ""` has one.
+`String?` is `String`. A null pointer means no value: `HasValue` is false,
+`Value` throws `NullException`, and `??` takes the other side. A real `""`
+is a value, so `HasValue` is true. Text comparison still treats that null
+as `""`, and an f-string of it is empty text:
+
+```c
+String missing = null;          // HasValue is 0, missing == ""
+String blank = "";              // HasValue is 1, Value is ""
+String shown = missing ?? "none";
+```
 
 `T?` works in parameters, return types, struct/class fields, and generic
 collections (`List<int?>`, `Map<String, Vec3f?>`). Lenient dict bind casts

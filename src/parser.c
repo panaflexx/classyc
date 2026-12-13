@@ -3687,6 +3687,8 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
   if (MP ('?', pos)) {
     const char *ncstr = NULL, *nkey = NULL;
     int is_prim = TRUE;
+    /* String? is String. Presence is the pointer, not a second flag. */
+    if (base->code != N_STRING) {
     switch (base->code) {
     case N_INT:      ncstr = "int";          nkey = "int";    break;
     case N_DOUBLE:   ncstr = "double";       nkey = "double"; break;
@@ -3696,7 +3698,6 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
     case N_SHORT:    ncstr = "short";        nkey = "short";  break;
     case N_UNSIGNED: ncstr = "unsigned int"; nkey = "uint";   break;
     case N_BOOL:     ncstr = "bool";         nkey = "bool";   break;
-    case N_STRING:   ncstr = "String";       nkey = "String"; break;
     case N_ID:       ncstr = base->u.s.s;    nkey = base->u.s.s; is_prim = FALSE; break;
     default:         break;
     }
@@ -3704,6 +3705,7 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
       base = synthesize_nullable_class (c2m_ctx, ncstr, nkey, is_prim, pos);
     else
       error (c2m_ctx, pos, "cannot make nullable type from this type argument");
+    }
   }
   while (MP ('*', pos)) {
     base = new_pos_node1 (c2m_ctx, N_POINTER, pos, base);
@@ -6274,10 +6276,12 @@ static void maybe_parse_nullable_suffix (c2m_ctx_t c2m_ctx, node_t list, node_t 
     default: break;
     }
   }
+  if (has_str && id_name == NULL) {
+    /* String? is String. The `?` is consumed; the spec stays N_STRING. */
+    return;
+  }
   if (id_name != NULL) {
     ncstr = id_name; nkey = id_name; is_prim = FALSE;
-  } else if (has_str) {
-    ncstr = "String"; nkey = "String";
   } else if (has_bool) {
     ncstr = "bool"; nkey = "bool";
   } else if (has_float) {
@@ -10719,6 +10723,8 @@ static node_t parse_vec_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
 /* ── T?: built-in nullable value types ────────────────────────────────────
    `int?`, `Vec3f?`, `Point?` synthesize a value class `__Nullable_<key>` with
    `bool HasValue; T _value;`, default/value ctors, and `GetValueOrDefault`.
+   `String?` is not one of these: it is `String`. A null pointer means no
+   value (`HasValue`, `Value`, `??`); text comparison still treats it as "".
    check.c and gen.c add implicit T / null wrapping, `.Value` (throwing
    NullException when null), `??`, `==`/`!=` with null/T/T?, `?.`, `(T)` / `(T?)`
    casts, and `f"{opt}"` formatting ("null" or formatted inner value). */

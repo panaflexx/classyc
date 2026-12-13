@@ -8287,6 +8287,26 @@ static int try_gen_nullable_ctor (c2m_ctx_t c2m_ctx, struct type *ntype, node_t 
   return TRUE;
 }
 
+/* String.HasValue is 1 when the pointer is non-NULL. String.Value is that
+   pointer, and throws NullException when it is NULL. */
+static op_t gen_string_presence (c2m_ctx_t c2m_ctx, node_t r, int value_p) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  node_t obj = NL_HEAD (r->u.ops);
+  op_t p = force_reg (c2m_ctx, val_gen (c2m_ctx, obj), MIR_T_I64);
+  if (value_p) {
+    if (c2m_options->exceptions_p)
+      gen_null_check (c2m_ctx, p, (long) POS (r).lno);
+    return p;
+  }
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_label_t done = MIR_new_label (ctx);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, 0));
+  emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, done), p.mir_op);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, 1));
+  emit_label_insn_opt (c2m_ctx, done);
+  return res;
+}
+
 static op_t gen_nullable_value (c2m_ctx_t c2m_ctx, node_t r) {
   MIR_context_t ctx = c2m_ctx->ctx;
   struct expr *e = (struct expr *) r->attr;
@@ -9887,6 +9907,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     MIR_alias_t alias;
 
     e = r->attr;
+    if (e != NULL && (e->string_has_p || e->string_value_p)) {
+      res = gen_string_presence (c2m_ctx, r, e->string_value_p);
+      break;
+    }
     if (e != NULL && e->nullable_val_p) {
       res = gen_nullable_value (c2m_ctx, r);
       break;

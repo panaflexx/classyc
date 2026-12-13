@@ -40,9 +40,7 @@ The `8def1cc` batch closes several items this review originally raised: naming i
 
 3. **`T?` and C's null conventions** ([02-language.md](02-language.md))
    - `int? z = 0` is a non-null zero while `int? n = NULL` is null. C programmers treat `0` and `NULL` as interchangeable, so this is easy to get backwards. Testing a `T?` in `if (opt)` is a compile error, which is the right call.
-   - `String` is already nullable, so `String?` adds a second null: `String s = null` is a null `String` (equal to `""`), while `String? t = null` has `HasValue == false` and `String? u = ""` has `HasValue == true`.
-   - *Recommendation:* document the `0`/`NULL` distinction prominently and consider a warning for `T? x = 0` when `T` is integral; decide whether `String?` should exist or whether `String` itself should become the nullable form.
-   - Initializing a `String?` from a `String` variable works (`String s = "hi"; String? o = s;` keeps `HasValue` and the text). Fixed 2026-12-12 in [`bugs/025-nullable-string-from-var.cy`](../bugs/025-nullable-string-from-var.cy); `nullable-zero.cy` prints `from_var has=1 eq=1`.
+   - `String?` is `String`. A null pointer means no value (`HasValue`, `Value`, `??`). A real `""` is a value. `==` still treats the null as `""`, and an f-string of it is empty text. `int? x = 0` is still a non-null zero.
 
 4. **Doc/test drift on the new features**
    - The `8def1cc` commit message says both `.Name = val` and `Name = val` are accepted in object initializers; the compiler accepts only the dotted form, which is what [05-classes.md](05-classes.md) documents.
@@ -94,7 +92,7 @@ These compile cleanly (or with no warning) and produce surprising behavior or me
 
 1. **Null `String` vs `""` equivalence breaks at the C boundary** ([03-strings.md](03-strings.md))
    - When `String s = 0;` (or `= null`), `s == 0`, `s == ""`, `s.Equals("")`, and `switch (s) { case "": }` are all true — yet `s` is still `NULL` if passed to `printf("%s", s)`, `strlen(s)`, or `strcmp`.
-   - *Fix idea:* Either initialize default `String` to `""` (static empty literal) so null Strings are rare, or separate `null` from `""` in equality/switch. The new `String?` makes this more pressing: it introduces a second, distinct notion of a null String (see §1 "New features", item 3).
+   - *Fix idea:* Either initialize default `String` to `""` (static empty literal) so null Strings are rare, or separate `null` from `""` in equality/switch. `String?` is this same `String`: `HasValue` is false for the null pointer, and `== ""` is still true.
 
 2. **`String` compared with a `char *` is still an address compare** ([03-strings.md](03-strings.md))
    - `==`, `!=`, and `< <= > >=` on two Strings compare text. `string-cmp.cy`: two heap copies of `"a"` compare equal while their pointers differ, and `a < b` is true when `a`'s pointer is greater than `b`'s. `"Z" < "a"` and `"z" < "é"` hold. A String compared with a `char *` variable or a `char[]` still compares addresses (`hi == buf` is 0 for the same bytes). `"hi" == "hi"` is pointer identity and was 0 for the two literals in that file.
@@ -179,6 +177,6 @@ ClassyC shines wherever you want **native C library access + fast script-like JI
 
 1. **Quick safety & ergonomics wins:** `String` vs `char *` is still an address compare. *(Done in the working tree after `2238be4`: assignment-argument warning, `classyc-aot.sh` flag forwarding, `(char *)` on a numeric dict leaf throws `TypeException`, `String.IndexOf` returns an `int` or `-1` (`String.Find` is gone), `goto` + unwind warning, `"literal" + int` warning when the result stays `char *`. Earlier: built-in `true`/`false`/`null` in `8def1cc`; `String?` from a variable in `bugs/025`; text ordering of two Strings; numeric `dict` casts in `bugs/038`.)*
 2. **Stdlib modernization pass:** *(PascalCase naming and `.` standardization in compiler, headers, and `newdocs/` completed 2026-12-12, commit `8def1cc`.)* Next: return `String` from `file.h`, return by-value `List` from `String.Split()` and `Sqlite.Query()`. The root README sentences checked on 2026-12-13 were updated; example comments and `SHORTCOMINGS.md` gotcha 8 are still behind.
-3. **Nullable story:** settle `String` vs `String?` and the `0` vs `NULL` initialization rule for `T?` before more code depends on them.
+3. **Nullable story:** `String?` is `String` (the pointer is the presence flag; `==` still treats null as `""`). `int? x = 0` remains a non-null zero.
 4. **Value-semantics polish:** infer read-only methods (or add `const` methods) to eliminate unnecessary by-value parameter copies. *(Done in the working tree: `*p = v` / `arr[i] = v` destroy the old value; a by-value polymorphic field with no callable default constructor is a compile error.)*
 5. **Dogfood with one real app:** pick one project from Section 4 (e.g., a SQLite/JSONL TUI explorer or a Raylib hot-reload prototype) to pressure-test ergonomics end to end.

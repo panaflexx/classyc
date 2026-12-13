@@ -62,6 +62,8 @@ element.
 ## Gaps with no warning
 
 - `int? x = 0` has a value; `int? x = NULL` is null ([02](02-language.md)).
+  `String?` is `String`: a null pointer has no value (`HasValue`, `??`),
+  and it still compares equal to `""`.
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).
 - A read through an alias after `delete` isn't caught statically, or by

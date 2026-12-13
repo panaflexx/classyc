@@ -1,6 +1,7 @@
 /* EXPECT run
- * int? 0 vs NULL, and the two nulls of String vs String?.
- * String? from a String variable must run (bugs/025).
+ * int? 0 is a value and NULL is not.
+ * String? is String: a null pointer has no value, a real "" does,
+ * and the null still compares equal to "".
  */
 #include <stdio.h>
 
@@ -21,5 +22,10 @@ int main() {
     String sv = "hi";
     String? o = sv;
     printf("from_var has=%d eq=%d\n", o.HasValue, o.HasValue && o.Value == "hi");
+    if (s.HasValue || !(s == "") || !(s == 0)) return 1;
+    if (t.HasValue || !u.HasValue || !(u.Value == "")) return 1;
+    if (!o.HasValue || !(o.Value == "hi")) return 1;
+    String shown = t ?? "none";
+    if (!(shown == "none")) return 1;
     return 0;
 }

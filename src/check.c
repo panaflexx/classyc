@@ -800,6 +800,8 @@ struct expr {
   int prop_code;
   /* vec<T, N> read-only swizzle (e.g. v.xy, v.rgb, v.zyx): lane indices. */
   unsigned int vec_swizzle_p : 1, vec_swizzle_len : 3, nullable_val_p : 1;
+  /* String.HasValue / String.Value: the pointer is the presence flag. */
+  unsigned int string_has_p : 1, string_value_p : 1;
   unsigned char vec_swizzle[4];
 };
 
@@ -10598,6 +10600,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->vec_swizzle_p = 0;
       e->vec_swizzle_len = 0;
       e->nullable_val_p = 0;
+      e->string_has_p = e->string_value_p = 0;
       return e;
     }
 
@@ -13759,6 +13762,26 @@ if (base != NULL && base->code == N_ID) {
 	            }
 	          }
 	        }
+	        /* String presence. NULL means no value; a real "" is a value.
+	           Text comparison still treats NULL as "". */
+	        if (builtin_string_type_p (t1) && op2->code == N_ID) {
+	          if (strcmp (op2->u.s.s, "HasValue") == 0) {
+	            e->type->mode = TM_BASIC;
+	            e->type->u.basic_type = TP_INT;
+	            set_type_layout (c2m_ctx, e->type);
+	            e->u.lvalue_node = NULL;
+	            e->string_has_p = 1;
+	            break;
+	          }
+	          if (strcmp (op2->u.s.s, "Value") == 0) {
+	            e->type->mode = TM_BASIC;
+	            e->type->u.basic_type = TP_STRING;
+	            set_type_layout (c2m_ctx, e->type);
+	            e->u.lvalue_node = NULL;
+	            e->string_value_p = 1;
+	            break;
+	          }
+	        }
 	        /* Built-in String method access (s.length, s.substr, ...): the N_CALL
 	           handler does the real work; here we just type the N_FIELD as a
 	           placeholder so member resolution below doesn't reject it. */
@@ -14120,6 +14143,12 @@ if (base != NULL && base->code == N_ID) {
         if (safe_nav_p && builtin_string_type_p (t2)) {
           /* obj?.stringMember: NULL String when the receiver is null. */
           *e->type = *t2;
+          break;
+        }
+        if ((builtin_string_type_p (t2) && null_const_p (e3, t3))
+            || (builtin_string_type_p (t3) && null_const_p (e2, t2))) {
+          /* cond ? s : null  — String? desugars to String, and null is no value. */
+          *e->type = builtin_string_type_p (t2) ? *t2 : *t3;
           break;
         }
         if (void_type_p (t2) && void_type_p (t3)) {

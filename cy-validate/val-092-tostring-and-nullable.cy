@@ -184,8 +184,8 @@ int main() {
     check(f"{dbl}" == "null", "null double? formats as \"null\"");
 
     String? opt_s = null;
-    check(!opt_s.HasValue && (opt_s ?? "fallback") == "fallback" && f"{opt_s}" == "null",
-          "String? null coalesce + f-string");
+    check(!opt_s.HasValue && (opt_s ?? "fallback") == "fallback" && f"{opt_s}" == "",
+          "String? is String: null coalesces, f-string is empty text");
     opt_s = "hello";
     check(opt_s.HasValue && opt_s == "hello" && (opt_s ?? "fallback") == "hello" && f"{opt_s}" == "hello",
           "String? value + equality + f-string");
