@@ -7,10 +7,7 @@ exits 0 once fixed (`sh bugs/run-bugs.sh`).
 
 ## Compiler and runtime bugs
 
-Open in [`bugs/`](../bugs/):
-
-- **034** — `#define` macros (both object-like and function-like) are not
-  expanded inside `f"..."` interpolation braces.
+Open in [`bugs/`](../bugs/): none (`034` is marked `WONTFIX` — see below).
 
 Known gaps:
 
@@ -54,6 +51,9 @@ Known gaps:
   conversion letter, no `,` grouping, no C#-style `{x:N2}`.
 - A string literal inside f-string braces is a syntax error:
   `f"{tls ? "https" : "http"}"` doesn't parse. Put it in a local first.
+- `#define` macros are not expanded inside f-string braces (`WONTFIX`,
+  `bugs/034-fstring-macros.cy`): an f-string is a single token during C
+  preprocessing. Compute the macro expression into a local first.
 - Named arguments only in `new T(...)`: not in value constructor calls
   (`T(port = 1)`), functions or methods.
 - A String can't be indexed (`s[i]`); cast to `char *`.

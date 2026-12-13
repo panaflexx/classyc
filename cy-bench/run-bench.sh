@@ -1,11 +1,12 @@
 #!/bin/sh
 # cy-bench/run-bench.sh — run the benchmark suite.
-# Usage: sh cy-bench/run-bench.sh [path-to-classyc] [core|oop|all]
+# Usage: sh cy-bench/run-bench.sh [path-to-classyc] [core|oop|chan|all]
 #
 #   core  Phase H: List pipeline, Map probes, vec<T, N> & Mat4f
 #   oop   OOP features: dispatch (with and without -fno-devirt), properties,
 #         Func and closures, Events, String ownership, exceptions
-#   all   both (default)
+#   chan  Channels, value ownership, fibers (1w/2w), and pthreads
+#   all   all of the above (default)
 #
 # Prints per-phase timings.  For A/B comparisons of header/compiler changes,
 # interleave runs (see GEN-OPT-FINDINGS.md "Phase H") — absolute numbers are
@@ -38,4 +39,8 @@ if [ "$WHICH" = oop ] || [ "$WHICH" = all ]; then
     run cy-bench/bench-oop-events.cy
     run cy-bench/bench-oop-strings.cy
     run cy-bench/bench-oop-exceptions.cy
+fi
+
+if [ "$WHICH" = chan ] || [ "$WHICH" = all ]; then
+    run -ffibers cy-bench/bench-chan.cy
 fi

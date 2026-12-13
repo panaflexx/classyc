@@ -1,21 +1,25 @@
 /* cyfiber.h — Cooperative fibers + channels runtime for ClassyC
  *
- * Go-style concurrency on top of ext/ccchan (cchan + minicoro):
+ * Go-style concurrency on top of minicoro (ext/ccchan/minicoro.h):
  *
  *   go worker(ch);            // compiler syntax (-ffibers) → cy_spawn8(...)
  *   await;                    // pure cooperative yield      → cy_yield()
  *   add_scheduler(4);         // explicit runtime: init 4 workers + run
  *
- * Scheduler model (v1):
+ * Scheduler model:
  *   - Stackful fibers (minicoro), cooperative: a fiber runs until it yields
- *     (await / cy_yield) or parks inside a channel op (cy_chan_*_park).
+ *     (await / cy_yield) or parks on a channel (cy_chan_*_park).
+ *   - Per-worker ready queues with condition variables: blocked fibers park
+ *     off the run queue (zero spin-polling) and are woken directly onto their
+ *     owning worker's ready queue when a peer sends, receives, or closes.
  *   - cy_sched_init(n<=1): single-OS-thread scheduler pumped by cy_sched_run()
- *     on the calling thread (and by park loops via cy_sched_step).
+ *     on the calling thread (and by main-thread channel ops via cy_sched_step).
  *   - cy_sched_init(n>1):  pool of n pthread workers; every fiber is PINNED
  *     to one worker for its whole life (never resumed cross-thread).
- *   - Channel traffic between any pair of fibers/threads is safe: cchan has
- *     its own mutexes.  Fibers never call raw blocking cchan_send/recv —
- *     only try_* + yield (park), so a blocked fiber never stalls its worker.
+ *   - Channels use a unified ring buffer + intrusive stack-allocated waiter
+ *     queues (sendq/recvq) with direct handoff (sendDirect) for both
+ *     unbuffered (cap=0) and buffered channels.  Raw OS pthreads block on
+ *     stack condition variables with zero polling sleeps.
  *   - Shutdown order per program: producers stop → channels close →
  *     scheduler drains → cy_sched_run returns.
  *
@@ -103,12 +107,11 @@ void      cy_chan_dispose(cy_chan c);
 /* Host-compiled with gcc/clang: real __thread / _Thread_local works. */
 #define MINICORO_IMPL
 #include "minicoro.h"
-#define CCHAN_IMPLEMENTATION
-#include "cchan.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -116,51 +119,159 @@ void      cy_chan_dispose(cy_chan c);
 #define CY_MAX_WORKERS 64
 #define CY_GO_MAX_ARGS 8
 
-struct cy_fiber {
-    mco_coro *co;
-    int       worker;   /* pinned worker index (worker mode) */
-    void     *arena;    /* its String/object arena state (arena hook) */
+enum {
+    CY_F_READY   = 0,
+    CY_F_RUNNING = 1,
+    CY_F_PARKING = 2,
+    CY_F_PARKED  = 3,
+    CY_F_DEAD    = 4
 };
 
-struct cy_chan_impl {
-    cchan_t *c;          /* buffered path (capacity > 0) */
-    /* Unbuffered rendezvous path (capacity == 0).  cchan's try_recv on an
-       empty unbuffered channel does not register a receiver, so try_send can
-       never succeed — a pure park-by-yield loop over cchan deadlocks for
-       fiber↔fiber peers on one worker.  We therefore implement rendezvous
-       ourselves: a 1-slot mailbox with a mutex + state flags, parked by
-       cy_yield (never by OS-thread blocking). */
-    int      cap0;
+struct cy_fiber {
+    mco_coro        *co;
+    int              worker;     /* pinned worker index (0 in single-thread mode) */
+    void            *arena;      /* its String/object arena state (arena hook) */
+    struct cy_fiber *next_ready; /* intrusive FIFO link in worker ready queue */
+    struct cy_fiber *all_prev;   /* global live-fiber list (spawn/reap/shutdown only) */
+    struct cy_fiber *all_next;
+    int              state;      /* CY_F_* (atomic transitions for park/wake) */
+};
+
+typedef struct {
     pthread_mutex_t lock;
-    int      state;      /* 0 = empty, 1 = full (value posted in slot) */
-    int      closed;
-    int      msg_size;
-    unsigned char slot[1]; /* msg_size bytes (struct is over-allocated) */
+    pthread_cond_t  cond;
+    cy_fiber       *head;
+    cy_fiber       *tail;
+    int             sleeping;
+    int             stop;
+} cy_worker_t;
+
+typedef struct cy_waiter {
+    struct cy_waiter *next;
+    cy_fiber         *fiber;     /* non-NULL if fiber, NULL if OS thread */
+    void             *buf;       /* sender's src or receiver's dst */
+    pthread_cond_t   *cond;      /* non-NULL if OS thread blocked on condvar */
+    int               done;      /* 0 waiting, 1 transferred, -1 closed */
+} cy_waiter;
+
+struct cy_chan_impl {
+    pthread_mutex_t lock;
+    int             cap;         /* 0 = unbuffered rendezvous, >0 = buffered */
+    int             msg_size;
+    int             head;
+    int             tail;
+    int             count;
+    int             closed;
+    cy_waiter      *sendq_head;
+    cy_waiter      *sendq_tail;
+    cy_waiter      *recvq_head;
+    cy_waiter      *recvq_tail;
+    unsigned char  *ring;        /* cap * msg_size bytes (NULL when cap == 0) */
 };
 
 /* ── Global scheduler state ─────────────────────────────────────────────── */
-static pthread_mutex_t g_cy_lock = PTHREAD_MUTEX_INITIALIZER;
-static cy_fiber      **g_cy_fibers = NULL;   /* dynamic table of live fibers */
-static int             g_cy_nfibers = 0;
-static int             g_cy_capfibers = 0;
-static int             g_cy_mode = 0;        /* 0 uninit, 1 single-thread, 2 workers */
-static int             g_cy_nworkers = 0;
-static pthread_t       g_cy_threads[CY_MAX_WORKERS];
-static volatile long   g_cy_outstanding = 0; /* live fiber count */
-static volatile int    g_cy_stop = 0;        /* workers may exit when drained */
-static volatile long   g_cy_next_worker = 0; /* round-robin spawn assignment */
-static int             g_cy_cursor = 0;      /* single-mode round-robin cursor */
-static int             g_cy_started = 0;     /* any fiber resumed (pins mode 1) */
+static pthread_mutex_t  g_cy_lock        = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   g_cy_done_cond   = PTHREAD_COND_INITIALIZER;
+static cy_worker_t      g_cy_workers[CY_MAX_WORKERS];
+static int              g_cy_workers_inited = 0;
+static cy_fiber        *g_cy_all_head    = NULL;
+static int              g_cy_mode        = 0; /* 0 uninit, 1 single-thread, 2 workers */
+static int              g_cy_nworkers    = 0;
+static pthread_t        g_cy_threads[CY_MAX_WORKERS];
+static volatile long    g_cy_outstanding = 0; /* live fiber count */
+static volatile int     g_cy_stop        = 0; /* workers may exit when drained */
+static volatile long    g_cy_next_worker = 0; /* round-robin spawn assignment */
+static int              g_cy_started     = 0; /* any fiber resumed (pins mode 1) */
+static __thread cy_fiber *g_cy_current   = NULL;
 
 static cy_fiber_arena_fn g_cy_arena_hook = NULL;
 void cy_fiber_set_arena_hook (cy_fiber_arena_fn fn) { g_cy_arena_hook = fn; }
 
-/* Resume F with its own arenas installed (see cy_fiber_set_arena_hook). */
+static void cy_workers_ensure_init_locked (void) {
+    if (g_cy_workers_inited) return;
+    for (int i = 0; i < CY_MAX_WORKERS; i++) {
+        pthread_mutex_init (&g_cy_workers[i].lock, NULL);
+        pthread_cond_init (&g_cy_workers[i].cond, NULL);
+        g_cy_workers[i].head = g_cy_workers[i].tail = NULL;
+        g_cy_workers[i].sleeping = 0;
+        g_cy_workers[i].stop = 0;
+    }
+    g_cy_workers_inited = 1;
+}
+
+static void cy_worker_enqueue (cy_fiber *f) {
+    cy_worker_t *w = &g_cy_workers[f->worker];
+    int wake;
+    f->next_ready = NULL;
+    pthread_mutex_lock (&w->lock);
+    if (w->tail != NULL) w->tail->next_ready = f;
+    else                 w->head = f;
+    w->tail = f;
+    wake = w->sleeping;
+    pthread_mutex_unlock (&w->lock);
+    if (wake) pthread_cond_signal (&w->cond);
+}
+
+/* Wake a fiber that parked (or is in the middle of parking) on a channel. */
+static void cy_fiber_wake (cy_fiber *f) {
+    int st = __atomic_load_n (&f->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (st == CY_F_PARKING) {
+            /* Still inside mco_yield on its worker: flip PARKING -> READY so
+               cy_fiber_run re-enqueues it as soon as mco_yield returns. */
+            if (__atomic_compare_exchange_n (&f->state, &st, CY_F_READY, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return;
+        } else if (st == CY_F_PARKED) {
+            /* Fully suspended and off the ready queue: claim and enqueue. */
+            if (__atomic_compare_exchange_n (&f->state, &st, CY_F_READY, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                cy_worker_enqueue (f);
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+static void cy_fiber_destroy (cy_fiber *f) {
+    long rem;
+    pthread_mutex_lock (&g_cy_lock);
+    if (f->all_prev != NULL) f->all_prev->all_next = f->all_next;
+    else                     g_cy_all_head = f->all_next;
+    if (f->all_next != NULL) f->all_next->all_prev = f->all_prev;
+    rem = __atomic_sub_fetch (&g_cy_outstanding, 1, __ATOMIC_SEQ_CST);
+    if (rem == 0) pthread_cond_broadcast (&g_cy_done_cond);
+    pthread_mutex_unlock (&g_cy_lock);
+    mco_destroy (f->co);
+    free (f);
+}
+
+/* Resume F on its owning worker with its own arenas installed. */
 static void cy_fiber_run (cy_fiber *f) {
+    __atomic_store_n (&f->state, CY_F_RUNNING, __ATOMIC_RELEASE);
+    g_cy_current = f;
     if (g_cy_arena_hook != NULL) g_cy_arena_hook (&f->arena, 0);
     mco_resume (f->co);
     if (g_cy_arena_hook != NULL)
         g_cy_arena_hook (&f->arena, mco_status (f->co) == MCO_DEAD ? 2 : 1);
+    g_cy_current = NULL;
+
+    if (mco_status (f->co) == MCO_DEAD) {
+        __atomic_store_n (&f->state, CY_F_DEAD, __ATOMIC_RELEASE);
+        cy_fiber_destroy (f);
+    } else {
+        int expected = CY_F_PARKING;
+        if (__atomic_compare_exchange_n (&f->state, &expected, CY_F_PARKED, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            /* Parked cleanly: stays off the ready queue until cy_fiber_wake(). */
+        } else {
+            /* Either normal await (RUNNING) or woken mid-yield (READY). */
+            __atomic_store_n (&f->state, CY_F_READY, __ATOMIC_RELEASE);
+            cy_worker_enqueue (f);
+        }
+    }
 }
 
 /* ── Fiber entry ────────────────────────────────────────────────────────── */
@@ -177,87 +288,44 @@ static void cy_fiber_entry (mco_coro *co) {
     fn (arg);
 }
 
-/* ── Table helpers (caller holds g_cy_lock) ─────────────────────────────── */
-static void cy_fiber_reap_locked (int i) {
-    cy_fiber *f = g_cy_fibers[i];
-    mco_destroy (f->co);
-    free (f);
-    g_cy_fibers[i] = g_cy_fibers[--g_cy_nfibers];
-    __atomic_fetch_sub (&g_cy_outstanding, 1, __ATOMIC_SEQ_CST);
-}
-
-static int cy_worker_has_fibers_locked (long w) {
-    for (int i = 0; i < g_cy_nfibers; i++)
-        if (g_cy_fibers[i]->worker == w) return 1;
-    return 0;
-}
-
-/* ── Worker loop (pthread mode): round-robin sweep of own pinned fibers ── */
+/* ── Worker loop (pthread mode): per-worker ready queue + condvar sleep ─── */
 static void *cy_worker_main (void *arg) {
-    long w = (long) arg;
-    int cursor = 0;
+    long idx = (long) arg;
+    cy_worker_t *w = &g_cy_workers[idx];
     for (;;) {
         cy_fiber *rf = NULL;
-        int stop, none_mine;
-        pthread_mutex_lock (&g_cy_lock);
-        int n = g_cy_nfibers;
-        if (n > 0) {
-            if (cursor >= n) cursor = 0;
-            for (int k = 0; k < n; k++) {
-                int i = (cursor + k) % n;
-                cy_fiber *f = g_cy_fibers[i];
-                if (f->worker != w) continue;
-                if (mco_status (f->co) == MCO_SUSPENDED) {
-                    rf = f;
-                    cursor = i + 1;
-                    break;
-                }
-            }
+        pthread_mutex_lock (&w->lock);
+        while (w->head == NULL && !w->stop) {
+            w->sleeping = 1;
+            pthread_cond_wait (&w->cond, &w->lock);
+            w->sleeping = 0;
         }
-        for (int i = 0; i < g_cy_nfibers; i++) {   /* reap dead fibers of mine */
-            cy_fiber *f = g_cy_fibers[i];
-            if (f->worker == w && mco_status (f->co) == MCO_DEAD) {
-                cy_fiber_reap_locked (i);
-                i--;
-            }
+        if (w->head != NULL) {
+            rf = w->head;
+            w->head = rf->next_ready;
+            if (w->head == NULL) w->tail = NULL;
+            rf->next_ready = NULL;
         }
-        stop = g_cy_stop;
-        none_mine = stop && !cy_worker_has_fibers_locked (w);
-        pthread_mutex_unlock (&g_cy_lock);
-        if (none_mine) break;
-        if (rf != NULL) {
-            cy_fiber_run (rf);      /* fiber may spawn/yield — no lock held */
-            continue;
-        }
-        usleep (200);
+        int done = (rf == NULL && w->stop);
+        pthread_mutex_unlock (&w->lock);
+        if (done) break;
+        if (rf != NULL) cy_fiber_run (rf);
     }
     return NULL;
 }
 
-/* ── Single-thread scheduler step: reap dead, resume one (round-robin) ──── */
+/* ── Single-thread scheduler step: pop one ready fiber from worker 0 ───── */
 static int cy_sched_step (void) {
+    cy_worker_t *w0 = &g_cy_workers[0];
     cy_fiber *rf = NULL;
-    pthread_mutex_lock (&g_cy_lock);
-    int n = g_cy_nfibers;
-    if (n > 0) {
-        if (g_cy_cursor >= n) g_cy_cursor = 0;
-        for (int k = 0; k < n; k++) {
-            int i = (g_cy_cursor + k) % n;
-            cy_fiber *f = g_cy_fibers[i];
-            if (mco_status (f->co) == MCO_SUSPENDED) {
-                rf = f;
-                g_cy_cursor = i + 1;
-                break;
-            }
-        }
+    pthread_mutex_lock (&w0->lock);
+    if (w0->head != NULL) {
+        rf = w0->head;
+        w0->head = rf->next_ready;
+        if (w0->head == NULL) w0->tail = NULL;
+        rf->next_ready = NULL;
     }
-    for (int i = 0; i < g_cy_nfibers; i++) {
-        if (mco_status (g_cy_fibers[i]->co) == MCO_DEAD) {
-            cy_fiber_reap_locked (i);
-            i--;
-        }
-    }
-    pthread_mutex_unlock (&g_cy_lock);
+    pthread_mutex_unlock (&w0->lock);
     if (rf != NULL) {
         g_cy_started = 1;
         cy_fiber_run (rf);
@@ -270,6 +338,7 @@ static int cy_sched_step (void) {
 void cy_sched_init (int n_workers) {
     int start_workers = 0;
     pthread_mutex_lock (&g_cy_lock);
+    cy_workers_ensure_init_locked ();
     if (g_cy_mode == 1 && n_workers > 1 && !g_cy_started) {
         /* Upgrade lazy single-thread mode before any fiber ran on the
            caller thread (minicoro forbids cross-thread resume afterwards). */
@@ -279,6 +348,7 @@ void cy_sched_init (int n_workers) {
     if (n_workers <= 1) {
         g_cy_mode = 1;
         g_cy_nworkers = 1;
+        g_cy_workers[0].stop = 0;
         pthread_mutex_unlock (&g_cy_lock);
         return;
     }
@@ -286,8 +356,27 @@ void cy_sched_init (int n_workers) {
     g_cy_mode = 2;
     g_cy_nworkers = n_workers;
     g_cy_stop = 0;
-    for (int i = 0; i < g_cy_nfibers; i++)    /* pin pending fibers round-robin */
-        g_cy_fibers[i]->worker = i % n_workers;
+    for (int i = 0; i < n_workers; i++) g_cy_workers[i].stop = 0;
+
+    /* Redistribute any fibers already spawned before add_scheduler(n) round-robin. */
+    {
+        cy_worker_t *w0 = &g_cy_workers[0];
+        cy_fiber *pending;
+        pthread_mutex_lock (&w0->lock);
+        pending = w0->head;
+        w0->head = w0->tail = NULL;
+        pthread_mutex_unlock (&w0->lock);
+        int idx = 0;
+        while (pending != NULL) {
+            cy_fiber *next = pending->next_ready;
+            pending->next_ready = NULL;
+            pending->worker = idx % n_workers;
+            idx++;
+            cy_worker_enqueue (pending);
+            pending = next;
+        }
+        __atomic_store_n (&g_cy_next_worker, (long) idx, __ATOMIC_SEQ_CST);
+    }
     start_workers = 1;
     pthread_mutex_unlock (&g_cy_lock);
     if (start_workers)
@@ -295,42 +384,75 @@ void cy_sched_init (int n_workers) {
             pthread_create (&g_cy_threads[w], NULL, cy_worker_main, (void *) w);
 }
 
+static void cy_workers_signal_stop (void) {
+    g_cy_stop = 1;
+    for (int i = 0; i < g_cy_nworkers; i++) {
+        cy_worker_t *w = &g_cy_workers[i];
+        pthread_mutex_lock (&w->lock);
+        w->stop = 1;
+        pthread_cond_broadcast (&w->cond);
+        pthread_mutex_unlock (&w->lock);
+    }
+}
+
 void cy_sched_run (void) {
     if (g_cy_mode == 0) cy_sched_init (1);
     if (g_cy_mode == 1) {
-        while (__atomic_load_n (&g_cy_outstanding, __ATOMIC_SEQ_CST) != 0)
-            cy_sched_step ();
+        while (__atomic_load_n (&g_cy_outstanding, __ATOMIC_SEQ_CST) != 0) {
+            if (!cy_sched_step ()) {
+                cy_worker_t *w0 = &g_cy_workers[0];
+                pthread_mutex_lock (&w0->lock);
+                if (w0->head == NULL
+                    && __atomic_load_n (&g_cy_outstanding, __ATOMIC_SEQ_CST) != 0) {
+                    w0->sleeping = 1;
+                    pthread_cond_wait (&w0->cond, &w0->lock);
+                    w0->sleeping = 0;
+                }
+                pthread_mutex_unlock (&w0->lock);
+            }
+        }
         return;
     }
+    pthread_mutex_lock (&g_cy_lock);
     while (__atomic_load_n (&g_cy_outstanding, __ATOMIC_SEQ_CST) != 0)
-        usleep (200);
-    g_cy_stop = 1;
+        pthread_cond_wait (&g_cy_done_cond, &g_cy_lock);
+    pthread_mutex_unlock (&g_cy_lock);
+    cy_workers_signal_stop ();
     for (int w = 0; w < g_cy_nworkers; w++)
         pthread_join (g_cy_threads[w], NULL);
 }
 
 void cy_sched_shutdown (void) {
     if (g_cy_mode == 2 && !g_cy_stop) {
-        g_cy_stop = 1;
+        cy_workers_signal_stop ();
         for (int w = 0; w < g_cy_nworkers; w++)
             pthread_join (g_cy_threads[w], NULL);
     }
     pthread_mutex_lock (&g_cy_lock);
-    for (int i = 0; i < g_cy_nfibers; i++) {
-        cy_fiber *f = g_cy_fibers[i];
+    if (g_cy_workers_inited) {
+        for (int i = 0; i < CY_MAX_WORKERS; i++) {
+            cy_worker_t *w = &g_cy_workers[i];
+            pthread_mutex_lock (&w->lock);
+            w->head = w->tail = NULL;
+            w->sleeping = 0;
+            w->stop = 0;
+            pthread_mutex_unlock (&w->lock);
+        }
+    }
+    while (g_cy_all_head != NULL) {
+        cy_fiber *f = g_cy_all_head;
+        g_cy_all_head = f->all_next;
         void *cx = mco_get_user_data (f->co);
         if (cx != NULL) free (cx);
+        if (g_cy_arena_hook != NULL && f->arena != NULL)
+            g_cy_arena_hook (&f->arena, 2);
         mco_destroy (f->co);
         free (f);
     }
-    free (g_cy_fibers);
-    g_cy_fibers = NULL;
-    g_cy_nfibers = g_cy_capfibers = 0;
     g_cy_mode = g_cy_nworkers = 0;
     g_cy_outstanding = 0;
     g_cy_stop = 0;
     g_cy_next_worker = 0;
-    g_cy_cursor = 0;
     g_cy_started = 0;
     pthread_mutex_unlock (&g_cy_lock);
 }
@@ -362,25 +484,19 @@ cy_fiber *cy_spawn (cy_fiber_fn fn, void *arg) {
         return NULL;
     }
     pthread_mutex_lock (&g_cy_lock);
+    cy_workers_ensure_init_locked ();
     if (g_cy_mode == 2)
         f->worker
           = (int) (__atomic_fetch_add (&g_cy_next_worker, 1, __ATOMIC_SEQ_CST) % g_cy_nworkers);
-    if (g_cy_nfibers == g_cy_capfibers) {
-        int ncap = g_cy_capfibers > 0 ? g_cy_capfibers * 2 : 64;
-        cy_fiber **nf = (cy_fiber **) realloc (g_cy_fibers, ncap * sizeof (cy_fiber *));
-        if (nf == NULL) {
-            pthread_mutex_unlock (&g_cy_lock);
-            mco_destroy (f->co);
-            free (cx);
-            free (f);
-            return NULL;
-        }
-        g_cy_fibers = nf;
-        g_cy_capfibers = ncap;
-    }
-    g_cy_fibers[g_cy_nfibers++] = f;
+    else
+        f->worker = 0;
+    f->state = CY_F_READY;
+    f->all_next = g_cy_all_head;
+    if (g_cy_all_head != NULL) g_cy_all_head->all_prev = f;
+    g_cy_all_head = f;
     __atomic_fetch_add (&g_cy_outstanding, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock (&g_cy_lock);
+    cy_worker_enqueue (f);
     return f;
 }
 
@@ -390,27 +506,14 @@ void cy_yield (void) {
         mco_yield (co);
         return;
     }
-    /* Outside a fiber (e.g. main thread parked on a channel): keep the
-       single-thread scheduler moving; in worker mode the workers pump
-       themselves, so just avoid a hot spin. */
     if (g_cy_mode == 1)
         cy_sched_step ();
     else
-        usleep (100);
+        sched_yield ();
 }
 
 cy_fiber *cy_self (void) {
-    mco_coro *running = mco_running ();
-    if (running == NULL) return NULL;
-    pthread_mutex_lock (&g_cy_lock);
-    for (int i = 0; i < g_cy_nfibers; i++)
-        if (g_cy_fibers[i]->co == running) {
-            cy_fiber *f = g_cy_fibers[i];
-            pthread_mutex_unlock (&g_cy_lock);
-            return f;
-        }
-    pthread_mutex_unlock (&g_cy_lock);
-    return NULL;
+    return g_cy_current;
 }
 
 long cy_fiber_outstanding (void) {
@@ -472,167 +575,283 @@ void cy_spawn8 (void *fn, long nargs,
     if (cy_spawn (cy_go_tramp, pk) == NULL) free (pk);
 }
 
-/* ── Channels ───────────────────────────────────────────────────────────── */
+/* ── Channels: unified ring buffer + intrusive waiter queues ─────────────── */
+static inline void cy_wq_push (cy_waiter **head, cy_waiter **tail, cy_waiter *w) {
+    w->next = NULL;
+    if (*tail != NULL) (*tail)->next = w;
+    else               *head = w;
+    *tail = w;
+}
+
+static inline cy_waiter *cy_wq_pop (cy_waiter **head, cy_waiter **tail) {
+    cy_waiter *w = *head;
+    if (w == NULL) return NULL;
+    *head = w->next;
+    if (*head == NULL) *tail = NULL;
+    w->next = NULL;
+    return w;
+}
+
 cy_chan cy_chan_create (int capacity, int msg_size) {
     cy_chan ch;
     if (capacity < 0) capacity = 0;
-    if (capacity > 65535) capacity = 65535;
     if (msg_size <= 0) msg_size = 1;
-    if (msg_size > 65535) msg_size = 65535;
-    ch = (cy_chan) malloc (sizeof (struct cy_chan_impl) + (size_t) msg_size);
+    ch = (cy_chan) calloc (1, sizeof (struct cy_chan_impl));
     if (ch == NULL) return NULL;
-    ch->cap0 = capacity == 0;
+    pthread_mutex_init (&ch->lock, NULL);
+    ch->cap = capacity;
     ch->msg_size = msg_size;
-    ch->state = 0;
-    ch->closed = 0;
-    if (ch->cap0) {
-        pthread_mutex_init (&ch->lock, NULL);
-        ch->c = NULL;
-    } else {
-        ch->c = cchan_create ((unsigned short) capacity, (unsigned short) msg_size);
-        if (ch->c == NULL) { free (ch); return NULL; }
+    if (capacity > 0) {
+        ch->ring = (unsigned char *) malloc ((size_t) capacity * (size_t) msg_size);
+        if (ch->ring == NULL) {
+            pthread_mutex_destroy (&ch->lock);
+            free (ch);
+            return NULL;
+        }
     }
     return ch;
 }
 
-/* Rendezvous helpers (cap0 path).  True rendezvous for the park ops: the
-   sender posts the value and then waits for the receiver to take it. */
-static int cy_chan0_send_park (cy_chan ch, const void *msg) {
-    pthread_mutex_lock (&ch->lock);
-    for (;;) {
-        if (ch->closed) { pthread_mutex_unlock (&ch->lock); return 0; }
-        if (ch->state == 0) break;             /* slot free: post */
+/* Park the caller (fiber, mode-1 main thread, or raw OS thread) after
+   enqueuing W onto sendq/recvq.  Caller holds ch->lock; this releases it. */
+static int cy_chan_park_wait (cy_chan ch, cy_waiter *w) {
+    cy_fiber *self = g_cy_current;
+    if (self != NULL) {
+        __atomic_store_n (&self->state, CY_F_PARKING, __ATOMIC_RELEASE);
         pthread_mutex_unlock (&ch->lock);
-        cy_yield ();
-        pthread_mutex_lock (&ch->lock);
+        mco_yield (self->co);
+        return __atomic_load_n (&w->done, __ATOMIC_ACQUIRE) == 1 ? 1 : 0;
     }
-    memcpy (ch->slot, msg, (size_t) ch->msg_size);
-    ch->state = 1;
-    pthread_mutex_unlock (&ch->lock);
-    for (;;) {                                  /* wait for pickup */
-        pthread_mutex_lock (&ch->lock);
-        if (ch->state == 0) { pthread_mutex_unlock (&ch->lock); return 1; }
-        if (ch->closed) { pthread_mutex_unlock (&ch->lock); return 0; }
+    if (g_cy_mode == 1) {
         pthread_mutex_unlock (&ch->lock);
-        cy_yield ();
-    }
-}
-
-static int cy_chan0_recv_park (cy_chan ch, void *msg) {
-    for (;;) {
-        pthread_mutex_lock (&ch->lock);
-        if (ch->state == 1) {
-            memcpy (msg, ch->slot, (size_t) ch->msg_size);
-            ch->state = 0;
-            pthread_mutex_unlock (&ch->lock);
-            return 1;
+        while (__atomic_load_n (&w->done, __ATOMIC_ACQUIRE) == 0) {
+            if (!cy_sched_step ()) sched_yield ();
         }
-        if (ch->closed) { pthread_mutex_unlock (&ch->lock); return 0; }
+        return w->done == 1 ? 1 : 0;
+    }
+    {
+        pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+        w->cond = &cond;
+        while (w->done == 0)
+            pthread_cond_wait (&cond, &ch->lock);
+        int ok = (w->done == 1);
         pthread_mutex_unlock (&ch->lock);
-        cy_yield ();
+        pthread_cond_destroy (&cond);
+        return ok ? 1 : 0;
     }
-}
-
-/* try_* on a rendezvous channel behave as a 1-deep mailbox: the try succeeds
-   iff the slot is free (send) / full (recv) right now — no pickup wait. */
-static int cy_chan0_try_send (cy_chan ch, const void *msg) {
-    int rc = 0;
-    pthread_mutex_lock (&ch->lock);
-    if (ch->closed) rc = -1;
-    else if (ch->state == 0) {
-        memcpy (ch->slot, msg, (size_t) ch->msg_size);
-        ch->state = 1;
-        rc = 1;
-    }
-    pthread_mutex_unlock (&ch->lock);
-    return rc;
-}
-
-static int cy_chan0_try_recv (cy_chan ch, void *msg) {
-    int rc = 0;
-    pthread_mutex_lock (&ch->lock);
-    if (ch->state == 1) {
-        memcpy (msg, ch->slot, (size_t) ch->msg_size);
-        ch->state = 0;
-        rc = 1;
-    } else if (ch->closed) {
-        rc = -1;
-    }
-    pthread_mutex_unlock (&ch->lock);
-    return rc;
 }
 
 int cy_chan_send_park (cy_chan ch, const void *msg) {
+    cy_waiter *rw;
     if (ch == NULL) return 0;
-    if (ch->cap0) return cy_chan0_send_park (ch, msg);
-    for (;;) {
-        int rc = cchan_try_send (ch->c, msg);
-        if (rc != 0) return rc > 0;   /* 1 sent, -1 closed */
-        cy_yield ();
+    pthread_mutex_lock (&ch->lock);
+    if (ch->closed) { pthread_mutex_unlock (&ch->lock); return 0; }
+    /* Direct handoff to a waiting receiver (both cap == 0 and cap > 0). */
+    rw = cy_wq_pop (&ch->recvq_head, &ch->recvq_tail);
+    if (rw != NULL) {
+        cy_fiber *wf = rw->fiber;
+        memcpy (rw->buf, msg, (size_t) ch->msg_size);
+        __atomic_store_n (&rw->done, 1, __ATOMIC_RELEASE);
+        if (rw->cond != NULL) pthread_cond_signal (rw->cond);
+        pthread_mutex_unlock (&ch->lock);
+        if (wf != NULL) cy_fiber_wake (wf);
+        return 1;
+    }
+    /* Buffer space available. */
+    if (ch->count < ch->cap) {
+        memcpy (ch->ring + (size_t) ch->tail * (size_t) ch->msg_size,
+                msg, (size_t) ch->msg_size);
+        if (++ch->tail == ch->cap) ch->tail = 0;
+        ch->count++;
+        pthread_mutex_unlock (&ch->lock);
+        return 1;
+    }
+    /* Full (or cap == 0 with no receiver): park on sendq. */
+    {
+        cy_waiter w;
+        w.next = NULL;
+        w.fiber = g_cy_current;
+        w.buf = (void *) msg;
+        w.cond = NULL;
+        w.done = 0;
+        cy_wq_push (&ch->sendq_head, &ch->sendq_tail, &w);
+        return cy_chan_park_wait (ch, &w);
     }
 }
 
 int cy_chan_recv_park (cy_chan ch, void *msg) {
+    cy_waiter *sw;
     if (ch == NULL) return 0;
-    if (ch->cap0) return cy_chan0_recv_park (ch, msg);
-    for (;;) {
-        int rc = cchan_try_recv (ch->c, msg);
-        if (rc != 0) return rc > 0;   /* 1 got, -1 closed+drained */
-        cy_yield ();
+    pthread_mutex_lock (&ch->lock);
+    /* Buffered item available. */
+    if (ch->count > 0) {
+        memcpy (msg, ch->ring + (size_t) ch->head * (size_t) ch->msg_size,
+                (size_t) ch->msg_size);
+        if (++ch->head == ch->cap) ch->head = 0;
+        sw = cy_wq_pop (&ch->sendq_head, &ch->sendq_tail);
+        if (sw != NULL) {
+            cy_fiber *wf = sw->fiber;
+            memcpy (ch->ring + (size_t) ch->tail * (size_t) ch->msg_size,
+                    sw->buf, (size_t) ch->msg_size);
+            if (++ch->tail == ch->cap) ch->tail = 0;
+            __atomic_store_n (&sw->done, 1, __ATOMIC_RELEASE);
+            if (sw->cond != NULL) pthread_cond_signal (sw->cond);
+            pthread_mutex_unlock (&ch->lock);
+            if (wf != NULL) cy_fiber_wake (wf);
+            return 1;
+        }
+        ch->count--;
+        pthread_mutex_unlock (&ch->lock);
+        return 1;
+    }
+    /* Empty buffer, direct handoff from a waiting sender (cap == 0). */
+    sw = cy_wq_pop (&ch->sendq_head, &ch->sendq_tail);
+    if (sw != NULL) {
+        cy_fiber *wf = sw->fiber;
+        memcpy (msg, sw->buf, (size_t) ch->msg_size);
+        __atomic_store_n (&sw->done, 1, __ATOMIC_RELEASE);
+        if (sw->cond != NULL) pthread_cond_signal (sw->cond);
+        pthread_mutex_unlock (&ch->lock);
+        if (wf != NULL) cy_fiber_wake (wf);
+        return 1;
+    }
+    if (ch->closed) { pthread_mutex_unlock (&ch->lock); return 0; }
+    /* Empty and open: park on recvq. */
+    {
+        cy_waiter w;
+        w.next = NULL;
+        w.fiber = g_cy_current;
+        w.buf = msg;
+        w.cond = NULL;
+        w.done = 0;
+        cy_wq_push (&ch->recvq_head, &ch->recvq_tail, &w);
+        return cy_chan_park_wait (ch, &w);
     }
 }
 
 int cy_chan_try_send (cy_chan ch, const void *msg) {
+    cy_waiter *rw;
     if (ch == NULL) return -1;
-    return ch->cap0 ? cy_chan0_try_send (ch, msg) : cchan_try_send (ch->c, msg);
+    pthread_mutex_lock (&ch->lock);
+    if (ch->closed) { pthread_mutex_unlock (&ch->lock); return -1; }
+    rw = cy_wq_pop (&ch->recvq_head, &ch->recvq_tail);
+    if (rw != NULL) {
+        cy_fiber *wf = rw->fiber;
+        memcpy (rw->buf, msg, (size_t) ch->msg_size);
+        __atomic_store_n (&rw->done, 1, __ATOMIC_RELEASE);
+        if (rw->cond != NULL) pthread_cond_signal (rw->cond);
+        pthread_mutex_unlock (&ch->lock);
+        if (wf != NULL) cy_fiber_wake (wf);
+        return 1;
+    }
+    if (ch->count < ch->cap) {
+        memcpy (ch->ring + (size_t) ch->tail * (size_t) ch->msg_size,
+                msg, (size_t) ch->msg_size);
+        if (++ch->tail == ch->cap) ch->tail = 0;
+        ch->count++;
+        pthread_mutex_unlock (&ch->lock);
+        return 1;
+    }
+    pthread_mutex_unlock (&ch->lock);
+    return 0;
 }
 
 int cy_chan_try_recv (cy_chan ch, void *msg) {
+    cy_waiter *sw;
     if (ch == NULL) return -1;
-    return ch->cap0 ? cy_chan0_try_recv (ch, msg) : cchan_try_recv (ch->c, msg);
+    pthread_mutex_lock (&ch->lock);
+    if (ch->count > 0) {
+        memcpy (msg, ch->ring + (size_t) ch->head * (size_t) ch->msg_size,
+                (size_t) ch->msg_size);
+        if (++ch->head == ch->cap) ch->head = 0;
+        sw = cy_wq_pop (&ch->sendq_head, &ch->sendq_tail);
+        if (sw != NULL) {
+            cy_fiber *wf = sw->fiber;
+            memcpy (ch->ring + (size_t) ch->tail * (size_t) ch->msg_size,
+                    sw->buf, (size_t) ch->msg_size);
+            if (++ch->tail == ch->cap) ch->tail = 0;
+            __atomic_store_n (&sw->done, 1, __ATOMIC_RELEASE);
+            if (sw->cond != NULL) pthread_cond_signal (sw->cond);
+            pthread_mutex_unlock (&ch->lock);
+            if (wf != NULL) cy_fiber_wake (wf);
+            return 1;
+        }
+        ch->count--;
+        pthread_mutex_unlock (&ch->lock);
+        return 1;
+    }
+    sw = cy_wq_pop (&ch->sendq_head, &ch->sendq_tail);
+    if (sw != NULL) {
+        cy_fiber *wf = sw->fiber;
+        memcpy (msg, sw->buf, (size_t) ch->msg_size);
+        __atomic_store_n (&sw->done, 1, __ATOMIC_RELEASE);
+        if (sw->cond != NULL) pthread_cond_signal (sw->cond);
+        pthread_mutex_unlock (&ch->lock);
+        if (wf != NULL) cy_fiber_wake (wf);
+        return 1;
+    }
+    int rc = ch->closed ? -1 : 0;
+    pthread_mutex_unlock (&ch->lock);
+    return rc;
 }
 
 int cy_chan_send_timeout (cy_chan ch, const void *msg, int ms) {
     long deadline;
-    if (ch == NULL) return -1;
-    if (ms <= 0) return cy_chan_try_send (ch, msg);
+    int rc = cy_chan_try_send (ch, msg);
+    if (rc != 0 || ms <= 0) return rc;
     deadline = cy_now_ms () + ms;
     for (;;) {
-        int rc = cy_chan_try_send (ch, msg);
+        rc = cy_chan_try_send (ch, msg);
         if (rc != 0) return rc;
         if (cy_now_ms () >= deadline) return 0;
-        cy_yield ();
+        if (g_cy_current != NULL) cy_yield ();
+        else if (g_cy_mode == 1) { if (!cy_sched_step ()) usleep (100); }
+        else usleep (100);
     }
 }
 
 int cy_chan_recv_timeout (cy_chan ch, void *msg, int ms) {
     long deadline;
-    if (ch == NULL) return -1;
-    if (ms <= 0) return cy_chan_try_recv (ch, msg);
+    int rc = cy_chan_try_recv (ch, msg);
+    if (rc != 0 || ms <= 0) return rc;
     deadline = cy_now_ms () + ms;
     for (;;) {
-        int rc = cy_chan_try_recv (ch, msg);
+        rc = cy_chan_try_recv (ch, msg);
         if (rc != 0) return rc;
         if (cy_now_ms () >= deadline) return 0;
-        cy_yield ();
+        if (g_cy_current != NULL) cy_yield ();
+        else if (g_cy_mode == 1) { if (!cy_sched_step ()) usleep (100); }
+        else usleep (100);
     }
 }
 
 int cy_chan_close (cy_chan ch) {
-    int already;
+    cy_waiter *w;
     if (ch == NULL) return 0;
-    if (!ch->cap0) return cchan_close (ch->c) == 0 ? 1 : 0;   /* cchan: 0 = first close */
     pthread_mutex_lock (&ch->lock);
-    already = ch->closed;
+    if (ch->closed) { pthread_mutex_unlock (&ch->lock); return 0; }
     ch->closed = 1;
+    /* Lock order is strictly ch->lock -> worker->lock everywhere, so waking
+       waiters here is deadlock-free and keeps w alive until signaled. */
+    while ((w = cy_wq_pop (&ch->recvq_head, &ch->recvq_tail)) != NULL) {
+        cy_fiber *wf = w->fiber;
+        __atomic_store_n (&w->done, -1, __ATOMIC_RELEASE);
+        if (w->cond != NULL) pthread_cond_signal (w->cond);
+        if (wf != NULL) cy_fiber_wake (wf);
+    }
+    while ((w = cy_wq_pop (&ch->sendq_head, &ch->sendq_tail)) != NULL) {
+        cy_fiber *wf = w->fiber;
+        __atomic_store_n (&w->done, -1, __ATOMIC_RELEASE);
+        if (w->cond != NULL) pthread_cond_signal (w->cond);
+        if (wf != NULL) cy_fiber_wake (wf);
+    }
     pthread_mutex_unlock (&ch->lock);
-    return already ? 0 : 1;
+    return 1;
 }
 
 int cy_chan_is_closed (cy_chan ch) {
     int cl;
     if (ch == NULL) return 1;
-    if (!ch->cap0) return cchan_is_closed (ch->c);
     pthread_mutex_lock (&ch->lock);
     cl = ch->closed;
     pthread_mutex_unlock (&ch->lock);
@@ -640,25 +859,22 @@ int cy_chan_is_closed (cy_chan ch) {
 }
 
 int cy_chan_size (cy_chan ch) {
-    int st;
+    int n;
     if (ch == NULL) return 0;
-    if (!ch->cap0) return cchan_size (ch->c);
     pthread_mutex_lock (&ch->lock);
-    st = ch->state;
+    n = ch->count;
     pthread_mutex_unlock (&ch->lock);
-    return st;
+    return n;
 }
 
 int cy_chan_capacity (cy_chan ch) {
-    return ch == NULL ? 0 : (ch->cap0 ? 0 : cchan_capacity (ch->c));
+    return ch == NULL ? 0 : ch->cap;
 }
 
 void cy_chan_dispose (cy_chan ch) {
     if (ch == NULL) return;
-    if (ch->cap0)
-        pthread_mutex_destroy (&ch->lock);
-    else
-        cchan_dispose (ch->c);
+    free (ch->ring);
+    pthread_mutex_destroy (&ch->lock);
     free (ch);
 }
 

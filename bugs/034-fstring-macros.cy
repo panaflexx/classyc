@@ -8,7 +8,10 @@
  * with a warning and fails at run time ("can not load symbol atomic_load").
  * Workaround: compute the value into a local first.
  *
- * Expected output: every line PASS, exit 0.   Found 2026-12-12.  OPEN.
+ * Status: NOFIX / WONTFIX (2026-12-13).  By design, C preprocessing runs
+ * before f-string interpolation braces are lexed, so macros inside f"..."
+ * literals are not expanded.  Bind macro expressions to a local before
+ * interpolating them.  Found 2026-12-12.
  */
 #include <stdio.h>
 
