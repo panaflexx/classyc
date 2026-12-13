@@ -3246,20 +3246,52 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
 
   ctx->quiet_p = 1;
 
+  /* The entry block's definite-assignment input: each candidate's state at
+     creation (params INIT, locals per initializer).  Snapshot it now:
+     cfg_apply_block reuses the candidates' da_state as scratch, so reading
+     it later gives whatever the previously applied block left there, and the
+     fixpoint never settles (it hit the 100-pass cap on 28 sqlite3 functions). */
+  da_state_t *entry_da = (da_state_t *) malloc ((ncands > 0 ? ncands : 1) * sizeof (da_state_t));
+  {
+    candidate_t *ca0 = VARR_ADDR (candidate_t, ctx->cands);
+    for (size_t k = 0; k < ncands; k++) entry_da[k] = ca0[k].da_state;
+  }
+
+  /* Scratch buffers for one block, allocated once per function. */
+  size_t nalloc = ncands > 0 ? ncands : 1;
+  owstate_t *in_buf = (owstate_t *) malloc (nalloc * sizeof (owstate_t));
+  owstate_t *r_buf = (owstate_t *) malloc (nalloc * sizeof (owstate_t));
+  owstate_t *prev_buf = (owstate_t *) malloc (nalloc * sizeof (owstate_t));
+  da_state_t *da_in_buf = (da_state_t *) malloc (nalloc * sizeof (da_state_t));
+  da_state_t *prev_da_buf = (da_state_t *) malloc (nalloc * sizeof (da_state_t));
+  /* Candidates declared with a *real* initializer (new / malloc / ... — not
+     the placeholder N_IGNORE the parser leaves for a bare `T *p;`) are
+     DA_INIT from the first use onward, overriding any conservative MAYBE
+     the lattice produces at a merge (e.g. a loop header). */
+  char *real_init = (char *) malloc (nalloc);
+  {
+    candidate_t *ca = VARR_ADDR (candidate_t, ctx->cands);
+    for (size_t k = 0; k < ncands; k++)
+      real_init[k] = ca[k].decl != NULL && ca[k].decl->code == N_SPEC_DECL
+                     && decl_has_real_init_p (SPEC_DECL_INIT (ca[k].decl));
+  }
+  /* A block is re-applied only when a predecessor's out-state changed
+     (dirty).  Its transfer is not a pure function of its in-state, though:
+     analyze also sets candidate flags (escapes_p, moved_p, ...) that other
+     blocks read.  So when no block is dirty, one full pass re-applies every
+     block, as the old round-robin's final pass did, and the fixpoint ends
+     only when that pass changes nothing. */
+  char *dirty = (char *) malloc (nblocks > 0 ? nblocks : 1);
+  memset (dirty, 1, nblocks);
+
   int max_passes = 100;
-  int changed = 1;
+  int changed = 1, full_pass_p = 1;
   while (changed && max_passes-- > 0) {
     changed = 0;
     for (size_t i = 0; i < nblocks; i++) {
       basic_block_t *bb = &bbs[i];
-      /* Recompute in_state from predecessors (meet over their out_states). */
-      owstate_t new_in[64]; /* candidates per function is small; stack-cap */
-      owstate_t *in_buf = new_in;
-      owstate_t *heap_in = NULL;
-      if (ncands > 64) {
-        heap_in = (owstate_t *) calloc (ncands, sizeof (owstate_t));
-        in_buf = heap_in;
-      }
+      if (!dirty[i] && !full_pass_p) continue;
+      dirty[i] = 0;
       /* Initial in-state: Unowned everywhere, EXCEPT that the function
          entry block conceptually receives each pointer parameter already
          Owned (the caller hands ownership in).  Without this seed every
@@ -3267,46 +3299,25 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
          (Owned && !escapes -> ((borrows))) could never fire — only the
          release inference worked, because free(p) forces RELEASED from any
          prior state.  The entry block has no predecessors, so the
-         pred-merge below leaves this seed intact. */
-      {
-        candidate_t *ca = VARR_ADDR (candidate_t, ctx->cands);
-        int entry_p = (i == (size_t) cfg->entry_bb);
-        for (size_t k = 0; k < ncands; k++)
-          in_buf[k] = (entry_p && ca[k].param_p) ? OS_OWNED : OS_UNOWNED;
-      }
-      /* Definite-assignment in-state: locals start UNINIT; entry params
-         start INIT (caller is responsible for providing a defined value). */
-      da_state_t da_new_in[64];
-      da_state_t *da_in_buf = da_new_in;
-      da_state_t *heap_da_in = NULL;
-      if (ncands > 64) {
-        heap_da_in = (da_state_t *) calloc (ncands, sizeof (da_state_t));
-        da_in_buf = heap_da_in;
-      }
+         pred-merge below leaves this seed intact.
+         Definite assignment: the entry block gets each candidate's state at
+         creation (params INIT, locals per initializer); others start
+         unreached. */
       {
         candidate_t *ca = VARR_ADDR (candidate_t, ctx->cands);
         int entry_p = (i == (size_t) cfg->entry_bb);
         for (size_t k = 0; k < ncands; k++) {
-          if (entry_p)
-            da_in_buf[k] = ca[k].da_state;   /* already set correctly at candidate creation */
-          else
-            da_in_buf[k] = DA_UNREACHED;
+          in_buf[k] = (entry_p && ca[k].param_p) ? OS_OWNED : OS_UNOWNED;
+          da_in_buf[k] = entry_p ? entry_da[k] : DA_UNREACHED;
         }
       }
+      /* Recompute in_state from predecessors (meet over their out_states). */
       size_t npreds = VARR_LENGTH (int, bb->preds);
       if (npreds > 0) {
         int *preds = VARR_ADDR (int, bb->preds);
-        owstate_t refined[64];
-        owstate_t *r_buf = refined;
-        owstate_t *heap_r = NULL;
-        if (ncands > 64) {
-          heap_r = (owstate_t *) calloc (ncands, sizeof (owstate_t));
-          r_buf = heap_r;
-        }
         for (size_t pi = 0; pi < npreds; pi++) {
           basic_block_t *pred = &bbs[preds[pi]];
-          owstate_t *po = pred->state_out;
-          memcpy (r_buf, po, ncands * sizeof (owstate_t));
+          memcpy (r_buf, pred->state_out, ncands * sizeof (owstate_t));
           /* Find the edge from pred -> bb and apply its narrowing. */
           cfg_edge_t *pred_succs = VARR_ADDR (cfg_edge_t, pred->succs);
           size_t npred_succs = VARR_LENGTH (cfg_edge_t, pred->succs);
@@ -3329,86 +3340,52 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
           else
             for (size_t k = 0; k < ncands; k++)
               in_buf[k] = state_meet (in_buf[k], r_buf[k]);
-        }
-        if (heap_r != NULL) free (heap_r);
-      }
-      int in_diff = 0;
-      for (size_t k = 0; k < ncands; k++)
-        if (in_buf[k] != bb->state_in[k]) { in_diff = 1; break; }
-      if (in_diff) memcpy (bb->state_in, in_buf, ncands * sizeof (owstate_t));
-      if (heap_in != NULL) free (heap_in);
-
-      /* --- Definite-assignment (DA) propagation & store --- */
-      if (npreds > 0) {
-        int *preds = VARR_ADDR (int, bb->preds);
-        da_state_t da_refined[64];
-        da_state_t *da_r_buf = da_refined;
-        da_state_t *heap_da_r = NULL;
-        if (ncands > 64) {
-          heap_da_r = (da_state_t *) calloc (ncands, sizeof (da_state_t));
-          da_r_buf = heap_da_r;
-        }
-        for (size_t pi = 0; pi < npreds; pi++) {
-          basic_block_t *pred = &bbs[preds[pi]];
+          /* Definite assignment has no edge narrowing. */
           da_state_t *po = pred->da_state_out;
           if (pi == 0) memcpy (da_in_buf, po, ncands * sizeof (da_state_t));
           else
             for (size_t k = 0; k < ncands; k++)
               da_in_buf[k] = da_meet (da_in_buf[k], po[k]);
         }
-        if (heap_da_r) free (heap_da_r);
       }
-      int da_in_diff = 0;
+      memcpy (bb->state_in, in_buf, ncands * sizeof (owstate_t));
       for (size_t k = 0; k < ncands; k++)
-        if (da_in_buf[k] != bb->da_state_in[k]) { da_in_diff = 1; break; }
-      if (da_in_diff) memcpy (bb->da_state_in, da_in_buf, ncands * sizeof (da_state_t));
-      if (heap_da_in) free (heap_da_in);
-
-      /* Post-fixed-point guarantee: any candidate declared with a *real*
-         initializer (new / malloc / ... — not the placeholder N_IGNORE)
-         must be considered DA_INIT from the first use onward.  This
-         overrides any conservative MAYBE that the data-flow lattice
-         produced at a merge (e.g. loop header).  Using `!= NULL` would
-         treat every bare `T *p;` as INIT, because the parser always
-         materialises N_IGNORE for a missing initializer. */
-      {
-        candidate_t *ca = VARR_ADDR (candidate_t, ctx->cands);
-        for (size_t k = 0; k < ncands; k++) {
-          if (ca[k].decl != NULL && ca[k].decl->code == N_SPEC_DECL
-              && decl_has_real_init_p (SPEC_DECL_INIT (ca[k].decl)))
-            bb->da_state_in[k] = DA_INIT;
-        }
-      }
+        bb->da_state_in[k] = real_init[k] ? DA_INIT : da_in_buf[k];
 
       /* Apply transfers to compute new out_state. */
-      owstate_t prev_out[64];
-      owstate_t *prev_buf = prev_out;
-      owstate_t *heap_prev = NULL;
-      if (ncands > 64) {
-        heap_prev = (owstate_t *) calloc (ncands, sizeof (owstate_t));
-        prev_buf = heap_prev;
-      }
       memcpy (prev_buf, bb->state_out, ncands * sizeof (owstate_t));
-      da_state_t prev_da[64];
-      da_state_t *prev_da_buf = ncands > 64 ? (da_state_t *) calloc (ncands, sizeof (da_state_t))
-                                            : prev_da;
       memcpy (prev_da_buf, bb->da_state_out, ncands * sizeof (da_state_t));
       cfg_apply_block (ctx, bb);
-      int out_diff = 0;
-      for (size_t k = 0; k < ncands; k++)
-        if (prev_buf[k] != bb->state_out[k]) { out_diff = 1; break; }
+      int out_diff = memcmp (prev_buf, bb->state_out, ncands * sizeof (owstate_t)) != 0;
       /* DA converges on its own lattice: an ownership-quiet pass may still
          be lowering a DA state.  DA only feeds diagnostics, so the silent
          inference passes (several per function) don't wait for it. */
-      if (!ownership_silent_pass_p)
-        for (size_t k = 0; k < ncands && !out_diff; k++)
-          if (prev_da_buf[k] != bb->da_state_out[k]) out_diff = 1;
-      if (prev_da_buf != prev_da) free (prev_da_buf);
-      if (out_diff) changed = 1;
-      if (heap_prev != NULL) free (heap_prev);
+      if (!out_diff && !ownership_silent_pass_p)
+        out_diff = memcmp (prev_da_buf, bb->da_state_out, ncands * sizeof (da_state_t)) != 0;
+      if (out_diff) {
+        cfg_edge_t *succs = VARR_ADDR (cfg_edge_t, bb->succs);
+        size_t nsuccs = VARR_LENGTH (cfg_edge_t, bb->succs);
+        changed = 1;
+        for (size_t s = 0; s < nsuccs; s++)
+          if (succs[s].dst >= 0 && (size_t) succs[s].dst < nblocks) dirty[succs[s].dst] = 1;
+      }
+    }
+    if (changed) {
+      full_pass_p = 0;
+    } else if (!full_pass_p) {
+      /* The worklist ran dry: verify with a full pass. */
+      full_pass_p = changed = 1;
     }
   }
 
+  free (dirty);
+  free (real_init);
+  free (in_buf);
+  free (r_buf);
+  free (prev_buf);
+  free (da_in_buf);
+  free (prev_da_buf);
+  free (entry_da);
   ctx->quiet_p = 0;
 }
 

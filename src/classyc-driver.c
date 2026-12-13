@@ -1174,6 +1174,16 @@ static void sort_modules (MIR_context_t ctx) {
    Each file is preceded by `#line 1 "<name>"` so diagnostics report the
    original filename and line number even though the parser is reading a
    stitched buffer. */
+/* Append the rest of F to OUT.  Reads in blocks: one getc and one VARR_PUSH
+   per byte was slow on large sources, and quadratic under callgrind, which
+   lost track of the push's return on aarch64. */
+static void read_file_into (FILE *f, VARR (uint8_t) * out) {
+  uint8_t buf[65536];
+  size_t n;
+
+  while ((n = fread (buf, 1, sizeof (buf), f)) > 0) VARR_PUSH_ARR (uint8_t, out, buf, n);
+}
+
 static int build_whole_program_buffer (VARR (uint8_t) *out, const char **virt_name) {
   size_t nfiles = VARR_LENGTH (char_ptr_t, source_file_names);
   if (nfiles < 2) return 0;
@@ -1205,8 +1215,7 @@ static int build_whole_program_buffer (VARR (uint8_t) *out, const char **virt_na
       fprintf (stderr, "can not open %s -- goodbye\n", nm);
       exit (1);
     }
-    int c;
-    while ((c = getc (f)) != EOF) VARR_PUSH (uint8_t, out, (uint8_t) c);
+    read_file_into (f, out);
     fclose (f);
   }
   VARR_PUSH (uint8_t, out, 0); /* NUL terminator like the per-file path does */
@@ -1392,7 +1401,6 @@ int main (int argc, char *argv[], char *env[]) {
       if (curr_input.input_name == NULL)
         curr_input.input_name = COMMAND_LINE_SOURCE_NAME;
     } else { /* stdin input or files given on the command line: */
-      int c;
       FILE *f;
 
       if (i >= (int) VARR_LENGTH (char_ptr_t, source_file_names)) break;
@@ -1404,7 +1412,7 @@ int main (int argc, char *argv[], char *env[]) {
         exit (1);
       }
       VARR_CREATE (uint8_t, curr_input.code_container, &default_alloc, 1000);
-      while ((c = getc (f)) != EOF) VARR_PUSH (uint8_t, curr_input.code_container, c);
+      read_file_into (f, curr_input.code_container);
       curr_input.code_len = VARR_LENGTH (uint8_t, curr_input.code_container);
       VARR_PUSH (uint8_t, curr_input.code_container, 0);
       curr_input.code = VARR_ADDR (uint8_t, curr_input.code_container);

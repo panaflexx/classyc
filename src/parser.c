@@ -617,6 +617,8 @@ static void debug (c2m_ctx_t c2m_ctx, pos_t pos, const char *format, ...) {
 static void init_streams (c2m_ctx_t c2m_ctx) {
   MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
   cs = eof_s = NULL;
+  c2m_ctx->line_buf = NULL;
+  c2m_ctx->line_buf_size = 0;
   VARR_CREATE (stream_t, streams, alloc, 32);
 }
 
@@ -627,6 +629,9 @@ static void free_stream (c2m_ctx_t c2m_ctx, stream_t s) {
 }
 
 static void finish_streams (c2m_ctx_t c2m_ctx) {
+  free (c2m_ctx->line_buf); /* from getline */
+  c2m_ctx->line_buf = NULL;
+  c2m_ctx->line_buf_size = 0;
   if (eof_s != NULL) free_stream (c2m_ctx, eof_s);
   if (streams == NULL) return;
   while (VARR_LENGTH (stream_t, streams) != 0) free_stream (c2m_ctx, VARR_POP (stream_t, streams));
@@ -756,6 +761,24 @@ static int get_line (c2m_ctx_t c2m_ctx) { /* translation phase 1 and 2 */
   int c, eof_p = 0;
 
   VARR_TRUNC (char, cs->ln, 0);
+#ifndef _WIN32
+  if (cs->f != NULL) {
+    /* A file stream: read the whole line at once instead of one fgetc and
+       one VARR_PUSH per character.  C ends up as the line's terminator, as
+       the loop below leaves it: '\n', or EOF for a last line without one. */
+    ssize_t n = getline (&c2m_ctx->line_buf, &c2m_ctx->line_buf_size, cs->f);
+
+    if (n <= 0) {
+      c = EOF;
+    } else if (c2m_ctx->line_buf[n - 1] == '\n') {
+      c = '\n';
+      VARR_PUSH_ARR (char, cs->ln, c2m_ctx->line_buf, (size_t) n - 1);
+    } else {
+      c = EOF;
+      VARR_PUSH_ARR (char, cs->ln, c2m_ctx->line_buf, (size_t) n);
+    }
+  } else
+#endif
   for (c = ln_get (c2m_ctx); c != EOF && c != '\n'; c = ln_get (c2m_ctx))
     VARR_PUSH (char, cs->ln, c);
   if (VARR_LENGTH (char, cs->ln) != 0 && VARR_LAST (char, cs->ln) == '\r') VARR_POP (char, cs->ln);

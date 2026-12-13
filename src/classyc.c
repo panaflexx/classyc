@@ -190,6 +190,8 @@ struct c2m_ctx {
   VARR (void_ptr_t) * reg_memory;
   VARR (stream_t) * streams; /* stack of streams */
   stream_t cs, eof_s;        /* current stream and stream corresponding the last EOF */
+  char *line_buf;            /* getline buffer for file streams (get_line) */
+  size_t line_buf_size;
   HTAB (tab_str_t) * str_tab;
   HTAB (tab_str_t) * str_key_tab;
   str_t empty_str;

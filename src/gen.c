@@ -32,6 +32,14 @@ struct reg_var {
 typedef struct reg_var reg_var_t;
 
 DEF_HTAB (reg_var_t);
+
+/* get_type_alias memo for pointers to aggregates (see there). */
+typedef struct {
+  node_t tag;  /* struct/union/class tag node */
+  int depth;   /* pointer levels above it (0 for the union itself) */
+  MIR_alias_t alias;
+} alias_memo_t;
+DEF_HTAB (alias_memo_t);
 DEF_VARR (int);
 DEF_VARR (MIR_type_t);
 DEF_VARR (MIR_alias_t);
@@ -250,6 +258,7 @@ struct gen_ctx {
   HTAB (MIR_item_t) * proto_tab;
   VARR (node_t) * node_stack;
   VARR (MIR_alias_t) * union_alias_done; /* union classes whose member conflicts are registered */
+  HTAB (alias_memo_t) * alias_memo_tab;   /* get_type_alias results by (tag, pointer depth) */
   /* Debug source location tracking for MIR instructions */
       uint16_t curr_src_file_id;
       uint32_t curr_src_line;
@@ -492,6 +501,7 @@ struct gen_ctx {
 #define proto_tab gen_ctx->proto_tab
 #define node_stack gen_ctx->node_stack
 #define union_alias_done gen_ctx->union_alias_done
+#define alias_memo_tab gen_ctx->alias_memo_tab
 #define curr_src_file_id gen_ctx->curr_src_file_id
 #define curr_src_line gen_ctx->curr_src_line
 #define curr_src_col gen_ctx->curr_src_col
@@ -795,10 +805,19 @@ static void add_union_member_conflicts (c2m_ctx_t c2m_ctx, struct type *type,
   }
 }
 
+static htab_hash_t alias_memo_hash (alias_memo_t m, void *arg MIR_UNUSED) {
+  return (htab_hash_t) (((uintptr_t) m.tag >> 3) * 31 + (uintptr_t) m.depth);
+}
+static int alias_memo_eq (alias_memo_t m1, alias_memo_t m2, void *arg MIR_UNUSED) {
+  return m1.tag == m2.tag && m1.depth == m2.depth;
+}
+
 static MIR_alias_t get_type_alias (c2m_ctx_t c2m_ctx, struct type *type) {
   MIR_context_t ctx = c2m_ctx->ctx;
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_alias_t alias;
+  alias_memo_t memo, found;
+  struct type *base = type;
 
   switch (type->mode) {
   case TM_BASIC:
@@ -813,11 +832,30 @@ static MIR_alias_t get_type_alias (c2m_ctx_t c2m_ctx, struct type *type) {
   case TM_FUNC: return 0;
   default: break;
   }
+  /* The alias name of a pointer to a struct (or of a union) expands the
+     aggregate's whole member tree, following pointers into other structs,
+     and gen asks for it at every memory access: on sqlite3.c that was ~680
+     recursive calls per access and the largest cost of gen.  The name is a
+     function of the tag and the pointer depth, so remember the result. */
+  memo.depth = 0;
+  while (base->mode == TM_PTR && base->u.ptr_type != NULL) {
+    base = base->u.ptr_type;
+    memo.depth++;
+  }
+  memo.tag = (base->mode == TM_STRUCT || base->mode == TM_UNION || base->mode == TM_CLASS)
+               ? base->u.tag_type
+               : NULL;
+  if (memo.tag != NULL && HTAB_DO (alias_memo_t, alias_memo_tab, memo, HTAB_FIND, found))
+    return found.alias;
   VARR_TRUNC (node_t, node_stack, 0);
   VARR_TRUNC (char, temp_string, 0);
   get_type_alias_name (c2m_ctx, type, temp_string);
   VARR_PUSH (char, temp_string, '\0');
   alias = MIR_alias (ctx, VARR_ADDR (char, temp_string));
+  if (memo.tag != NULL) {
+    memo.alias = alias;
+    HTAB_DO (alias_memo_t, alias_memo_tab, memo, HTAB_INSERT, found);
+  }
   if (type->mode == TM_UNION && alias != 0) {
     size_t i;
 
@@ -13950,6 +13988,7 @@ static void gen_finish (c2m_ctx_t c2m_ctx) {
   if (value_temp_ops != NULL) VARR_DESTROY (MIR_op_t, value_temp_ops);
   if (value_temp_nodes != NULL) VARR_DESTROY (node_t, value_temp_nodes);
   if (union_alias_done != NULL) VARR_DESTROY (MIR_alias_t, union_alias_done);
+  if (alias_memo_tab != NULL) HTAB_DESTROY (alias_memo_t, alias_memo_tab);
   if(c2m_ctx->gen_ctx) {
       reg_free (c2m_ctx, c2m_ctx->gen_ctx);
   }
@@ -14473,6 +14512,7 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (MIR_op_t, value_temp_ops, alloc, 16);
   VARR_CREATE (node_t, value_temp_nodes, alloc, 8);
   VARR_CREATE (MIR_alias_t, union_alias_done, alloc, 8);
+  HTAB_CREATE (alias_memo_t, alias_memo_tab, alloc, 256, alias_memo_hash, alias_memo_eq, NULL);
   memset_proto = memset_item = memcpy_proto = memcpy_item = NULL;
   memcmp_proto = memcmp_item = NULL;
   cy_spawn8_proto = cy_spawn8_item = cy_yield_proto = cy_yield_item = NULL;
