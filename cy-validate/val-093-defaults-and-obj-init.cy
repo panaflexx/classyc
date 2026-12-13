@@ -1,10 +1,10 @@
 /* val-093-defaults-and-obj-init.cy — validation for:
  *   1. Default parameter values (free functions, forward decls, constructors,
- *      stack default-init, named args, overloads, instance/static/virtual/generic
+ *      stack default-init, named constructor args, overloads, instance/static/virtual/generic
  *      methods, String/Vec/nullable/lambda defaults, per-call evaluation).
  *   2. Object initializers on value types and properties:
  *      `T(args) { ... }`, `T { ... }`, `new T(args) { ... }`, `new T { ... }`,
- *      both `.Name = val` and `Name = val`, auto-properties, validating setters,
+ *      `.Name = val` (the leading '.' is required), auto-properties, validating setters,
  *      inherited fields/properties, nested initializers, String/Func/T?/Vec fields,
  *      method chaining, and collection brace-init coexistence.
  */

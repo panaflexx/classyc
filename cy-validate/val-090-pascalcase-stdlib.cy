@@ -1,6 +1,6 @@
 /* val-090-pascalcase-stdlib.cy — validates canonical Option 1 PascalCase
- * methods across String, dict, List/Map/Set, seq methods, File, and Buffer,
- * plus legacy lowercase alias compatibility.
+ * methods across String, dict, List/Map/Set, seq methods, File, and Buffer.
+ * The old lowercase names were removed (no aliases).
  *
  * Run: ./bin/classyc -g -I include cy-validate/val-090-pascalcase-stdlib.cy -eg
  */
