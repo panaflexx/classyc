@@ -30,6 +30,10 @@
 #                    bootstrapping the classyc compiler itself
 #     -g             build a debug binary: emit debug info from classyc (which
 #                    b2obj turns into DWARF automatically) and link gcc with -g
+#     -g3            classyc gets -g; the original flag is passed to gcc
+#     -Wcopy, -fexceptions, -fobject-guards, -fsafety-errors, -fauto-release,
+#     -fownership-report, -fcheck-whole-allocs, and the other classyc -f flags
+#                    are passed to classyc. -fno-* already is.
 #     -k, --keep     keep intermediate .bmir / .o files (in a temp dir)
 #     -v, --verbose  echo each command before running it
 #     -h, --help     show this help and exit
@@ -43,7 +47,7 @@ set -euo pipefail
 
 prog=$(basename "$0")
 
-usage () { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; }
+usage () { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # Locate the classyc and b2obj tools: prefer ones next to this script, then PATH.
 # The C2M and B2OBJ environment variables override the tools, which makes it
@@ -130,8 +134,15 @@ while [ $# -gt 0 ]; do
 	  with_mir=1 ;;
     -o) shift; [ $# -gt 0 ] || { echo "$prog: -o needs an argument" >&2; exit 1; }; output=$1 ;;
     -o*) output=${arg#-o} ;;
-    # -g: emit debug info through the whole pipeline (classyc -> b2obj -> gcc)
-    -g) debug=1; c2m_flags+=("$arg") ;;
+    # -g: emit debug info through the whole pipeline (classyc -> b2obj -> gcc).
+    # classyc only accepts a bare -g.  -g3 and the rest still mean "debug"
+    # for gcc; classyc is given -g so the .cy file keeps line info.
+    -g) debug=1; c2m_flags+=("-g") ;;
+    -g*) debug=1; c2m_flags+=("-g"); ld_flags_v+=("$arg") ;;
+    # Flags classyc parses.  Anything else that starts with - falls through
+    # to the linker, and gcc then rejects the ones that are not linker options.
+    -Wcopy|-Wno-copy|-fexceptions|-fauto-release|-fownership-report|-fcheck-whole-allocs|-fobject-guards|-fownership|-fdevirt|-fmidopt|-fsafety-errors|-fdump-mir-stats|-fdump-midopt|-fmidopt-audit)
+      c2m_flags+=("$arg") ;;
     # c2m front-end flags that take a separate argument
     -I|-D|-U|-include|-F)
       shift; [ $# -gt 0 ] || { echo "$prog: $arg needs an argument" >&2; exit 1; }

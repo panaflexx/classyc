@@ -215,7 +215,7 @@ not bytes. `"héllo".Length()` is 5.
 ```c
 String s = "  hello world  ";
 s = s.Trim().Upper();                    // HELLO WORLD
-size_t n = "hello world".Find("world");  // 6, or (size_t)-1
+int n = "hello world".IndexOf("world");    // 6, or -1
 String path = "report.pdf".Replace(".pdf", ".txt");
 
 List<String> *parts = "a,b,c".Split(",");
@@ -225,11 +225,14 @@ printf("%s\n", "MiXeD".Lower());         // mixed
 ```
 
 `Replace(needle, repl)` is search-and-replace. `Replace(pos, len, repl)`
-is positional — handy next to `Find`. Also: `Substr`, `StartsWith`,
+is positional — handy next to `IndexOf`. Also: `Substr`, `StartsWith`,
 `EndsWith`, `Contains`, `Equals`, `Empty`.
 
-`+` concatenates and will promote numbers and other scalars:
-`"rows: " + 128`. Heap strings are tracked and reclaimed for you; see
+`+` concatenates a String with another String, and with a number once
+the left side is already a String (`(String) "rows: " + 128`, or
+`f"rows: {128}"`). A bare literal plus a number is pointer arithmetic
+(`"rows: " + 3` is the `char *` `"s: "`), and assigning that to a String
+is an error. Heap strings are tracked and reclaimed for you; see
 [Memory](#memory).
 
 ---
@@ -670,7 +673,8 @@ finally                { cleanup (); }
 ```
 
 The handler owns the caught object and deletes it when the handler
-exits (copy `e.Message` if you need it afterwards). `throw;` rethrows
+exits. A String read from it (`String m = e.Message;`) stays valid
+afterwards. `throw;` rethrows
 it; `throw e;` too. Storing it as another exception's `Inner` hands it
 over. Uncaught exceptions print `Unhandled KeyException: msg at
 file:line` and the call stack, then **`exit(1)`**:
@@ -814,7 +818,7 @@ and [`DOC/BY-VALUE.md`](DOC/BY-VALUE.md).
 
 ```bash
 ./bin/classyc -I include -c -g examples/readme-taste.cy -o /tmp/taste.bmir
-./bin/b2obj --dwarf4 /tmp/taste.bmir /tmp/taste.o
+./bin/b2obj /tmp/taste.bmir /tmp/taste.o
 cc -g -o /tmp/taste /tmp/taste.o
 gdb /tmp/taste
 ```
@@ -926,8 +930,8 @@ monomorphizes.
 ## Honest limits
 
 - Generic functions and methods infer type arguments (`Max(3, 5)`,
-  also from a `List<T>` argument); explicit type arguments on a call
-  (`Max<int>(3, 5)`) don't parse yet.
+  also from a `List<T>` argument) and accept explicit ones
+  (`Max<int>(3, 5)`, `Zero<int>()`).
 - `dict` cannot be assigned an array literal.
 - JSON bind does not yet fill `Map<K,V>*` fields.
 - `attach` is a reserved statement with no runtime effect.

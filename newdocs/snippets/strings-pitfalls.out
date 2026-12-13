@@ -1,5 +1,6 @@
+strings-pitfalls.cy:9:27: warning -- string literal + number is pointer arithmetic, not concatenation; use f"...{n}" to build a String
 [s: ] [rows: 3]
-if-find hello: 0, contains: 1
+contains hello: 1, index: 0, missing: -1
 == 1, equals 1, null 0, ptr 0
 GRÜßE
 byte 1: e

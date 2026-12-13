@@ -61,12 +61,13 @@ These are the built-in methods (`include/string_builtins.h`):
 |---|---|
 | `Length()` | code points, not bytes (`"Schöne"` is 6; `strlen` gives bytes) |
 | `Empty()` | 1 when the length is 0 |
-| `Find(s)` | code-point index of the first match, or `(size_t) -1` |
-| `Contains(s)`, `StartsWith(s)`, `EndsWith(s)` | 0 / 1 |
+| `IndexOf(s)` | code-point index of the first match, or `-1`. C++ `find` and Python `find` are this method |
+| `LastIndexOf(s)` | code-point index of the last match, or `-1`. An empty needle matches at `Length()` |
+| `Contains(s)`, `StartsWith(s)`, `EndsWith(s)` | 0 / 1. `Contains(s)` is `IndexOf(s) >= 0`. An empty needle is present |
 | `Equals(s)` | content equality; a null String counts as `""` |
 | `Substr(pos, len)` | a negative `pos` or `len`, or `pos` past the end, throws `OutOfBoundsException`; `pos == Length()` gives `""`; a `len` past the end is clamped |
 | `Replace(old, new)` | every occurrence |
-| `Replace(pos, len, new)` | positional (code points), pairs with `Find`; returns a new String like the others |
+| `Replace(pos, len, new)` | positional (code points), pairs with `IndexOf`; returns a new String like the others |
 | `Upper()`, `Lower()` | Unicode, one character to one (like C#'s `ToUpperInvariant`): `"grüße".Upper()` is `"GRÜßE"` |
 | `Trim()` | |
 | `Split(sep)` | a new `List<String> *` — `delete` it |
@@ -76,7 +77,12 @@ These are the built-in methods (`include/string_builtins.h`):
 | `list.Join(sep)` | on a `List<String>` |
 
 ```c
-"hello world".Find("world")          // 6
+String s = "Schöne Grüße";
+int i = s.IndexOf("ü");              // 9, or -1 when absent
+s.Substr(i, 3)                       // "üße"
+s.Contains("Grü")                    // 1
+s.LastIndexOf("ü")                   // 9
+"hello world".IndexOf("world")       // 6
 h.Replace(0, 5, "HELLO")             // "HELLO world"
 List<String> *parts = "a,b,c".Split(",");
 defer delete parts;
@@ -166,18 +172,18 @@ still does this and aborts with "free(): invalid pointer".
 
 ## Pitfalls
 
-From [`strings-pitfalls.cy`](snippets/strings-pitfalls.cy); only the
-first gets an error, and only where it becomes a String.
+From [`strings-pitfalls.cy`](snippets/strings-pitfalls.cy).
 
 1. **`"literal" + int` is pointer arithmetic.** `"rows: " + 3` is `"s: "`;
    `"message " + 42` points past the literal (undefined behaviour). Where
    the result would become a String (`String s = "rows: " + n;`, an
    assignment, a String argument or return) it is a compile error: "string
    literal + number is pointer arithmetic, not a String". Passed to
-   `printf("%s", ...)` or a `char *` it is still silent C. Write
-   `(String) "rows: " + 3`, `f"rows: {n}"`, or start from a String variable.
-2. **`if (s.Find(x))` is backwards:** a match at 0 is false and a miss
-   (`(size_t) -1`) is true. Use `Contains`.
+   `printf("%s", ...)` or a `char *` it is a warning with the same text.
+   Write `(String) "rows: " + 3`, `f"rows: {n}"`, or start from a String variable.
+2. **`if (s.IndexOf(x))` is still a C condition.** A match at 0 is false
+   and a miss (`-1`) is true. Use `Contains`, or store the index and test
+   `i < 0`. There is no `String.Find`. `List.Find` still returns the element.
 3. **`s == 0` is a null test**, not `s == ""`. A null String and `""` are
    `==` to each other (both empty text) and a null String is `== 0`.
    Comparing a String with a `char *` variable compares addresses.

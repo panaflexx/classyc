@@ -135,7 +135,8 @@ struct gen_ctx {
   MIR_item_t str_length_proto, str_length_item;
   MIR_item_t str_empty_proto, str_empty_item;
   MIR_item_t str_substr_proto, str_substr_item;
-  MIR_item_t str_find_proto, str_find_item;
+  MIR_item_t str_index_of_proto, str_index_of_item;
+  MIR_item_t str_last_index_of_proto, str_last_index_of_item;
   MIR_item_t str_replace_proto, str_replace_item;
   MIR_item_t str_replace_all_proto, str_replace_all_item;
   MIR_item_t str_upper_proto, str_upper_item;
@@ -360,8 +361,10 @@ struct gen_ctx {
 #define str_empty_item gen_ctx->str_empty_item
 #define str_substr_proto gen_ctx->str_substr_proto
 #define str_substr_item gen_ctx->str_substr_item
-#define str_find_proto gen_ctx->str_find_proto
-#define str_find_item gen_ctx->str_find_item
+#define str_index_of_proto gen_ctx->str_index_of_proto
+#define str_index_of_item gen_ctx->str_index_of_item
+#define str_last_index_of_proto gen_ctx->str_last_index_of_proto
+#define str_last_index_of_item gen_ctx->str_last_index_of_item
 #define str_replace_proto gen_ctx->str_replace_proto
 #define str_replace_item gen_ctx->str_replace_item
 #define str_replace_all_proto gen_ctx->str_replace_all_proto
@@ -3826,6 +3829,7 @@ static MIR_op_t gen_dict_key_op (c2m_ctx_t c2m_ctx, const char *key_str, size_t 
 static op_t gen_dict_unwrap (c2m_ctx_t c2m_ctx, op_t dop);
 static op_t gen_dict_unwrap_double (c2m_ctx_t c2m_ctx, op_t dop);
 static op_t gen_dict_unwrap_int (c2m_ctx_t c2m_ctx, op_t dop);
+static op_t gen_dict_unwrap_ptr (c2m_ctx_t c2m_ctx, op_t dop);
 /* c2m_str_own import setup (defined later) — the binder copies value-semantic
    String fields into class targets via str_own, matching the assignment path. */
 static void string_ensure_imports (c2m_ctx_t c2m_ctx);
@@ -4046,6 +4050,7 @@ static op_t gen_dict_bind_collection_field (c2m_ctx_t c2m_ctx, struct type *cls_
       /* Scalar / pointer element: unwrap the union payload (converting
          DICT_NUMBER -> int64 for integer elements). */
       op_t unwrapped = integer_type_p (el_type) ? gen_dict_unwrap_int (c2m_ctx, el_dv)
+                       : el_type->mode == TM_PTR ? gen_dict_unwrap_ptr (c2m_ctx, el_dv)
                                                 : gen_dict_unwrap (c2m_ctx, el_dv);
       /* Cast the I64 payload to the element's MIR type if needed. */
       MIR_type_t el_mir_t = get_mir_type (c2m_ctx, el_type);
@@ -4239,6 +4244,7 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
       /* Unwrap the union payload (offset 8 of DictValue) and store into the
          slot (converting DICT_NUMBER -> int64 for integer fields). */
       op_t unwrapped = integer_type_p (mtype) ? gen_dict_unwrap_int (c2m_ctx, val_dv)
+                       : mtype->mode == TM_PTR ? gen_dict_unwrap_ptr (c2m_ctx, val_dv)
                                               : gen_dict_unwrap (c2m_ctx, val_dv);
       MIR_type_t mir_t = get_mir_type (c2m_ctx, mtype);
       MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
@@ -4598,6 +4604,35 @@ static op_t gen_dict_unwrap_int (c2m_ctx_t c2m_ctx, op_t dop) {
   return res;
 }
 
+/* Unwrap a DictValue* to a pointer.  A string leaf is the char * payload.
+   NULL and an explicit JSON null yield 0.  Any other tag is the integer's
+   bits, not a pointer: throw TypeException (id 7, see cyexc.h). */
+static op_t gen_dict_unwrap_ptr (c2m_ctx_t c2m_ctx, op_t dop) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t ptr = force_reg (c2m_ctx, dop, MIR_T_I64);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t tag = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_label_t done = MIR_new_label (ctx), not_str = MIR_new_label (ctx);
+  MIR_op_t msg;
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, 0));
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, done), ptr.mir_op, MIR_new_int_op (ctx, 0));
+  emit2 (c2m_ctx, MIR_MOV, tag.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I32, 0, ptr.mir_op.u.reg, 0, 1));
+  /* DICT_NULL (0): a present JSON null.  A pointer read is 0. */
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, done), tag.mir_op, MIR_new_int_op (ctx, 0));
+  /* DICT_STRING (4): the payload is the character pointer. */
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, not_str), tag.mir_op, MIR_new_int_op (ctx, 4));
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I64, 8, ptr.mir_op.u.reg, 0, 1));
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done));
+  emit_label_insn_opt (c2m_ctx, not_str);
+  msg = gen_dict_bind_emit_string_literal (c2m_ctx, "dict value is not a string");
+  gen_exception_throw_call (c2m_ctx, MIR_new_int_op (ctx, 7), msg); /* TypeException */
+  emit_label_insn_opt (c2m_ctx, done);
+  return res;
+}
+
 static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   if (target != NULL && floating_type_p (target)) {
@@ -4607,6 +4642,8 @@ static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target
   }
   if (target != NULL && integer_type_p (target))
     return gen_dict_unwrap_int (c2m_ctx, op);
+  if (target != NULL && target->mode == TM_PTR)
+    return gen_dict_unwrap_ptr (c2m_ctx, op);
   op_t res = gen_dict_unwrap (c2m_ctx, op);
   if (target != NULL && builtin_string_type_p (target)) {
     MIR_op_t arg;
@@ -4657,7 +4694,10 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   rt_import (c2m_ctx, "c2m_str_empty", NULL, &str_empty_proto, &str_empty_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_substr", NULL, &str_substr_proto, &str_substr_item, 1,
              "s pos len");
-  rt_import (c2m_ctx, "c2m_str_find", NULL, &str_find_proto, &str_find_item, 1, "s needle");
+  rt_import (c2m_ctx, "c2m_str_index_of", NULL, &str_index_of_proto, &str_index_of_item, 1,
+             "s needle");
+  rt_import (c2m_ctx, "c2m_str_last_index_of", NULL, &str_last_index_of_proto,
+             &str_last_index_of_item, 1, "s needle");
   rt_import (c2m_ctx, "c2m_str_replace", NULL, &str_replace_proto, &str_replace_item, 1,
              "s pos len repl");
   rt_import (c2m_ctx, "c2m_str_replace_all", NULL, &str_replace_all_proto, &str_replace_all_item,
@@ -4830,7 +4870,8 @@ static op_t gen_string_call_named (c2m_ctx_t c2m_ctx, enum str_method sm,
   case SM_LENGTH:      proto = str_length_proto;      item = str_length_item;      break;
   case SM_EMPTY:       proto = str_empty_proto;       item = str_empty_item;       break;
   case SM_SUBSTR:      proto = str_substr_proto;      item = str_substr_item;      break;
-  case SM_FIND:        proto = str_find_proto;        item = str_find_item;        break;
+  case SM_INDEX_OF:      proto = str_index_of_proto;      item = str_index_of_item;      break;
+  case SM_LAST_INDEX_OF: proto = str_last_index_of_proto; item = str_last_index_of_item; break;
   case SM_REPLACE:     proto = str_replace_proto;     item = str_replace_item;     break;
   case SM_REPLACE_ALL: proto = str_replace_all_proto;  item = str_replace_all_item;  break;
   case SM_UPPER:       proto = str_upper_proto;       item = str_upper_item;       break;
@@ -5126,7 +5167,10 @@ static void gen_value_destroy (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type *t)
 }
 
 /* Drop flags (OOP 6b): a class value something moves out of (decl->moved_p,
-   set by values.c) gets a register that is 1 while it holds a value. */
+   set by values.c) gets an 8-byte slot in the function frame that is 1
+   while it holds a value.  The slot is memory: a throw longjmps, which
+   restores registers to their setjmp values and would revive a flag a
+   later move had cleared.  Stack contents survive the longjmp. */
 static decl_t gen_value_decl (node_t n) {
   struct expr *e;
   while (n != NULL && n->code == N_CAST) n = NL_EL (n->u.ops, 1);
@@ -5136,33 +5180,63 @@ static decl_t gen_value_decl (node_t n) {
   return e->u.lvalue_node->attr;
 }
 
-static void gen_drop_flag_set (c2m_ctx_t c2m_ctx, decl_t d, int v) {
-  MIR_context_t ctx = c2m_ctx->ctx;
-  if (d != NULL && d->drop_flag != 0)
-    emit2 (c2m_ctx, MIR_MOV, MIR_new_reg_op (ctx, d->drop_flag), MIR_new_int_op (ctx, v));
-}
-
-/* D now holds a value: give it a drop flag if anything moves out of it. */
-static void gen_drop_flag_init (c2m_ctx_t c2m_ctx, decl_t d) {
+/* One new 8-byte slot at the end of the function frame.  The entry ALLOCA
+   is created if the function had no frame yet.  Returns the FP displacement. */
+static long gen_frame_flag_slot (c2m_ctx_t c2m_ctx) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
+  long disp;
+
+  if (frame_alloca_insn == NULL) {
+    MIR_reg_t fp_reg = MIR_new_func_reg (ctx, curr_func->u.func, MIR_T_I64, FP_NAME);
+
+    frame_alloca_insn = MIR_new_insn (ctx, MIR_ALLOCA, MIR_new_reg_op (ctx, fp_reg),
+                                      MIR_new_int_op (ctx, 0));
+    MIR_prepend_insn (ctx, curr_func, frame_alloca_insn);
+  }
+  disp = (frame_alloca_insn->ops[1].u.i + 7) & ~7L;
+  frame_alloca_insn->ops[1].u.i = disp + 8;
+  return disp;
+}
+
+static void gen_drop_flag_set (c2m_ctx_t c2m_ctx, decl_t d, int v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t addr;
+  if (d == NULL || d->drop_slot < 0) return;
+  addr = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit3 (c2m_ctx, MIR_ADD, addr.mir_op, frame_alloca_insn->ops[0],
+         MIR_new_int_op (ctx, d->drop_slot));
+  emit2 (c2m_ctx, MIR_MOV, MIR_new_mem_op (ctx, MIR_T_I64, 0, addr.mir_op.u.reg, 0, 1),
+         MIR_new_int_op (ctx, v));
+}
+
+/* D now holds a value: give it a drop slot if anything moves out of it. */
+static void gen_drop_flag_init (c2m_ctx_t c2m_ctx, decl_t d) {
   if (d == NULL || !d->moved_p) return;
-  if (d->drop_flag == 0) {
-    op_t f = get_new_temp (c2m_ctx, MIR_T_I64);
-    d->drop_flag = f.mir_op.u.reg;
-    MIR_prepend_insn (ctx, curr_func, MIR_new_insn (ctx, MIR_MOV, f.mir_op, MIR_new_int_op (ctx, 0)));
+  if (d->drop_slot < 0) {
+    d->drop_slot = gen_frame_flag_slot (c2m_ctx);
+    gen_drop_flag_set (c2m_ctx, d, 0);
   }
   gen_drop_flag_set (c2m_ctx, d, 1);
 }
 
-/* Destroy the value of D at ADDR, if its drop flag says it holds one. */
+/* Destroy the value of D at ADDR, if its drop flag says it holds one.
+   The flag is reloaded from the frame, so a landing pad that runs after
+   longjmp sees a move that happened after setjmp. */
 static void gen_value_destroy_flagged (c2m_ctx_t c2m_ctx, decl_t d, MIR_op_t addr, struct type *t) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   MIR_label_t skip = NULL;
-  if (d != NULL && d->drop_flag != 0) {
+  if (d != NULL && d->drop_slot >= 0) {
+    op_t flag = get_new_temp (c2m_ctx, MIR_T_I64);
+    op_t slot = get_new_temp (c2m_ctx, MIR_T_I64);
     skip = MIR_new_label (ctx);
-    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, skip), MIR_new_reg_op (ctx, d->drop_flag));
+    emit3 (c2m_ctx, MIR_ADD, slot.mir_op, frame_alloca_insn->ops[0],
+           MIR_new_int_op (ctx, d->drop_slot));
+    emit2 (c2m_ctx, MIR_MOV, flag.mir_op,
+           MIR_new_mem_op (ctx, MIR_T_I64, 0, slot.mir_op.u.reg, 0, 1));
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, skip), flag.mir_op);
   }
   gen_value_destroy (c2m_ctx, addr, t);
   if (skip != NULL) MIR_append_insn (ctx, curr_func, skip);
@@ -10123,6 +10197,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             break;
           }
           op1 = integer_type_p (type) ? gen_dict_unwrap_int (c2m_ctx, op1)
+                : type->mode == TM_PTR ? gen_dict_unwrap_ptr (c2m_ctx, op1)
                                       : gen_dict_unwrap (c2m_ctx, op1);
         }
       }
@@ -10512,7 +10587,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           /* x is never read again (values.c): take its value instead of
              copying, and clear its drop flag. */
           decl_t sd = gen_value_decl (carg);
-          if (sd != NULL && sd->drop_flag != 0) gen_drop_flag_set (c2m_ctx, sd, 0);
+          if (sd != NULL && sd->drop_slot >= 0) gen_drop_flag_set (c2m_ctx, sd, 0);
           else if (src.mir_op.mode == MIR_OP_MEM && sz > 0)
             gen_memset (c2m_ctx, 0, mem_to_address (c2m_ctx, src, TRUE).mir_op.u.reg, sz);
         } else {
@@ -11102,9 +11177,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           case SM_EMPTY:
             res = gen_string_call (c2m_ctx, SM_EMPTY, vals, 1);
             break;
-          case SM_FIND:
+          case SM_INDEX_OF:
+          case SM_LAST_INDEX_OF:
             vals[1] = val_gen (c2m_ctx, NL_HEAD (args->u.ops)).mir_op;
-            res = gen_string_call (c2m_ctx, SM_FIND, vals, 2);
+            res = gen_string_call (c2m_ctx, sm, vals, 2);
             break;
           case SM_SUBSTR:
             {
@@ -12004,10 +12080,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         gen_value_temps_flush (c2m_ctx, decl_tmark);
         if (decl->dtor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p) {
           gen_drop_flag_init (c2m_ctx, decl);
-          /* No pad for a value the compiler may move out: its drop flag is a
-             register, which a longjmp can restore to a stale value. */
+          /* The drop flag lives in the frame, so the pad may run for a value
+             the compiler may move out: __destroy skips it when the slot is 0. */
           gen_register_cleanup (c2m_ctx, decl->dtor_call,
-                                !decl->moved_p && !gen_rest_nothrow_p (c2m_ctx, r));
+                                !gen_rest_nothrow_p (c2m_ctx, r));
         }
         /* Managed-ownership (`owned`/`move`) and -fauto-release: register the
            synthesized scope-exit release for this binding.  Done here — after
@@ -12434,7 +12510,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           if (pd->dtor_call != NULL) {
             gen_drop_flag_init (c2m_ctx, pd);
             gen_register_cleanup (c2m_ctx, pd->dtor_call,
-                                  !pd->moved_p && !nothrow_node_p (NL_EL (r->u.ops, 1), 3));
+                                  !nothrow_node_p (NL_EL (r->u.ops, 1), 3));
           }
         }
     }

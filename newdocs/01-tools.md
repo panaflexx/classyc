@@ -34,21 +34,22 @@ Arguments after `-eg` (etc.) go to the program.
 | `-fmidopt-audit`, `-fdump-midopt` | check / show the optimizer's facts (compiler testing) |
 | `-D`, `-U`, `-I`, `-L`, `-l` | as in cc; `-l sqlite3` loads a library into the JIT |
 
-### Options that exist but `-h` doesn't list
+### Options `-h` lists beyond the table above
 
-All of these are parsed by `src/classyc-driver.c`:
+`classyc -h` also lists these. Defaults are unchanged:
 
 | | default |
 |---|---|
 | `-fexceptions` / `-fno-exceptions` | on: `try` / `catch` / `throw` and the runtime guards that throw |
-| `-fsafety-errors` | off: a *definite* null dereference / out-of-bounds index found by midopt becomes an error instead of a warning |
-| `-fauto-release` | off: insert `free` for definite leaks the analyzer finds |
-| `-fownership-report` | off: print the analyzer's per-binding report |
-| `-fcheck-whole-allocs` | off: analyze several `.cy` files as one unit |
-| `-fmidopt` / `-fno-midopt`, `-fdevirt`, `-fno-object-guards`, `-fno-fibers` | the positive / negative forms |
+| `-fsafety-errors` / `-fno-safety-errors` | off: a *definite* null dereference / out-of-bounds index found by midopt becomes an error instead of a warning |
+| `-fauto-release` / `-fno-auto-release` | off: insert `free` for definite leaks the analyzer finds |
+| `-fownership-report` / `-fno-ownership-report` | off: print the analyzer's per-binding report |
+| `-fcheck-whole-allocs` / `-fno-check-whole-allocs` | off: analyze several `.cy` files as one unit |
+| `-fobject-guards` / `-fno-object-guards` | off: run-time use-after-free checks on `new` objects |
 
-There is no `-Wall`, and `-g` takes no level: `-g3` is rejected
-("unknown command line option -g3").
+`-fmidopt`, `-fno-midopt`, `-fdevirt`, and `-fno-fibers` are parsed. `-h`
+lists `-fno-devirt` and `-ffibers`. There is no `-Wall`, and `-g` takes no
+level: `-g3` is rejected ("unknown command line option -g3").
 
 ## Ahead of time: classyc-aot.sh
 
@@ -62,16 +63,17 @@ The pipeline is `classyc -c` → `.bmir` → `b2obj` → `.o` → `gcc`, plus th
 AOT runtime (`src/mir-aot-runtime.c`) and `mir-tls.c`. Every snippet in
 these docs that runs produces the same output JIT and AOT.
 
-**The script only recognises some flags.** It passes `-I -D -U -include
--std= -O* -w -pedantic -fno-*` and `-ffibers` to classyc, and exactly `-g`
-to the whole pipeline. Anything else that starts with `-` is *forwarded to
-the linker* with a one-line warning, so:
+**The script recognises classyc's own flags.** It passes `-I -D -U -include
+-std= -O* -w -pedantic -fno-*` and `-ffibers` to classyc, and also
+`-Wcopy`, `-Wno-copy`, `-fexceptions`, `-fauto-release`,
+`-fownership-report`, `-fcheck-whole-allocs`, `-fobject-guards`,
+`-fownership`, `-fdevirt`, `-fmidopt`, `-fsafety-errors`, and the
+`-fdump-*` / `-fmidopt-audit` forms. `-g` goes to classyc. `-g3` (and any
+other `-g*`) gives classyc `-g` and passes the original flag to the
+linker, so the `.cy` file keeps line info. A flag the script does not
+recognise is still forwarded to the linker with a one-line warning.
 
-- `-g3` gives a binary with no debug info (gcc links it happily).
-- `-fobject-guards`, `-fsafety-errors`, `-Wcopy`, ... make the gcc link
-  fail ("unrecognized command-line option").
-
-To use those with AOT, run the steps by hand:
+To run the steps by hand:
 
 ```sh
 ./bin/classyc -I include -fobject-guards -g -c prog.cy -o prog.bmir
@@ -82,8 +84,9 @@ gcc -g -o prog -rdynamic prog.o rt.o tls.o -lm -lpthread -ldl
 ```
 
 (`classyc-aot.sh -v` prints the exact commands it runs.) `b2obj` takes only
-an optional `-O0`..`-O3` and the two file names; the `--dwarf4` flag the
-old README shows doesn't exist.
+an optional `-O0`..`-O3` and the two file names. There is no `--dwarf4`
+flag; a `.bmir` built with `-g` already carries DWARF 4, which gdb reports
+as "Compiled with DWARF 4 debugging format."
 
 ## Debugging with gdb
 
@@ -99,10 +102,14 @@ Breakpoint 1, main () at prog.cy:49
 (gdb) list
 ```
 
-`b main` stops on main's first instruction, which the line table maps to
-line 1 of a synthetic file `<exception-prelude>`, so `list` there says "No
-such file". Break on a line in your file instead. `info sources` lists the
-`.cy` file plus `<exception-prelude>`, `<environment>` and `<built-in>`.
+`b main` stops in `main`'s prologue (`main+8` on aarch64), which has no
+line number, so `list` has no source. gdb may name the synthetic
+`<environment>` unit and say "No such file". Break on a line in your file
+instead. A line with no code, such as the `{` of `main`, slides forward to
+the next line that has some. A program that uses exceptions also has
+`<exception-prelude>` in its line table; that file is not where `b main`
+stops. `info sources` lists the `.cy` file plus `<exception-prelude>`,
+`<environment>` and `<built-in>`.
 
 Without debug info gdb says "No symbol table is loaded" — check that the
 build really used `-g`.

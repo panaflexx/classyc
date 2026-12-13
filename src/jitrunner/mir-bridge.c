@@ -171,6 +171,8 @@ static void *import_resolver(const char *name){
     if(strcmp(name,"c2m_str_empty")==0) return (void*)c2m_str_empty;
     if(strcmp(name,"c2m_str_substr")==0) return (void*)c2m_str_substr;
     if(strcmp(name,"c2m_str_find")==0) return (void*)c2m_str_find;
+    if(strcmp(name,"c2m_str_index_of")==0) return (void*)c2m_str_index_of;
+    if(strcmp(name,"c2m_str_last_index_of")==0) return (void*)c2m_str_last_index_of;
     if(strcmp(name,"c2m_str_replace")==0) return (void*)c2m_str_replace;
     if(strcmp(name,"c2m_str_replace_all")==0) return (void*)c2m_str_replace_all;
     if(strcmp(name,"c2m_str_upper")==0) return (void*)c2m_str_upper;

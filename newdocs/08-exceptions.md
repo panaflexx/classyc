@@ -78,10 +78,13 @@ Exceptions are `setjmp` / `longjmp` underneath. While a throw unwinds
 
 | runs | doesn't run |
 |---|---|
-| every `defer` (`defer delete p;`, `defer fclose(f);`, `defer { ... }`) | anything in a function that contains a `goto` |
-| destructors of class values on the stack, fields included | the destructor of a value the compiler may move out (`x = move v;` on some path) |
+| every `defer` (`defer delete p;`, `defer fclose(f);`, `defer { ... }`) | anything in a function that contains a `goto` (the compiler warns once) |
+| destructors of class values on the stack, fields included | the destructor of a value that was actually moved out (`x = move v` sets a flag; a throw then destroys `x` and skips `v`) |
 | `owned` bindings | |
 | String / `Any` arena cleanup | |
+
+A value the compiler *may* move out is still destroyed on a throw when that
+move did not happen (`throw-moveout.cy`).
 
 Cleanups run in the throwing frames themselves, last registered first,
 and only those registered before the throw. A `defer` or stack value

@@ -122,10 +122,13 @@ values. The compiler keeps this cheap:
 
 A local `C c;` runs `C`'s default constructor. A by-value field with no
 initializer (`class Holder { Base B; }`) is default-constructed when its class
-has virtual methods (or contains such a field), so its virtual calls work;
-other fields start zero-filled. A global or `static` `Base g;` gets its type
-header, so virtual calls work, but its constructor doesn't run (there are no
-static constructors).
+has virtual methods (or contains such a field), so its virtual calls work.
+That includes a constructor whose parameters all have defaults. If the field's
+class needs that construction and has no such constructor, and the enclosing
+constructor does not assign the field, the compiler errors ("field 'B'
+requires a constructor call"). Other fields start zero-filled. A global or
+`static` `Base g;` gets its type header, so virtual calls work, but its
+constructor doesn't run (there are no static constructors).
 
 `-Wcopy` reports each copy that remains and why:
 
@@ -161,9 +164,13 @@ Still open (from `cy-validate/SHORTCOMINGS.md`, gotcha 10):
 - `move obj.Field` zeroes the field, and the destructor still runs on the
   zeroed field later;
 - in a function with `goto`, a label or `try`, and in templates, copies
-  aren't turned into moves and use-after-move isn't reported;
-- `*p = v;` / `arr[i] = v;` copy `v` but don't destroy the old value;
-- across a `throw`, a stack value the compiler may move out (`x = move v;` on
-  some path) isn't destroyed; other stack values are ([08](08-exceptions.md));
+  aren't turned into moves and use-after-move isn't reported. A `goto`
+  also skips throw-time cleanup for the whole function; the compiler warns
+  once ([08](08-exceptions.md));
 - a one-letter class name that generics use as a type parameter (`T`, `U`,
   `K`, `V`, `G`) can't be a type argument.
+
+These two are fixed. `*p = v` and `arr[i] = v` destroy the old class value,
+then store the new one. Across a `throw`, a stack value the compiler may
+move out is destroyed when it was not moved, and skipped when it was
+([08](08-exceptions.md)).

@@ -160,7 +160,7 @@ try {
   class is an error. `catch (v)` means `catch (Exception v)`.
 - The handler owns the object and deletes it when it exits
   (fall-through, `return`, `break`, `continue`, or another throw).
-  Copy `e.Message` (`e.Message + ""`) to keep it. `throw e;` / `throw;`
+  Reading `e.Message` into a String keeps it. `throw e;` / `throw;`
   keep it alive for the next handler; passing it as `Inner` of a new
   exception hands it to that object.
 - `finally` desugars to `defer` plus a catch-all that rethrows.

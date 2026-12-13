@@ -19,8 +19,8 @@ int main() {
 
     /* search */
     String h = "hello world";
-    printf("find: %zu, missing: %d, contains: %d\n",
-           h.Find("world"), h.Find("xyz") == (size_t) -1, h.Contains("lo w"));
+    printf("index: %d, missing: %d, contains: %d, last: %d\n",
+           h.IndexOf("world"), h.IndexOf("xyz"), h.Contains("lo w"), h.LastIndexOf("o"));
     printf("starts/ends: %d %d\n", h.StartsWith("hell"), h.EndsWith("world"));
 
     /* replace: all occurrences, or positional (pos, len, text) */

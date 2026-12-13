@@ -33,14 +33,16 @@ int main() {
 ```
 Validated in `val-002-string-arena.cy`.
 
-### 2. `if (s.find(x))` is a buggy idiom — use `contains()`
-`find` returns a code-point index, or `(size_t)-1` when not found. `(size_t)-1`
-is truthy (looks "found"); a match at index 0 is falsy:
+### 2. Search with `Contains` and `IndexOf`
+`IndexOf` returns the code-point index, or `-1`. `Contains` is that test.
+There is no `String.Find`. `if (s.IndexOf(x))` is still a C condition:
+a match at 0 is false and `-1` is true.
 ```c
 String s = "hello world";
-if (s.find("hello")) { /* never runs */ }        // BUG: match at 0 is falsy
-if (s.contains("hello")) { /* runs */ }           // correct
-if (s.find("xyz") != (size_t)-1) { /* skipped */ } // correct, and gives the index
+if (s.Contains("hello")) { /* runs */ }
+int i = s.IndexOf("xyz");          // -1 when absent
+if (i < 0) { /* absent */ }
+int at = s.IndexOf("world");       // 6
 ```
 
 ### 3. `printf("%s", dict_value)` is rejected or unsafe

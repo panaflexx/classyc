@@ -12,7 +12,7 @@ int main() {
     String empty = "";
     printf("empty length: %zu\n", empty.Length());
     printf("empty empty: %d\n", empty.Empty());
-    printf("empty find: %zu\n", empty.Find("x"));
+    printf("empty index: %d\n", empty.IndexOf("x"));
     printf("empty substr: '%s'\n", empty.Substr(0, 5));
 
     // Single char

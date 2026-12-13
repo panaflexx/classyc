@@ -10,8 +10,8 @@ int main() {
     size_t slen = mystring.Length();
     printf("length()     = %lu\n", slen);              /* 21 */
 
-    size_t pos = mystring.Find("this");
-    printf("find(\"this\") = %lu\n", pos);              /* 9 */
+    int pos = mystring.IndexOf("this");
+    printf("indexOf(\"this\") = %d\n", pos);            /* 7 */
 
     mystring = mystring.Replace(pos, 4, "that");
     printf("after replace= [%s]\n", mystring);         /* Hello, that is a test */

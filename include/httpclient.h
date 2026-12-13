@@ -997,7 +997,7 @@ class Url {
         /* Strings stored in this object must outlive the constructor's scope,
            so each one is .Detach()'d from the automatic String arena. */
         String rest;
-        int sep = (int)s.Find("://");
+        int sep = s.IndexOf("://");
         if (sep >= 0) {
             this->scheme = s.Substr(0, sep).Lower().Detach();
             rest = s.Substr(sep + 3, (int)s.Length() - sep - 3);
@@ -1011,7 +1011,7 @@ class Url {
 
         /* split host[:port] from the path */
         String hostport;
-        int slash = (int)rest.Find("/");
+        int slash = rest.IndexOf("/");
         if (slash >= 0) {
             hostport   = rest.Substr(0, slash);
             this->path = rest.Substr(slash, (int)rest.Length() - slash).Detach();
@@ -1021,7 +1021,7 @@ class Url {
         }
 
         /* optional :port */
-        int colon = (int)hostport.Find(":");
+        int colon = hostport.IndexOf(":");
         if (colon >= 0) {
             this->host = hostport.Substr(0, colon).Detach();
             String ps  = hostport.Substr(colon + 1, (int)hostport.Length() - colon - 1);

@@ -87,8 +87,9 @@ the static type's declared defaults: with `Base::Size(int n = 1)` overridden as
 In a value constructor call (`T(port = 9000)`) or a function or method call, `port = 9000` is an ordinary C
 assignment expression: with no local `port` it is an "undeclared identifier"
 error ([`defaults-errors.cy`](snippets/defaults-errors.cy)), and with a local
-`port` in scope it assigns that local and passes the value *positionally*, with
-no diagnostic ([known issues](known-issues.md)).
+`port` in scope it assigns that local and passes the value *positionally*.
+The compiler warns when the assigned name is a parameter of the callee
+([known issues](known-issues.md)).
 
 ## bool and null
 

@@ -34,7 +34,8 @@ int main() {
     check("file.pdf".StartsWith("file") == 1,          "literal.StartsWith()");
     check("file.pdf".EndsWith(".pdf") == 1,            "literal.EndsWith()");
     check("héllo".Length() == 5,                        "literal.Length() counts code points");
-    check("abcdef".Find("cd") == 2,                     "literal.Find() index");
+    check("abcdef".IndexOf("cd") == 2,                  "literal.IndexOf() index");
+    check("abcdef".LastIndexOf("c") == 2,              "literal.LastIndexOf()");
     check(strcmp((char*)"abcdef".Substr(1, 3), "bcd") == 0, "literal.Substr()");
     check(strcmp((char*)"  pad  ".Trim(), "pad") == 0,  "literal.Trim()");
 

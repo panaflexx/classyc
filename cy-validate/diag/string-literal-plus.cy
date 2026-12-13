@@ -18,7 +18,7 @@ int main () {
     String d = f"rows: {n}";
     String e = "a" + "b";
     char *q = p + 1;
-    const char *r = "abc" + 1;
+    const char *r = "abc" + 1;                               /* WARN */
     printf ("%s %s %s %s %s %s %s\n", a, b, c, d, e, q, r);
     return 0;
 }

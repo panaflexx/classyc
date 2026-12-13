@@ -1,4 +1,5 @@
 defaults-errors.cy:8:23: error -- undeclared identifier port
 defaults-errors.cy:8:23: error -- lvalue required as left operand of assignment
 defaults-errors.cy:8:23: error -- assignment of incompatible value
+defaults-errors.cy:8:23: warning -- argument 'port = ...' assigns to 'port' and passes the result; named arguments are only recognized in new T(...)
 defaults-errors.cy:8:20: error -- incompatible argument type for arithmetic type parameter

@@ -602,8 +602,13 @@ static void init_options (int argc, char *argv[]) {
       fprintf (stderr, "  -fpreprocessed -- assume preprocessed input C\n");
       fprintf (stderr, "  -fsyntax-only -- check C code correctness only\n");
       fprintf (stderr, "  -fpedantic -- assume strict standard input C code\n");
+      fprintf (stderr, "  -fexceptions, -fno-exceptions -- try/catch/throw (on by default)\n");
+      fprintf (stderr, "  -fauto-release, -fno-auto-release -- synthesize free for definite leaks\n");
+      fprintf (stderr, "  -fownership-report, -fno-ownership-report -- dump the alloc/release map\n");
+      fprintf (stderr, "  -fcheck-whole-allocs, -fno-check-whole-allocs -- whole-program ownership analysis\n");
+      fprintf (stderr, "  -fsafety-errors, -fno-safety-errors -- definite null/OOB findings are errors\n");
       fprintf (stderr, "  -fno-ownership -- disable ownership analysis (no leak/UAF/double-free diagnostics)\n");
-      fprintf (stderr, "  -fobject-guards -- runtime use-after-free / double-free guards on `new` class objects (opt-in)\n");
+      fprintf (stderr, "  -fobject-guards, -fno-object-guards -- runtime use-after-free / double-free guards on `new` class objects (opt-in)\n");
       fprintf (stderr, "  -fno-devirt -- keep every virtual call indirect (by default a call to a method no\n"
                        "                 subclass overrides is a direct, inlinable call)\n");
       fprintf (stderr, "  -ffibers -- enable `go` / `await` fiber syntax (opt-in; runtime: cyfiber.h / chan.h)\n");
@@ -814,6 +819,8 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "c2m_str_empty") == 0) return (void *) c2m_str_empty;
     if (strcmp (name, "c2m_str_substr") == 0) return (void *) c2m_str_substr;
     if (strcmp (name, "c2m_str_find") == 0) return (void *) c2m_str_find;
+    if (strcmp (name, "c2m_str_index_of") == 0) return (void *) c2m_str_index_of;
+    if (strcmp (name, "c2m_str_last_index_of") == 0) return (void *) c2m_str_last_index_of;
     if (strcmp (name, "c2m_str_replace") == 0) return (void *) c2m_str_replace;
     if (strcmp (name, "c2m_str_replace_all") == 0) return (void *) c2m_str_replace_all;
     if (strcmp (name, "c2m_str_upper") == 0) return (void *) c2m_str_upper;

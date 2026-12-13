@@ -44,11 +44,27 @@ int main() {
     String mixed = "MiXeD";
     check(strcmp(mixed.Lower(), "mixed") == 0,     "lower()");
 
-    /* find: returns index or (size_t)-1 */
+    /* IndexOf / LastIndexOf: code-point index, or -1. Contains is IndexOf >= 0. */
     String hw = "hello world";
-    check(hw.Find("world") == 6,      "find() returns code-point index");
-    check(hw.Find("hello") == 0,      "find() returns 0 at start");
-    check(hw.Find("zzz") == (size_t)-1,"find() returns (size_t)-1 when absent");
+    check(hw.IndexOf("world") == 6,    "IndexOf returns code-point index");
+    check(hw.IndexOf("hello") == 0,    "IndexOf returns 0 at start");
+    check(hw.IndexOf("zzz") == -1,     "IndexOf returns -1 when absent");
+    check(hw.IndexOf("") == 0,         "IndexOf empty needle matches at 0");
+    check(hw.LastIndexOf("o") == 7,    "LastIndexOf returns the last match");
+    check(hw.LastIndexOf("zzz") == -1, "LastIndexOf returns -1 when absent");
+    check(hw.LastIndexOf("") == (int)hw.Length(), "LastIndexOf empty needle is Length");
+    check(hw.Contains("o w") == 1 && hw.IndexOf("o w") >= 0, "Contains agrees with IndexOf");
+    String greet = "Schöne Grüße";
+    check(greet.IndexOf("ü") == 9,     "IndexOf counts code points");
+    check(strcmp(greet.Substr(greet.IndexOf("ü"), 3), "üße") == 0, "Substr from IndexOf");
+    String twice = "café café";
+    check(twice.IndexOf("fé") == 2,    "IndexOf multibyte");
+    check(twice.LastIndexOf("fé") == 7, "LastIndexOf multibyte, not a byte offset");
+    String none = 0;
+    check(none.IndexOf("x") == -1,     "null String IndexOf misses");
+    check(none.IndexOf("") == 0,       "null String is empty text");
+    check(none.Contains("") == 1,      "null String Contains empty needle");
+    check(none.LastIndexOf("") == 0,   "null String LastIndexOf empty needle is 0");
 
     /* substr(pos, len) — 2 args, code-point indexed */
     check(strcmp(hw.Substr(6, 5), "world") == 0,   "substr(pos,len)");

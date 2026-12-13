@@ -45,7 +45,8 @@ int main() {
     check(!t.Empty() && ((String)"").Empty(), "String.Empty()");
     check(t.Upper() == "HELLO WORLD", "String.Upper()");
     check(t.Lower() == "hello world", "String.Lower()");
-    check(t.Find("World") == 6, "String.Find()");
+    check(t.IndexOf("World") == 6, "String.IndexOf()");
+    check(t.LastIndexOf("l") == 9, "String.LastIndexOf()");
     check(t.Contains("lo Wo") == 1, "String.Contains()");
     check(t.StartsWith("Hello") == 1, "String.StartsWith()");
     check(t.EndsWith("World") == 1, "String.EndsWith()");

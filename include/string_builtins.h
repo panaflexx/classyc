@@ -32,8 +32,11 @@ static int __bm_str_Empty;
 [[builtin_method("String", "Substr", "c2m_str_substr", 2, "String")]]
 static int __bm_str_Substr;
 
-[[builtin_method("String", "Find", "c2m_str_find", 1, "size_t")]]
-static int __bm_str_Find;
+[[builtin_method("String", "IndexOf", "c2m_str_index_of", 1, "int")]]
+static int __bm_str_IndexOf;
+
+[[builtin_method("String", "LastIndexOf", "c2m_str_last_index_of", 1, "int")]]
+static int __bm_str_LastIndexOf;
 
 /* Replace is overloaded by arity (3 = positional, 2 = search-and-replace) */
 [[builtin_method("String", "Replace", "c2m_str_replace", 3, "String")]]

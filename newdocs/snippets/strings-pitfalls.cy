@@ -1,4 +1,4 @@
-/* String pitfalls that compile without a warning. */
+/* String pitfalls. The literal-plus-number line warns; the rest compile quietly. */
 #include <stdio.h>
 #include <string.h>
 
@@ -8,10 +8,11 @@ int main() {
           undefined behaviour.  Make the left side a String. */
     printf("[%s] [%s]\n", "rows: " + 3, (String) "rows: " + 3);
 
-    /* 2. Find() returns (size_t) -1 when absent, and 0 for a match at the
-          start: `if (s.Find (x))` is backwards.  Use Contains(). */
+    /* 2. Contains is the test. IndexOf is the code-point index, or -1.
+          if (s.IndexOf(x)) is still a C condition: 0 is false and -1 is true. */
     String s = "hello";
-    printf("if-find hello: %d, contains: %d\n", s.Find("hello") ? 1 : 0, s.Contains("hello"));
+    printf("contains hello: %d, index: %d, missing: %d\n",
+           s.Contains("hello"), s.IndexOf("hello"), s.IndexOf("zzz"));
 
     /* 3. == compares text.  s == 0 is a null test, not a comparison with "".
           A String compared with a char * variable compares addresses. */

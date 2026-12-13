@@ -375,7 +375,8 @@ enum str_method {
   SM_LENGTH,
   SM_EMPTY,
   SM_SUBSTR,
-  SM_FIND,
+  SM_INDEX_OF,      /* String.IndexOf: code-point index, or -1 */
+  SM_LAST_INDEX_OF, /* String.LastIndexOf */
   SM_REPLACE,
   SM_REPLACE_ALL,
   SM_UPPER,
@@ -452,7 +453,8 @@ static void seed_default_string_methods (void) {
     { "String", "Length",       "c2m_str_length",       0, 0, SM_LENGTH,      BMR_SIZE },
     { "String", "Empty",        "c2m_str_empty",        0, 0, SM_EMPTY,       BMR_INT },
     { "String", "Substr",       "c2m_str_substr",       2, 0, SM_SUBSTR,      BMR_STRING },
-    { "String", "Find",         "c2m_str_find",         1, 0, SM_FIND,        BMR_SIZE },
+    { "String", "IndexOf",      "c2m_str_index_of",     1, 0, SM_INDEX_OF,      BMR_INT },
+    { "String", "LastIndexOf",  "c2m_str_last_index_of", 1, 0, SM_LAST_INDEX_OF, BMR_INT },
     { "String", "Replace",      "c2m_str_replace",      3, 0, SM_REPLACE,     BMR_STRING },
     { "String", "Replace",      "c2m_str_replace_all",  2, 0, SM_REPLACE_ALL, BMR_STRING },
     { "String", "Upper",        "c2m_str_upper",        0, 0, SM_UPPER,       BMR_STRING },
@@ -911,11 +913,16 @@ struct decl {
      param_copy_why -- what first changed it (PCW_*, for -Wcopy). */
   unsigned param_value_p : 1, borrowed_p : 1, param_copy_p : 1, param_copy_why : 2;
   /* moved_p: something moves out of this class value (`move x`, or a copy
-     values.c turned into a move), so gen gives it a drop flag (drop_flag,
-     0 = none): its scope-exit destroy runs only if it still holds a value.
+     values.c turned into a move), so gen gives it a drop slot (drop_slot,
+     -1 = none): an 8-byte flag in the function frame, 1 while it holds a
+     value.  Memory, not a register: a throw's longjmp restores registers
+     and would revive a flag a move had cleared.  Scope-exit destroy runs
+     only while the slot is 1.
+     goto_unwind_warned_p: this function already warned that a goto skips
+     throw-time cleanup.
      value_idx: values.c's index for it while analyzing a function (+1). */
-  unsigned moved_p : 1;
-  MIR_reg_t drop_flag;
+  unsigned moved_p : 1, goto_unwind_warned_p : 1;
+  long drop_slot;
   int value_idx;
   /* Auto-synthesized `free(p)` (or release-fn) N_CALL deferred at scope exit.
      Populated by src/ownership.c when -fauto-release proves the binding leaks
@@ -5702,6 +5709,14 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
         while (id->code == N_CAST) id = NL_EL (id->u.ops, 1);
         if (in_generic_code_p (c2m_ctx) || class_is_move_only_collection_p (c2m_ctx, t))
           return n; /* templates move by hand; collections have their own rule */
+        /* Copying a derived value into a base is slicing.  check_assignment_types
+           reports that.  The move-only error here is the wrong diagnosis
+           (`Base b = d` on a class with a destructor).  A same-type copy still
+           errors below. */
+        if (t->mode == TM_CLASS && ne->type->mode == TM_CLASS && t->u.tag_type != NULL
+            && ne->type->u.tag_type != NULL && t->u.tag_type != ne->type->u.tag_type
+            && class_derives_from_p (c2m_ctx, ne->type->u.tag_type, t->u.tag_type))
+          return n;
         if (id->code == N_ID)
           error (c2m_ctx, POS (n),
                  "cannot copy %s: %s is move-only (%s); use `move %s` to hand it over",
@@ -9967,7 +9982,8 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       decl->param_args_start = decl->param_args_num = 0;
       decl->ctor_call = decl->dtor_call = NULL;
       decl->param_value_p = decl->borrowed_p = decl->param_copy_p = decl->moved_p = FALSE;
-      decl->drop_flag = 0;
+      decl->goto_unwind_warned_p = FALSE;
+      decl->drop_slot = -1;
       decl->value_idx = 0;
       decl->auto_release_call = NULL;
       decl->auto_defer_p = FALSE;
@@ -11499,6 +11515,61 @@ static int char_ptr_string_p (struct type *t) {
              || t->u.ptr_type->u.basic_type == TP_UCHAR);
 }
 
+/* Does the constructor body assign the by-value field NAME?  A polymorphic
+   field with no zero-argument constructor is an error unless the constructor
+   that is running stores into it (`O = OnlyArg(4)`). */
+static int ctor_assigns_field_p (node_t n, const char *name) {
+  node_t lhs, id;
+  if (n == NULL || name == NULL) return FALSE;
+  if (n->code == N_ASSIGN) {
+    lhs = NL_HEAD (n->u.ops);
+    while (lhs != NULL && lhs->code == N_CAST) lhs = NL_EL (lhs->u.ops, 1);
+    if (lhs != NULL && lhs->code == N_ID && strcmp (lhs->u.s.s, name) == 0) return TRUE;
+    if (lhs != NULL && (lhs->code == N_FIELD || lhs->code == N_DEREF_FIELD)) {
+      id = NL_NEXT (NL_HEAD (lhs->u.ops));
+      if (id != NULL && id->code == N_ID && strcmp (id->u.s.s, name) == 0) return TRUE;
+    }
+  }
+  switch (n->code) {
+  case N_IGNORE: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL:
+  case N_F: case N_D: case N_LD: case N_CH: case N_CH16: case N_CH32:
+  case N_STR: case N_STR16: case N_STR32: case N_STRING: case N_ID:
+  case N_FUNC_DEF: case N_LAMBDA: case N_CLASS: case N_STRUCT: case N_UNION:
+    return FALSE;
+  default:
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+      if (ctor_assigns_field_p (c, name)) return TRUE;
+    return FALSE;
+  }
+}
+
+/* `f(port = 9000)` is a C assignment expression.  Named arguments are only
+   recognized in `new T(...)`.  Warn when the assigned name is a parameter. */
+static int param_list_names_p (node_t param_list, const char *name) {
+  if (param_list == NULL || name == NULL) return FALSE;
+  for (node_t p = NL_HEAD (param_list->u.ops); p != NULL; p = NL_NEXT (p)) {
+    node_t pdeclr, pid;
+    if (p->code != N_SPEC_DECL) continue;
+    pdeclr = NL_EL (p->u.ops, 1);
+    pid = (pdeclr != NULL && pdeclr->code == N_DECL) ? NL_HEAD (pdeclr->u.ops) : NULL;
+    if (pid != NULL && pid->code == N_ID && strcmp (pid->u.s.s, name) == 0) return TRUE;
+  }
+  return FALSE;
+}
+
+static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
+  node_t lhs;
+  if (arg == NULL || arg->code != N_ASSIGN || param_list == NULL) return;
+  lhs = NL_HEAD (arg->u.ops);
+  while (lhs != NULL && lhs->code == N_CAST) lhs = NL_EL (lhs->u.ops, 1);
+  if (lhs == NULL || lhs->code != N_ID) return;
+  if (!param_list_names_p (param_list, lhs->u.s.s)) return;
+  warning (c2m_ctx, POS (arg),
+           "argument '%s = ...' assigns to '%s' and passes the result; "
+           "named arguments are only recognized in new T(...)",
+           lhs->u.s.s, lhs->u.s.s);
+}
+
     static void check (c2m_ctx_t c2m_ctx, node_t r, node_t context) {
       check_ctx_t check_ctx = c2m_ctx->check_ctx;
       node_t op1, op2;
@@ -12211,6 +12282,12 @@ static int char_ptr_string_p (struct type *t) {
           break;
         }
         e = check_assign_op (c2m_ctx, r, e1, e2, t1, t2);
+        /* `"literal" + n` kept as a char *.  Becoming a String is already an
+           error (try_coerce_to_string).  A warning here is the char * case. */
+        if (r->code == N_ADD && lit_ptr_arith_p (r))
+          warning (c2m_ctx, POS (r),
+                   "string literal + number is pointer arithmetic, not concatenation; "
+                   "use f\"...{n}\" to build a String");
         break;
       case N_AND_ASSIGN:
       case N_OR_ASSIGN:
@@ -12373,8 +12450,9 @@ static int char_ptr_string_p (struct type *t) {
         }
         check_assignment_types (c2m_ctx, t1, t2, e2, r);
         /* Class values are values (gotcha 10): the target gets its own copy
-           (or the moved / returned value) and destroys the value it had --
-           except stores through a pointer or index, which initialize. */
+           (or the moved / returned value) and destroys the value it had.
+           A store through a pointer or an index destroys the live element
+           too.  `recv[k] = v` on a class with Set is that call, not a store. */
         note_value_param_write (c2m_ctx, op1, PCW_ASSIGN);
         /* `recv[k] = v` on a class with Set (k, v) is that call (gen lowers it
            so).  For a class owning Strings, v is an argument the callee copies
@@ -12393,7 +12471,8 @@ static int char_ptr_string_p (struct type *t) {
           op2 = value_take (c2m_ctx, r, op2, t1);
           e2 = op2->attr;
           if (class_value_destroy_p (c2m_ctx, t1, 0)
-              && (lt->code == N_ID || lt->code == N_FIELD || lt->code == N_DEREF_FIELD))
+              && (lt->code == N_ID || lt->code == N_FIELD || lt->code == N_DEREF_FIELD
+                  || lt->code == N_DEREF || lt->code == N_IND))
             e->destroy_old_p = TRUE;
         }
         /* local String = field / global: take a copy (the field's buffer is
@@ -14725,7 +14804,13 @@ if (base != NULL && base->code == N_ID) {
             && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL) {
           node_t fld = NL_HEAD (NL_NEXT (op1)->u.ops), repl = NULL;
           struct expr *fe;
+          const char *fname = "field";
           DLIST_LINK (node_t) saved_link = r->op_link;
+          /* check() rewrites the field node; keep the name from the source. */
+          if (fld->code == N_FIELD) {
+            node_t mid = NL_NEXT (NL_HEAD (fld->u.ops));
+            if (mid != NULL && mid->code == N_ID) fname = mid->u.s.s;
+          }
           check (c2m_ctx, fld, r);
           fe = fld->attr;
           if (fe != NULL && class_needs_construction_p (c2m_ctx, fe->type, 8)) {
@@ -14744,7 +14829,16 @@ if (base != NULL && base->code == N_ID) {
                     continue;
                   cp = NL_HEAD (cd->decl_spec.type->u.func_type->param_list->u.ops);
                   if (cp != NULL) cp = NL_NEXT (cp); /* skip 'this' */
-                  if (cp == NULL) has_default_ctor = TRUE;
+                  /* Zero arguments, or every remaining parameter has a default
+                     (`Foo(int x = 1)`).  `cp == NULL` alone missed the latter. */
+                  if (cp == NULL)
+                    has_default_ctor = TRUE;
+                  else {
+                    int all_def = TRUE;
+                    for (node_t p = cp; p != NULL; p = NL_NEXT (p))
+                      if (!param_has_default_p (p)) { all_def = FALSE; break; }
+                    if (all_def) has_default_ctor = TRUE;
+                  }
                 }
               if (has_default_ctor) {
                 if (class_vslots_of (c2m_ctx, fe->type->u.tag_type) != NULL)
@@ -14757,6 +14851,24 @@ if (base != NULL && base->code == N_ID) {
                                       new_node (c2m_ctx, N_LIST));
               }
             }
+          }
+          /* A by-value field whose class needs a type header, and which has no
+             constructor we can call with no arguments, used to be zero-filled.
+             A later virtual call then jumped through a null header.  That is
+             an error, unless this constructor assigns the field itself. */
+          if (repl == NULL && fe != NULL && class_needs_construction_p (c2m_ctx, fe->type, 8)) {
+            const char *cname = "?";
+            int assigned = FALSE;
+            if (fe->type->u.tag_type != NULL && TAG_ID (fe->type->u.tag_type) != NULL
+                && TAG_ID (fe->type->u.tag_type)->code == N_ID)
+              cname = TAG_ID (fe->type->u.tag_type)->u.s.s;
+            if (curr_func_def != NULL)
+              assigned = ctor_assigns_field_p (FUNC_DEF_BLOCK (curr_func_def), fname);
+            if (!assigned)
+              error (c2m_ctx, POS (r),
+                     "field '%s' requires a constructor call: %s has no constructor "
+                     "that can be called with no arguments",
+                     fname, cname);
           }
           if (repl == NULL) repl = new_i_node (c2m_ctx, 0, POS (r));
           check (c2m_ctx, repl, NULL);
@@ -15208,6 +15320,9 @@ if (base != NULL && base->code == N_ID) {
             if (ctor_def != NULL && ctor_def->code == N_FUNC_DEF) {
               decl_t cdecl = ctor_def->attr;
               struct func_type *ft = cdecl->decl_spec.type->u.func_type;
+              /* `T(port = 9000)` is a C assignment, unlike `new T(port = 9000)`. */
+              for (node_t a = NL_HEAD (val_arg_list->u.ops); a != NULL; a = NL_NEXT (a))
+                warn_assign_arg (c2m_ctx, a, ft->param_list);
               param = NL_HEAD (ft->param_list->u.ops);
               if (param != NULL) param = NL_NEXT (param); /* skip 'this' */
               arg = NL_HEAD (val_arg_list->u.ops);
@@ -16013,6 +16128,7 @@ if (base != NULL && base->code == N_ID) {
 	                  node_t arg_next = NL_NEXT(arg);
 	                  if (param != NULL) func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
 	                  if (!arg->attr) check(c2m_ctx, arg, r);
+	                  if (param_list != NULL) warn_assign_arg (c2m_ctx, arg, param_list);
 	                  e2 = arg->attr;
 	                  if (param == NULL) {
 	                    if (!func_type->dots_p)
@@ -16269,6 +16385,7 @@ if (base != NULL && base->code == N_ID) {
 		                          node_t arg_next = NL_NEXT (arg);
 		                          if (param != NULL) func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
 		                          if (!arg->attr) check (c2m_ctx, arg, r);
+		                          if (param_list != NULL) warn_assign_arg (c2m_ctx, arg, param_list);
 		                          e2 = arg->attr;
 		                          if (param == NULL) {
 		                            if (!func_type->dots_p)
@@ -16514,6 +16631,7 @@ if (base != NULL && base->code == N_ID) {
 	                  node_t arg_next = NL_NEXT(arg);
 	                  if (param != NULL) func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
 	                  if (!arg->attr) check(c2m_ctx, arg, r);
+	                  if (param_list != NULL) warn_assign_arg (c2m_ctx, arg, param_list);
 	                  e2 = arg->attr;
 	                  if (param == NULL) {
 	                    if (!func_type->dots_p) {
@@ -16567,7 +16685,6 @@ if (base != NULL && base->code == N_ID) {
 	                res_type.u.basic_type = TP_INT; /* safe fallback: overridden by each case below */
 	                switch (sm) {
 	                case SM_LENGTH:
-	                case SM_FIND:
 	                  res_type.u.basic_type = get_uint_basic_type(sizeof(mir_size_t)); /* size_t */
 	                  set_type_layout(c2m_ctx, &res_type);
 	                  break;
@@ -16599,7 +16716,9 @@ if (base != NULL && base->code == N_ID) {
 	                case SM_STARTS_WITH:
 	                case SM_ENDS_WITH:
 	                case SM_CONTAINS:
-	                  /* Returns int (0/1 boolean) */
+	                case SM_INDEX_OF:      /* code-point index, or -1 */
+	                case SM_LAST_INDEX_OF:
+	                  /* Contains/StartsWith/EndsWith are 0/1. IndexOf is int. */
 	                  res_type.u.basic_type = TP_INT;
 	                  set_type_layout(c2m_ctx, &res_type);
 	                  break;
@@ -16779,6 +16898,7 @@ if (base != NULL && base->code == N_ID) {
             func_prime_lambda (c2m_ctx, arg, get_param_decl_spec (param)->type);
           check(c2m_ctx, arg, r);
           e2 = arg->attr;
+          if (param_list != NULL) warn_assign_arg (c2m_ctx, arg, param_list);
           if (start_param == NULL || start_param->code == N_ID) { arg = arg_next; continue; } /* no params or ident list */
           if (param == NULL) {
             if (!func_type->dots_p) warning(c2m_ctx, POS(arg), "too many arguments (extra ignored)");
@@ -18233,6 +18353,19 @@ if (base != NULL && base->code == N_ID) {
     node_t labels = NL_HEAD (r->u.ops);
 
     check_labels (c2m_ctx, labels, r);
+    /* A goto can leave a scope without running its exits, so this function
+       gets no throw landing pads (gen_subtree_has_goto_p).  Say so once. */
+    if (c2m_options->exceptions_p && curr_func_def != NULL && curr_func_def->attr != NULL
+        && curr_func_def->attr != (void *) (intptr_t) -1
+        && curr_func_def->attr != PRECHECK_DA_IGNORE) {
+      decl_t fd = curr_func_def->attr;
+      if (!fd->goto_unwind_warned_p) {
+        fd->goto_unwind_warned_p = TRUE;
+        warning (c2m_ctx, POS (r),
+                 "goto in this function disables destructor and defer cleanup "
+                 "when a throw unwinds it");
+      }
+    }
     VARR_PUSH (node_t, label_uses, r);
     break;
   }

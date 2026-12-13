@@ -9,14 +9,14 @@
  *
 
   *     String s   = "Hello, this is a test";
-  *     String sub = s.substr(0, 5);     ->  c2m_str_substr
-  *     size_t len = s.length();         ->  c2m_str_length
-  *     size_t pos = s.find("this");     ->  c2m_str_find
-  *     s.replace(pos, 4, "that");       ->  c2m_str_replace      (positional)
-  *     s = s.replace("this", "that");   ->  c2m_str_replace_all  (search-and-replace)
-  *     if (s == null || s.empty()) ...  ->  c2m_str_empty / NULL compare
-  *     String up  = s.upper();          ->  c2m_str_upper
-  *     String low = s.lower();          ->  c2m_str_lower
+  *     String sub = s.Substr(0, 5);     ->  c2m_str_substr
+  *     size_t len = s.Length();         ->  c2m_str_length
+  *     int pos    = s.IndexOf("this");  ->  c2m_str_index_of   (or -1)
+  *     s = s.Replace(pos, 4, "that");   ->  c2m_str_replace      (positional)
+  *     s = s.Replace("this", "that");   ->  c2m_str_replace_all  (search-and-replace)
+  *     if (s == null || s.Empty()) ...  ->  c2m_str_empty / NULL compare
+  *     String up  = s.Upper();          ->  c2m_str_upper
+  *     String low = s.Lower();          ->  c2m_str_lower
   *
   * Static (type) methods:
   *     String s = String.copy(raw, len);  ->  c2m_str_copy
@@ -339,8 +339,32 @@ C2M_STR_API char *c2m_str_substr (const char *s, int64_t pos, int64_t len) {
   return r;
 }
 
+/* Code-point index of byte offset `byte` in s.  `byte` is a boundary inside s. */
+C2M_STR_API size_t c2m__cp_at (const char *s, size_t byte) {
+  const unsigned char *p = (const unsigned char *) s;
+  size_t idx = 0, b = 0;
+
+  if (s == NULL) return 0;
+  while (b < byte && *p != '\0') {
+    size_t n = c2m__u8_seqlen (*p);
+    size_t k;
+    if (n > 1) {
+      size_t valid = 1;
+      for (k = 1; k < n; k++) {
+        if ((p[k] & 0xC0) != 0x80) { valid = 0; break; }
+      }
+      n = valid ? n : 1;
+    }
+    p += n;
+    b += n;
+    idx++;
+  }
+  return idx;
+}
+
 /* Code-point index of the first occurrence of `needle` in s, or (size_t)-1 if
-   not present.  Empty needle matches at index 0.  NULL-safe. */
+   not present.  Empty needle matches at index 0.  A NULL s or needle is absent.
+   IndexOf normalizes NULL to "" before calling this. */
 C2M_STR_API size_t c2m_str_find (const char *s, const char *needle) {
   size_t sl, nl, i, j;
 
@@ -353,28 +377,43 @@ C2M_STR_API size_t c2m_str_find (const char *s, const char *needle) {
   for (i = 0; i + nl <= sl; i++) {
     for (j = 0; j < nl; j++)
       if (s[i + j] != needle[j]) break;
-    if (j == nl) {
-      /* Convert byte offset i to a code-point index. */
-      const unsigned char *p = (const unsigned char *) s;
-      size_t idx = 0, b = 0;
-      while (b < i && *p != '\0') {
-        size_t n = c2m__u8_seqlen (*p);
-        size_t k;
-        if (n > 1) {
-          size_t valid = 1;
-          for (k = 1; k < n; k++) {
-            if ((p[k] & 0xC0) != 0x80) { valid = 0; break; }
-          }
-          n = valid ? n : 1;
-        }
-        p += n;
-        b += n;
-        idx++;
-      }
-      return idx;
-    }
+    if (j == nl) return c2m__cp_at (s, i);
   }
   return (size_t) -1;
+}
+
+/* Code-point index of the first match, or -1.  A null String is empty text.
+   An empty needle matches at 0. */
+C2M_STR_API int64_t c2m_str_index_of (const char *s, const char *needle) {
+  size_t i;
+  if (s == NULL) s = "";
+  if (needle == NULL) needle = "";
+  i = c2m_str_find (s, needle);
+  if (i == (size_t) -1) return (int64_t) -1;
+  return (int64_t) i;
+}
+
+/* Code-point index of the last match, or -1.  An empty needle matches at
+   Length().  A null String is empty text. */
+C2M_STR_API int64_t c2m_str_last_index_of (const char *s, const char *needle) {
+  size_t sl, nl, i, j, last;
+  int found;
+
+  if (s == NULL) s = "";
+  if (needle == NULL) needle = "";
+  nl = c2m__bytelen (needle);
+  if (nl == 0) return (int64_t) c2m_str_length (s);
+  sl = c2m__bytelen (s);
+  if (nl > sl) return (int64_t) -1;
+  found = 0;
+  last = 0;
+  for (i = 0; i + nl <= sl; i++) {
+    for (j = 0; j < nl; j++)
+      if (s[i + j] != needle[j]) break;
+    if (j == nl) { last = i; found = 1; }
+  }
+  if (!found) return (int64_t) -1;
+  return (int64_t) c2m__cp_at (s, last);
 }
 
 /* Return a fresh String equal to s with the `len` code points starting at code
@@ -765,22 +804,9 @@ C2M_STR_API int64_t c2m_str_ends_with (const char *s, const char *suffix) {
   return 1;
 }
 
-/* Return 1 if needle appears anywhere in s as a substring, 0 otherwise.
-   Uses a naive byte search (appropriate for short HTTP header values and
-   ASCII paths).  NULL needle or empty needle always returns 1. */
+/* 1 when IndexOf would be >= 0, else 0.  An empty needle is present. */
 C2M_STR_API int64_t c2m_str_contains (const char *s, const char *needle) {
-  size_t sl, nl, i, j;
-  if (needle == NULL || needle[0] == '\0') return 1;
-  if (s == NULL) return 0;
-  sl = c2m__bytelen (s);
-  nl = c2m__bytelen (needle);
-  if (nl > sl) return 0;
-  for (i = 0; i <= sl - nl; i++) {
-    for (j = 0; j < nl; j++)
-      if (s[i + j] != needle[j]) break;
-    if (j == nl) return 1;
-  }
-  return 0;
+  return c2m_str_index_of (s, needle) >= 0;
 }
 
 /* Return a fresh tracked String with leading and trailing ASCII whitespace

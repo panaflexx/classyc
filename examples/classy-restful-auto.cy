@@ -49,11 +49,11 @@ class User {
 String qparam(String qs, String key) {
     if (qs == NULL || key == NULL) return NULL;
     String needle = key + "=";
-    int p = (int) qs.Find(needle);
+    int p = qs.IndexOf(needle);
     if (p < 0) return NULL;
     String rest = qs.Substr(p + (int)needle.Length(),
                             (int)qs.Length() - p - (int)needle.Length());
-    int amp = (int) rest.Find("&");
+    int amp = rest.IndexOf("&");
     if (amp >= 0)
         return rest.Substr(0, amp);
     return rest;
@@ -79,7 +79,7 @@ Map<String, String>* parse_query(String qs) {
        s.split(delim) -> List<String>* (heap); defer delete cleans it up. */
     List<String>* pairs = qs.Split("&");
     for (auto pair in pairs) {
-        int eq = (int) pair.Find("=");
+        int eq = pair.IndexOf("=");
         if (eq >= 0) {
             String k = pair.Substr(0, eq);
             String v = pair.Substr(eq + 1, (int)pair.Length() - eq - 1);

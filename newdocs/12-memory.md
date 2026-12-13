@@ -74,8 +74,8 @@ alias delete: RuntimeException: double free of object
 ```
 
 Only dereferences the analyzer marks as "maybe freed" are checked; a read
-through an alias straight after `delete` is not. AOT builds can't pass this
-flag through `classyc-aot.sh` ([01](01-tools.md)).
+through an alias straight after `delete` is not. `classyc-aot.sh` passes
+`-fobject-guards` through to classyc ([01](01-tools.md)).
 
 ## Runtime guards and midopt
 

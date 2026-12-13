@@ -1,6 +1,6 @@
 # ClassyC Language Design Review
 
-*Reviewed against `newdocs/` (`01-tools.md`–`14-libraries.md`, `known-issues.md`, `status.md`), `README.md`, and `cy-validate/SHORTCOMINGS.md` on the `oop` branch (2026-12-12). Updated the same day for commit `8def1cc` (object initializers, PascalCase stdlib, automatic `ToString()`, nullable `T?`, default parameters, built-in `bool`/`null`, `vec<T, N>`); behaviour claims about those features were checked against the compiler with the probes in `sketch/review-probe/`.*
+*Reviewed against `newdocs/` (`01-tools.md`–`14-libraries.md`, `known-issues.md`, `status.md`), `README.md`, and `cy-validate/SHORTCOMINGS.md` on the `oop` branch (2026-12-12). Updated the same day for commit `8def1cc` (object initializers, PascalCase stdlib, automatic `ToString()`, nullable `T?`, default parameters, built-in `bool`/`null`, `vec<T, N>`); behaviour claims about those features were checked against the compiler with the probes in `sketch/review-probe/`. Rechecked on 2026-12-13 at `2238be4` with `sketch/issues-check/`: the notes below match those runs.*
 
 ---
 
@@ -42,7 +42,7 @@ The `8def1cc` batch closes several items this review originally raised: naming i
    - `int? z = 0` is a non-null zero while `int? n = NULL` is null. C programmers treat `0` and `NULL` as interchangeable, so this is easy to get backwards. Testing a `T?` in `if (opt)` is a compile error, which is the right call.
    - `String` is already nullable, so `String?` adds a second null: `String s = null` is a null `String` (equal to `""`), while `String? t = null` has `HasValue == false` and `String? u = ""` has `HasValue == true`.
    - *Recommendation:* document the `0`/`NULL` distinction prominently and consider a warning for `T? x = 0` when `T` is integral; decide whether `String?` should exist or whether `String` itself should become the nullable form.
-   - **Bug:** initializing a `String?` from a `String` *variable* (`String s = "hi"; String? o = s;`) fails in MIR generation with "undeclared reg N of func main" at every `-O` level ([`bugs/025-nullable-string-from-var.cy`](../bugs/025-nullable-string-from-var.cy)). `int? y = x` and `String? o = f()` both work.
+   - Initializing a `String?` from a `String` variable works (`String s = "hi"; String? o = s;` keeps `HasValue` and the text). Fixed 2026-12-12 in [`bugs/025-nullable-string-from-var.cy`](../bugs/025-nullable-string-from-var.cy); `nullable-zero.cy` prints `from_var has=1 eq=1`.
 
 4. **Doc/test drift on the new features**
    - The `8def1cc` commit message says both `.Name = val` and `Name = val` are accepted in object initializers; the compiler accepts only the dotted form, which is what [05-classes.md](05-classes.md) documents.
@@ -64,8 +64,8 @@ The `8def1cc` batch closes several items this review originally raised: naming i
    - Expression-bodied properties (`T Prop => field;`) expose read-only getters, but external callers can still mutate the backing field directly. This is fine if "consenting adults" is an explicit design choice, though `private` fields (or `private set` on auto-properties) would help larger applications preserve class invariants.
 
 4. **`setjmp`/`longjmp` exceptions vs C control flow & RAII** ([08-exceptions.md](08-exceptions.md))
-   - `setjmp`/`longjmp` is fast (`~20 ns` try, `~120 ns` throw) and portable across MIR, but creates asymmetric cleanup edges: `goto` disables all unwind cleanup in the enclosing function, movable stack locals skip destructors on throw, and a throwing constructor leaks anything allocated prior to the throw.
-   - **Recommendation:** Where full unwinding isn't practical, emit clear compile-time warnings for hazardous combinations (especially `goto` + `defer`/stack destructors).
+   - `setjmp`/`longjmp` is fast (`~20 ns` try, `~120 ns` throw) and portable across MIR, but a `goto` still disables all unwind cleanup in the enclosing function. The compiler now warns once when that happens. A stack value the compiler may move out is destroyed on throw when it was not moved. A throwing constructor still leaks anything allocated prior to the throw.
+   - **Recommendation:** A full `setjmp` rewrite of `goto` functions is still open. The warning is the current guard.
 
 ---
 
@@ -81,8 +81,8 @@ ClassyC's intended voice — clean value-first C with C# OOP and Go `defer`/inte
   - *Resolved:* `true`, `false` and `null` are now built in as soft constants ([02-language.md](02-language.md)); `<stdbool.h>` is no longer needed.
   - `List` exposes overlapping LINQ and functional names (`Where`/`Filter`, `Map` vs `Select<U>`), and `Map` silently truncates type-changing lambdas like `(int x) => x * 0.5` back to `int` ([04-collections.md](04-collections.md)). Warning on narrowing lambda returns (or letting `Map` infer `U`) would prevent surprise truncation.
 - **Documentation alignment:**
-  - Root `README.md` still contains stale statements already cataloged in [known-issues.md](known-issues.md). Syncing `README.md` with `newdocs/` will prevent newcomers from hitting debunked idioms.
-  - Minor internal drift: [05-classes.md](05-classes.md) still notes that stack values aren't destroyed across a `throw`, while [08-exceptions.md](08-exceptions.md) reflects the newer unwinding support from `bugs/024`.
+  - Root `README.md` and `README-OOP.md` had four stale sentences corrected on 2026-12-13: `"rows: " + 128` as concatenation, `b2obj --dwarf4`, copying `e.Message` to keep it, and "explicit type arguments don't parse". The `attach` statement sentence was checked and left as written: it still emits no runtime call. `String.Attach` is the method that adopts a buffer. Older example comments and `SHORTCOMINGS.md` gotcha 8 are still listed in [known-issues.md](known-issues.md).
+  - [05-classes.md](05-classes.md) and [08-exceptions.md](08-exceptions.md) agree about a `throw`: stack values are destroyed, including a value the compiler may move out when that move did not happen. Every cleanup in a function that contains a `goto` is still skipped, and the compiler warns once. `throw-goto.cy` and `throw-moveout.cy` match that.
 
 ---
 
@@ -96,26 +96,24 @@ These compile cleanly (or with no warning) and produce surprising behavior or me
    - When `String s = 0;` (or `= null`), `s == 0`, `s == ""`, `s.Equals("")`, and `switch (s) { case "": }` are all true — yet `s` is still `NULL` if passed to `printf("%s", s)`, `strlen(s)`, or `strcmp`.
    - *Fix idea:* Either initialize default `String` to `""` (static empty literal) so null Strings are rare, or separate `null` from `""` in equality/switch. The new `String?` makes this more pressing: it introduces a second, distinct notion of a null String (see §1 "New features", item 3).
 
-2. **Silent pointer-address comparison on `String`** ([03-strings.md](03-strings.md))
-   - `s == "abc"` compares text, **but** `s == c_str_var` compares pointer addresses, and `s1 < s2` compares pointer addresses. Writing `names.Sort((String a, String b) => a < b ? -1 : 1)` silently sorts by heap address with zero diagnostic.
-   - *Fix idea:* Either define `< <= > >=` on `String` lexicographically (`strcmp`) and handle `String == char *` by text, or reject them with a clear error/warning.
+2. **`String` compared with a `char *` is still an address compare** ([03-strings.md](03-strings.md))
+   - `==`, `!=`, and `< <= > >=` on two Strings compare text. `string-cmp.cy`: two heap copies of `"a"` compare equal while their pointers differ, and `a < b` is true when `a`'s pointer is greater than `b`'s. `"Z" < "a"` and `"z" < "é"` hold. A String compared with a `char *` variable or a `char[]` still compares addresses (`hi == buf` is 0 for the same bytes). `"hi" == "hi"` is pointer identity and was 0 for the two literals in that file.
+   - *Fix idea:* compare `String` with `char *` by text, or reject it with a warning.
 
-3. **`goto` silently disables throw-time cleanup for the whole function** ([08-exceptions.md](08-exceptions.md))
-   - Adding a C-style `goto` to a function that uses `defer` or stack `List<T>` silently turns exceptions into resource leaks.
-   - *Fix idea:* Emit a compiler warning whenever a function contains both `goto` and any `defer` / stack destructor / `try`.
+3. **`goto` disables throw-time cleanup for the whole function** ([08-exceptions.md](08-exceptions.md))
+   - Adding a C-style `goto` to a function that uses `defer` or stack `List<T>` still skips that cleanup on a throw. The compiler warns once: "goto in this function disables destructor and defer cleanup when a throw unwinds it" (`throw-goto.cy`).
 
 4. **`defer delete x;` normal-exit vs throw-path divergence** ([08-exceptions.md](08-exceptions.md), `SHORTCOMINGS.md` #9)
    - On normal exit, `defer delete x;` deletes the *current* value of `x`; on a `throw`, the shadow stack deletes the value captured when `defer` executed. Similarly, `owned` + `move` + `throw` can double-free.
    - *Fix idea:* Warn on reassigning a `defer delete` variable or combining `owned` + `move` in a throwing scope, or unify capture semantics.
 
-5. **Unchecked `dict` leaf casts segfault** ([11-reflection-json.md](11-reflection-json.md), `SHORTCOMINGS.md` #3)
-   - Casting a numeric `dict` leaf to `(char *)` dereferences the number as a pointer.
-   - *Fix idea:* When exceptions are enabled, check the `DictType` tag on cast and throw `TypeException` on mismatch.
+5. **`dict` pointer casts** ([11-reflection-json.md](11-reflection-json.md))
+   - `(int)` and `(double)` on a numeric leaf convert (`bugs/038`). `(char *)` on a numeric leaf throws `TypeException: dict value is not a string` (`dict-ptr-cast.cy`). A string leaf and a null leaf stay as they were.
 
-6. **Overwrite leaks on class-value stores & silent copy mutation in `for-in`** ([04-collections.md](04-collections.md), [05-classes.md](05-classes.md))
-   - `*p = v;` and `arr[i] = v;` copy `v` without destroying the overwritten value.
-   - `for (Person p in people) p.Age++;` silently modifies a temporary copy.
-   - *Fix idea:* Destroy the target slot on `*p = v` / `arr[i] = v`, and warn (or error, like C# CS1654) when assigning to a value-type `for-in` loop variable.
+6. **Overwrite of class values, and silent copy mutation in `for-in`** ([04-collections.md](04-collections.md), [05-classes.md](05-classes.md))
+   - `*p = v;` and `arr[i] = v;` destroy the old class value once, then store the new one (`overwrite-ptr.cy`, `overwrite-arr.cy`: `deaths=1 last_v=1 slot=2`).
+   - `for (Person p in people) p.Age++;` still silently modifies a temporary copy.
+   - *Fix idea:* Warn (or error, like C# CS1654) when assigning to a value-type `for-in` loop variable.
 
 7. **Virtual calls inside base constructors see zeroed derived fields** ([06-inheritance.md](06-inheritance.md))
    - Following C#'s dispatch rule means overriding methods run before the derived constructor sets its fields.
@@ -129,18 +127,18 @@ These compile cleanly (or with no warning) and produce surprising behavior or me
    - Capturing `this` or subscribing a bound method (`model.Changed += view.Render`) holds a raw pointer without tracking lifetime. Deleting `view` without unsubscribing causes a UAF on the next `Fire`. Worth calling out prominently in docs for event-driven/GUI code.
 
 10. **By-value polymorphic fields with only parameterized constructors** ([known-issues.md](known-issues.md))
-    - `OnlyArg O;` leaves the vtable header zero-filled, crashing on virtual dispatch. Should be a compile-time error ("field `O` requires a constructor call") rather than silent zero-fill.
+    - Fixed: `OnlyArg O;` is a compile error ("field 'O' requires a constructor call") when the enclosing constructor does not assign it. Assigning the field, or a constructor that can be called with no arguments, still constructs it.
 
 ### B. High-Leverage Quick Wins
 
 - ~~Make `true` and `false` built-in without `<stdbool.h>`.~~ Done in `8def1cc`.
-- Fix the `String? o = s;` MIR "undeclared reg" failure (§1 "New features", item 3).
-- Warn when a call argument is an assignment to a name that matches one of the callee's parameters (§1 "New features", item 1), and support named arguments in value constructor calls, functions and methods, not only `new T(...)`.
-- Fix `classyc-aot.sh` flag parsing so `-fobject-guards`, `-fsafety-errors`, `-Wcopy`, and `-g*` route to `classyc` instead of failing at `gcc` link time ([01-tools.md](01-tools.md)).
-- Warn on `if (s.Find(x))` (boolean test of `Find()` result) — a classic trap ([03-strings.md](03-strings.md)).
-- Return `List<String>` by value from `String.Split()` and `List<dict>` by value from `db.Query()`.
-- Fill in `classyc version`'s `GITCOMMIT` placeholder and list missing `-f*` flags in `classyc -h` ([known-issues.md](known-issues.md)).
-- Include actual index/length/key values in runtime guard messages (`OutOfBoundsException`, `KeyException`) ([08-exceptions.md](08-exceptions.md)).
+- ~~Fix the `String? o = s;` MIR failure.~~ Done in `bugs/025` (2026-12-12). `nullable-zero.cy` passes.
+- ~~Warn when a call argument is an assignment to a name that matches one of the callee's parameters.~~ The warning is in. Named arguments are still only recognized in `new T(...)`. `named-assign.cy` still prints `r=900002 port=9000`, and now warns on `mk(port = 9000)` and `Endpoint(port = 9000)`.
+- ~~Fix `classyc-aot.sh` flag parsing so `-fobject-guards`, `-fsafety-errors`, `-Wcopy`, and `-g*` reach `classyc`.~~ Those flags are forwarded. `-g3` gives classyc `-g` and passes `-g3` to the linker ([01-tools.md](01-tools.md)).
+- ~~`String.Find` returned a `size_t`, so `if (s.Find(x))` was backwards.~~ `Find` is gone. `IndexOf` returns the code-point index or `-1`, and `Contains` is the test ([03-strings.md](03-strings.md)).
+- Return `List<String>` by value from `String.Split()` and `List<dict>` by value from `db.Query()`. `include/cstring.h` still returns a heap `List<String> *`; `File.ReadText` still returns `malloc`'d `char *`.
+- `classyc -h` lists `-fexceptions`, `-fauto-release`, `-fownership-report`, `-fcheck-whole-allocs`, and `-fsafety-errors`. The footer still prints `commit=GITCOMMIT`. There is no `version` subcommand ([known-issues.md](known-issues.md)).
+- Include actual index/length/key values in runtime guard messages (`OutOfBoundsException`, `KeyException`) ([08-exceptions.md](08-exceptions.md)). The bug suite still prints "out-of-bounds index" and "missing key in Map".
 
 ---
 
@@ -179,8 +177,8 @@ ClassyC shines wherever you want **native C library access + fast script-like JI
 
 ## 5. Suggested Next-Step Priorities
 
-1. **Quick safety & ergonomics wins:** fix the `String?` codegen bug, resolve the named-argument/assignment ambiguity, `classyc-aot.sh` flag forwarding, `String` `<`/`>`/`== char*` diagnostics or semantics, `dict` checked casts (`TypeException`), `if (s.Find(...))` warning, `goto` + unwind warning. *(Built-in `true`/`false`/`null` done in `8def1cc`.)*
-2. **Stdlib modernization pass:** *(PascalCase naming and `.` standardization in compiler, headers, and `newdocs/` completed 2026-12-12, commit `8def1cc`.)* Next: return `String` from `file.h`, return by-value `List` from `String.Split()` and `Sqlite.Query()`, and sync root `README.md` with `newdocs/`.
+1. **Quick safety & ergonomics wins:** `String` vs `char *` is still an address compare. *(Done in the working tree after `2238be4`: assignment-argument warning, `classyc-aot.sh` flag forwarding, `(char *)` on a numeric dict leaf throws `TypeException`, `String.IndexOf` returns an `int` or `-1` (`String.Find` is gone), `goto` + unwind warning, `"literal" + int` warning when the result stays `char *`. Earlier: built-in `true`/`false`/`null` in `8def1cc`; `String?` from a variable in `bugs/025`; text ordering of two Strings; numeric `dict` casts in `bugs/038`.)*
+2. **Stdlib modernization pass:** *(PascalCase naming and `.` standardization in compiler, headers, and `newdocs/` completed 2026-12-12, commit `8def1cc`.)* Next: return `String` from `file.h`, return by-value `List` from `String.Split()` and `Sqlite.Query()`. The root README sentences checked on 2026-12-13 were updated; example comments and `SHORTCOMINGS.md` gotcha 8 are still behind.
 3. **Nullable story:** settle `String` vs `String?` and the `0` vs `NULL` initialization rule for `T?` before more code depends on them.
-4. **Value-semantics polish:** infer read-only methods (or add `const` methods) to eliminate unnecessary by-value parameter copies; fix overwrite destruction on `*p = v` / `arr[i] = v`; reject uninitialized polymorphic fields lacking a default constructor.
+4. **Value-semantics polish:** infer read-only methods (or add `const` methods) to eliminate unnecessary by-value parameter copies. *(Done in the working tree: `*p = v` / `arr[i] = v` destroy the old value; a by-value polymorphic field with no callable default constructor is a compile error.)*
 5. **Dogfood with one real app:** pick one project from Section 4 (e.g., a SQLite/JSONL TUI explorer or a Raylib hot-reload prototype) to pressure-test ergonomics end to end.

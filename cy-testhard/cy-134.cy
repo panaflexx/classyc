@@ -17,10 +17,10 @@ int main() {
     printf("emoji: len=%zu '%s'\n", emoji.Length(), emoji);
     printf("mixed: len=%zu '%s'\n", mixed.Length(), mixed);
 
-    // Find with Unicode
-    printf("find 世: %zu\n", mixed.Find("世"));
-    printf("find 😊: %zu\n", mixed.Find("😊"));
-    printf("find xyz: %zu\n", mixed.Find("xyz"));
+    // IndexOf with Unicode (code points, or -1)
+    printf("index 世: %d\n", mixed.IndexOf("世"));
+    printf("index 😊: %d\n", mixed.IndexOf("😊"));
+    printf("index xyz: %d\n", mixed.IndexOf("xyz"));
 
     // Replace with Unicode
     String replaced = mixed.Replace("世界", "World").Replace("😊", ":)");

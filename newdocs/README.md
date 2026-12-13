@@ -6,8 +6,11 @@ on MIR) and run either JIT (`-eg`) or ahead of time (`classyc-aot.sh`).
 
 These docs replace the older README.md / README-OOP.md / DOC/ material,
 which has drifted from the compiler. **Every behaviour described here was
-checked against the compiler on the `oop` branch on 2026-12-11.** Every code
-sample is a file in [`snippets/`](snippets/) with its recorded output beside
+checked against the compiler on the `oop` branch on 2026-12-11.** Known
+issues, the gdb note in [01](01-tools.md), and the suite counts in
+[status](status.md) were checked again on 2026-12-13
+(`sketch/issues-check/`, `sh bugs/run-bugs.sh`, `sh cy-validate/run-diag.sh`).
+Every code sample is a file in [`snippets/`](snippets/) with its recorded output beside
 it, and
 
 ```sh

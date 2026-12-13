@@ -6,12 +6,19 @@ are for comparison between rows, not absolute.
 
 | suite | result |
 |---|---|
-| `cy-validate/run-validate.sh` | **98 / 98** files pass (val-090..096 added for PascalCase, bool/vec, ToString/T?, defaults/object initializers, Unicode case, String ops/ordering, `Chan<T>` value ownership) |
-| `cy-validate/run-diag.sh` | **8 / 8** pass (`string-switch.cy`, `method-without-call.cy` added) |
-| `examples/run-examples.sh` | **111 / 111** matched expectation, 8 skipped by design (servers/interactive/multi-TU), **0 problems** |
-| `cy-bench/run-bench.sh` | all 10 runs complete (`bench-vec.cy` added), every bench prints OK |
-| `bugs/run-bugs.sh` | **38 / 40** exit 0 (39 fixed; `032` exits 1 on purpose with an uncaught exception pointing at its throw line; `034`, macros inside f-string braces, is `WONTFIX`). Fixed 2026-12-11..13: `003`, `004`, `012`–`014`, `016`–`033`, `035`–`042`; `007` and `015` became diag tests |
-| `newdocs/check.sh` | **38 / 38** snippets match (`static-fields.cy`, defaults, nullable, vectors, object initializers, ToString, lazy generic methods added) |
+| `cy-validate/run-validate.sh` | **96 / 98** files pass. `val-056-byval-gate-lifetime.cy` fails 3 destructor-count checks. `val-073-value-semantics.cy` aborts in `make()` (`corrupted double-linked list`). Neither calls `IndexOf` |
+| `cy-validate/run-diag.sh` | **9 / 9** pass (2026-12-13), including `string-cast.cy`, `string-switch.cy`, `method-without-call.cy`. Not re-run after `IndexOf` |
+| `examples/run-examples.sh` | **111 / 111** matched expectation, 8 skipped by design (servers/interactive/multi-TU), **0 problems** (re-run after `IndexOf`) |
+| `cy-bench/run-bench.sh` | all 10 runs complete (`bench-vec.cy` added), every bench prints OK. Not re-run after `IndexOf` |
+| `bugs/run-bugs.sh` | **46 / 47** exit 0 (2026-12-13). `034` (macros inside f-string braces) is `WONTFIX` and exits 1. `032` exits 0; its child exits 1 on the uncaught exception and the trace names the throw line. `007` and `015` are diag tests and are not in `bugs/`. The run is `001`–`049` except those two. Not re-run after `IndexOf` |
+| `newdocs/check.sh` | **38 / 38** snippets match after `IndexOf` (`strings-basics`, `strings-pitfalls`, and the `port = 9000` warning in `defaults-errors`) |
+
+`String.Find` is gone. `IndexOf` returns a code-point index or `-1`, and
+`LastIndexOf` is the same search from the end. `Contains` is `IndexOf >= 0`.
+`sketch/issues-check/run.sh` matches every probe's EXPECT, including
+`string-indexof.cy` and `string-find-gone.cy`. Bench, bugs, and diag were
+not re-run after this search change. The two validate failures are lifetime
+tests in the same uncommitted tree as the earlier destructor fixes.
 
 ## Benchmarks (ns per operation)
 

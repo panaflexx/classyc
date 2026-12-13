@@ -23,11 +23,11 @@ class List<T> {
 /* ── query-string helper ── */
 String qparam(String qs, String key) {
     String needle = key + "=";
-    int p = (int) qs.Find(needle);
+    int p = qs.IndexOf(needle);
     if (p < 0) return NULL;
     String rest = qs.Substr(p + (int)needle.Length(),
                             (int)qs.Length() - p - (int)needle.Length());
-    int amp = (int) rest.Find("&");
+    int amp = rest.IndexOf("&");
     if (amp >= 0) return rest.Substr(0, amp);
     return rest;
 }
