@@ -21,6 +21,32 @@ class Calc { static T Pick<T>(T a, T b, int first) { ... } };   // generic metho
 Type arguments are inferred from the arguments, including `T *x`
 parameters and `List<T>` arguments.
 
+## Methods are checked when used
+
+As with C++ templates, a method of a generic class is type-checked and
+compiled for a specialization only when the program uses it, directly or
+through another method that is used
+([`generics-lazy.cy`](snippets/generics-lazy.cy),
+[`generics-lazy-errors.cy`](snippets/generics-lazy-errors.cy)):
+
+```c
+class Box<T> {
+    T Val;
+    Box(T v) { Val = v; }
+    int Len() { return Val.Length(); }   // only makes sense for String
+};
+Box<int> n = Box<int>(7);                // fine while nothing calls n.Len()
+n.Len();                                 // now an error: int has no Length
+```
+
+So an error inside a method nothing calls isn't reported. Always checked:
+constructors, destructors, the methods the compiler calls for you (indexers
+`Get`/`GetMut`/`Set`, `Add` for initializers and JSON binding, `Count`,
+`First`/`Last`, `Owns`, and the collection helpers behind them), and every
+method of a class with virtual methods or `[[reflect]]`. This is also what
+keeps compiles fast: `List<T>` has about 90 methods and a program typically
+uses a handful.
+
 ## Constraints
 
 ```c

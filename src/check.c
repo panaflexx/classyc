@@ -37,6 +37,7 @@ struct pending_body {
   node_t func_def;     /* the N_FUNC_DEF node still awaiting body check */
   node_t block;        /* the function's N_BLOCK whose node_scope is live */
   node_t class_node;   /* enclosing class tag (curr_class at deferral time) */
+  int checked_p;       /* body checked by the drain (lazy generic methods may never be) */
   /* Snapshot of `func_decls_for_allocation` taken at deferral time.  Holds
      the decls that the signature pass already registered for this method
      (the FUNC_DEF's own decl + the synthetic `this` parameter for instance
@@ -7541,6 +7542,71 @@ static node_t module_item_containing (node_t root, node_t n) {
   return NULL;
 }
 
+/* Lazy generic methods: TRUE when FUNC_DEF, a method of CLASS_NODE whose body
+   was deferred, need not be checked (yet).  ClassyC instantiates every method
+   of a generic class for each specialization, but a program typically uses a
+   few: checking only those is like C++ templates, where a method is
+   instantiated when it is used.  So a body is skipped while its decl isn't
+   used_p (check sets it on what the checked code calls).  Always checked:
+   constructors and destructors; the methods gen and midopt look up by name
+   after check, which nothing marks used (lazy_eager_method_names: indexers,
+   Add from initializers and JSON binding, Owns*, the helpers midopt keeps
+   alongside them); and every method of a class with a vtable (slots name the
+   methods) or [[reflect]] (its TypeInfo lists them).  Trade-off: errors inside
+   a generic method nothing uses aren't reported. */
+static const char *const lazy_eager_method_names[]
+  = {"Get", "GetMut", "Set", "Add", "Count", "KeyAt", "ValAt", "ValMut", "Owns", "OwnsKeys",
+     "OwnsValues", "First", "FirstMut", "Last", "LastMut", "IsEmpty", "Capacity", "Push",
+     "Insert", "Enqueue", "EnsureCapacity", "init_storage", "ensure_table", "find_slot",
+     "insert_new_at", "grow_table", "destroy_val_at", "destroy_key_at", "find_index", NULL};
+
+static int lazy_generic_method_p (c2m_ctx_t c2m_ctx, node_t class_node, node_t func_def) {
+  node_t cid, declr, id;
+  decl_t d;
+  class_type_meta_t *meta;
+
+  if (class_node == NULL || class_node->code != N_CLASS || func_def == NULL) return FALSE;
+  if (func_def->attr == NULL || func_def->attr == (void *) ((intptr_t) -1)) return FALSE;
+  d = func_def->attr;
+  if (d->used_p) return FALSE;
+  cid = TAG_ID (class_node);
+  if (cid == NULL || cid->code != N_ID || cid->u.s.s == NULL
+      || strncmp (cid->u.s.s, "__generic_", 10) != 0)
+    return FALSE;
+  declr = FUNC_DEF_DECL (func_def);
+  id = declr != NULL && declr->code == N_DECL ? NL_HEAD (declr->u.ops) : NULL;
+  if (id == NULL || id->code != N_ID || id->u.s.s == NULL
+      || strncmp (id->u.s.s, "__dtor_", 7) == 0 || strncmp (id->u.s.s, "__ctor_", 7) == 0)
+    return FALSE;
+  for (int k = 0; lazy_eager_method_names[k] != NULL; k++)
+    if (strcmp (id->u.s.s, lazy_eager_method_names[k]) == 0) return FALSE;
+  if (class_vslots_of (c2m_ctx, class_node) != NULL) return FALSE;
+  meta = class_type_meta_find_ctx (c2m_ctx, class_node);
+  if (meta != NULL && meta->reflect_p) return FALSE;
+  return TRUE;
+}
+
+/* module_item_containing for the method-body drain, memoized per class.  The
+   search walks every module item (headers included), and the drain asks once
+   per method, so uncached it was O(methods x items).  A found item stays the
+   right answer: items are only inserted or moved during the drain, never
+   replaced, so the item holding a class keeps holding it.  A miss (NULL) is
+   not cached. */
+static node_t drain_item_for_class (c2m_ctx_t c2m_ctx, VARR (node_t) * memo_cls,
+                                    VARR (node_t) * memo_item, node_t class_node) {
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  node_t item;
+
+  for (size_t k = VARR_LENGTH (node_t, memo_cls); k-- > 0;)
+    if (VARR_GET (node_t, memo_cls, k) == class_node) return VARR_GET (node_t, memo_item, k);
+  item = module_item_containing (module_items_root, class_node);
+  if (item != NULL) {
+    VARR_PUSH (node_t, memo_cls, class_node);
+    VARR_PUSH (node_t, memo_item, item);
+  }
+  return item;
+}
+
 /* LAM captures FREE_NAMES and is placed where Func class FC is expected:
    generate its closure and return the creating call (unchecked), or NULL
    after reporting an error. */
@@ -13929,10 +13995,11 @@ if (base != NULL && base->code == N_ID) {
         }
         /* Escape hatch for generic code: casting a class/struct VALUE to a
            pointer type (e.g. `(char*)this->vals[i]` inside a generic
-           Map<K,V>::to_string()).  ClassyC monomorphizes *every* method of a
-           generic class, so a method only meaningful for string/scalar
-           elements is still type-checked when the class is instantiated with
-           a by-value class element — where this cast is otherwise a hard
+           Map<K,V>::to_string()).  A generic method is checked once used
+           (lazy_generic_method_p), and some (the always-checked protocol
+           methods) are checked for every specialization, so a method only
+           meaningful for string/scalar elements can still be type-checked
+           when the class is instantiated with a by-value class element — where this cast is otherwise a hard
            error even though the method is never called for that type.  Allow
            it: gen reinterprets the value's storage (its first pointer word),
            which is harmless for the uncalled instantiation and a no-op for
@@ -17120,6 +17187,7 @@ if (base != NULL && base->code == N_ID) {
       pend.func_def = r;
       pend.block = block;
       pend.class_node = curr_class;
+      pend.checked_p = FALSE;
       VARR_CREATE (decl_t, pend.saved_fda, alloc, fda_len);
       for (size_t fi = 0; fi < fda_len; fi++)
         VARR_PUSH (decl_t, pend.saved_fda, VARR_GET (decl_t, func_decls_for_allocation, fi));
@@ -17379,9 +17447,26 @@ if (base != NULL && base->code == N_ID) {
     {
       node_t module_scope = curr_scope;
       size_t i = 0;
-      while (i < VARR_LENGTH (pending_body_t, pending_method_bodies)) {
+      VARR (node_t) * item_memo_cls, *item_memo_item;
+
+      int progress_p = TRUE;
+
+      VARR_CREATE (node_t, item_memo_cls, c2m_alloc (c2m_ctx), 64);
+      VARR_CREATE (node_t, item_memo_item, c2m_alloc (c2m_ctx), 64);
+      /* Lazy generic methods: a method of a generic specialization is checked
+         only once something uses it (see lazy_generic_method_p).  Checking a
+         body marks what it calls as used, so repeat until a round checks
+         nothing new; whatever is left is removed below. */
+      while (progress_p) {
+       progress_p = FALSE;
+       i = 0;
+       while (i < VARR_LENGTH (pending_body_t, pending_method_bodies)) {
         pending_body_t pend = VARR_GET (pending_body_t, pending_method_bodies, i);
         i++;
+        if (pend.checked_p) continue;
+        if (lazy_generic_method_p (c2m_ctx, pend.class_node, pend.func_def)) continue;
+        VARR_ADDR (pending_body_t, pending_method_bodies)[i - 1].checked_p = TRUE;
+        progress_p = TRUE;
         node_t fdef = pend.func_def;
         node_t block = pend.block;
         node_t saved_class = curr_class;
@@ -17391,7 +17476,8 @@ if (base != NULL && base->code == N_ID) {
         /* Lambdas in a method body are synthesized before the class's
            module item (OOP 4b). */
         module_item_list = module_items_root;
-        curr_module_item = module_item_containing (module_items_root, pend.class_node);
+        curr_module_item = drain_item_for_class (c2m_ctx, item_memo_cls, item_memo_item,
+                                                 pend.class_node);
         /* Re-enter function block scope (its parent chain is still set). */
         curr_class = pend.class_node;
         curr_scope = block;
@@ -17457,7 +17543,27 @@ if (base != NULL && base->code == N_ID) {
         curr_class = saved_class;
         curr_scope = module_scope;
         func_block_scope = module_scope;
+       }
       }
+      /* Never used: drop the unchecked method from its class, so no later
+         pass (values, ownership, midopt, gen) sees an unchecked body. */
+      for (i = 0; i < VARR_LENGTH (pending_body_t, pending_method_bodies); i++) {
+        pending_body_t pend = VARR_GET (pending_body_t, pending_method_bodies, i);
+        node_t cid, members;
+
+        if (pend.checked_p) continue;
+        VARR_DESTROY (decl_t, pend.saved_fda);
+        cid = NL_HEAD (pend.class_node->u.ops);
+        members = cid != NULL ? NL_NEXT (cid) : NULL;
+        for (node_t m = members != NULL ? NL_HEAD (members->u.ops) : NULL; m != NULL;
+             m = NL_NEXT (m))
+          if (m == pend.func_def) {
+            NL_REMOVE (members->u.ops, m);
+            break;
+          }
+      }
+      VARR_DESTROY (node_t, item_memo_cls);
+      VARR_DESTROY (node_t, item_memo_item);
       VARR_TRUNC (pending_body_t, pending_method_bodies, 0);
     }
 

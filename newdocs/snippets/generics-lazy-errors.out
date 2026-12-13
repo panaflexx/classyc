@@ -1,0 +1,2 @@
+generics-lazy-errors.cy:8:24: error -- request for member Length in something not a structure, union, class or dict
+generics-lazy-errors.cy:8:24: error -- called object is not a function or function pointer

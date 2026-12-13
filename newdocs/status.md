@@ -11,7 +11,7 @@ are for comparison between rows, not absolute.
 | `examples/run-examples.sh` | 107 as expected, 7 skipped by design, 5 "problems" — all flag or stale-example issues, see below |
 | `cy-bench/run-bench.sh` | all 10 runs complete (`bench-vec.cy` added), every bench prints OK |
 | `bugs/run-bugs.sh` | **22 / 23** pass. Open: 025 (`String?` from a `String` variable, [known issues](known-issues.md)). Fixed 2026-12-11: 003, 004, 012–014, 016–024; 007 and 015 became diag tests |
-| `newdocs/check.sh` | **35 / 35** snippets match (defaults, nullable, vectors, object initializers, ToString added); all 26 runnable ones also match when built AOT (`class-values` and `object-guards` built by hand, since `classyc-aot.sh` doesn't forward `-Wcopy` / `-fobject-guards`) |
+| `newdocs/check.sh` | **37 / 37** snippets match (defaults, nullable, vectors, object initializers, ToString, lazy generic methods added); all 26 runnable ones also match when built AOT (`class-values` and `object-guards` built by hand, since `classyc-aot.sh` doesn't forward `-Wcopy` / `-fobject-guards`) |
 
 ## The five example "problems"
 
