@@ -11,6 +11,6 @@ int main() {
 	sah.Add("sah");
 
 	auto d = {"animal": "cat"};
-	printf(f"{d.json()} - {blah.ToJson()} - {sah.ToJson()}\n");
+	printf(f"{d.Json()} - {blah.ToJson()} - {sah.ToJson()}\n");
 	return 0;
 }

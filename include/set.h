@@ -197,10 +197,10 @@ class Set<T> {
     int  Capacity() const { return this->capacity; }
     int  IsEmpty()  const { return this->count == 0; }
 
-    /* owns(): mark this set as the owner of its pointer elements.
-     * Usage: Set<Track*>* s = new Set<Track*>().owns();
+    /* Owns(): mark this set as the owner of its pointer elements.
+     * Usage: Set<Track*>* s = new Set<Track*>().Owns();
      * When the set is deleted, it also deletes each T* element. Returns this. */
-    Set<T>* owns() {
+    Set<T>* Owns() {
         this->_owns_ptrs = 1;
         return this;
     }

@@ -32,51 +32,51 @@ int main() {
 
     /* length / empty */
     String s = "héllo";                      /* 5 code points, 6 bytes */
-    check(s.length() == 5,            "length() counts code points, not bytes");
-    check(s.empty() == 0,             "empty() false for non-empty");
+    check(s.Length() == 5,            "length() counts code points, not bytes");
+    check(s.Empty() == 0,             "empty() false for non-empty");
     String e = "";
-    check(e.empty() == 1,             "empty() true for empty");
+    check(e.Empty() == 1,             "empty() true for empty");
 
     /* trim / upper / lower (chained) */
     String pad = "  Hello  ";
-    check(strcmp(pad.trim(), "Hello") == 0,        "trim() strips both ends");
-    check(strcmp(pad.trim().upper(), "HELLO") == 0,"trim().upper() chained");
+    check(strcmp(pad.Trim(), "Hello") == 0,        "trim() strips both ends");
+    check(strcmp(pad.Trim().Upper(), "HELLO") == 0,"trim().Upper() chained");
     String mixed = "MiXeD";
-    check(strcmp(mixed.lower(), "mixed") == 0,     "lower()");
+    check(strcmp(mixed.Lower(), "mixed") == 0,     "lower()");
 
     /* find: returns index or (size_t)-1 */
     String hw = "hello world";
-    check(hw.find("world") == 6,      "find() returns code-point index");
-    check(hw.find("hello") == 0,      "find() returns 0 at start");
-    check(hw.find("zzz") == (size_t)-1,"find() returns (size_t)-1 when absent");
+    check(hw.Find("world") == 6,      "find() returns code-point index");
+    check(hw.Find("hello") == 0,      "find() returns 0 at start");
+    check(hw.Find("zzz") == (size_t)-1,"find() returns (size_t)-1 when absent");
 
     /* substr(pos, len) — 2 args, code-point indexed */
-    check(strcmp(hw.substr(6, 5), "world") == 0,   "substr(pos,len)");
-    check(strcmp(hw.substr(0, 5), "hello") == 0,   "substr at start");
+    check(strcmp(hw.Substr(6, 5), "world") == 0,   "substr(pos,len)");
+    check(strcmp(hw.Substr(0, 5), "hello") == 0,   "substr at start");
 
     /* replace(pos, len, repl) — 3 args (NOT a find/replace!) */
     String fn = "report.pdf";
     /* replace 4 cps starting at index 6 (".pdf") with ".txt" */
-    check(strcmp(fn.replace(6, 4, ".txt"), "report.txt") == 0, "replace(pos,len,repl)");
+    check(strcmp(fn.Replace(6, 4, ".txt"), "report.txt") == 0, "replace(pos,len,repl)");
 
     /* starts_with / ends_with / contains */
-    check(hw.starts_with("hello") == 1, "starts_with true");
-    check(hw.ends_with("world") == 1,   "ends_with true");
-    check(hw.contains("o w") == 1,      "contains true");
-    check(hw.contains("xyz") == 0,      "contains false");
+    check(hw.StartsWith("hello") == 1, "starts_with true");
+    check(hw.EndsWith("world") == 1,   "ends_with true");
+    check(hw.Contains("o w") == 1,      "contains true");
+    check(hw.Contains("xyz") == 0,      "contains false");
 
     /* equals */
     String abc = "abc";
-    check(abc.equals("abc") == 1,     "equals true");
-    check(abc.equals("abd") == 0,     "equals false");
+    check(abc.Equals("abc") == 1,     "equals true");
+    check(abc.Equals("abd") == 0,     "equals false");
 
     /* split -> List<String>*, join -> String */
     String csv = "a,b,c,d";
-    List<String> *parts = csv.split(",");
+    List<String> *parts = csv.Split(",");
     check(parts->Count() == 4,        "split() returns List<String> of 4");
     check(strcmp(parts->Get(0), "a") == 0, "split element 0");
     check(strcmp(parts->Get(3), "d") == 0, "split element 3");
-    check(strcmp(parts->join("|"), "a|b|c|d") == 0, "List<String>.join()");
+    check(strcmp(parts->Join("|"), "a|b|c|d") == 0, "List<String>.Join()");
 
     /* concatenation + auto-cast (README 'auto-promotion') */
     int n = 42; bool b = 1; double pi = 3.5; char c = 'Q';

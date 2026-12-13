@@ -23,25 +23,25 @@ class List<T> {
 /* ── query-string helper ── */
 String qparam(String qs, String key) {
     String needle = key + "=";
-    int p = (int) qs.find(needle);
+    int p = (int) qs.Find(needle);
     if (p < 0) return NULL;
-    String rest = qs.substr(p + (int)needle.length(),
-                            (int)qs.length() - p - (int)needle.length());
-    int amp = (int) rest.find("&");
-    if (amp >= 0) return rest.substr(0, amp);
+    String rest = qs.Substr(p + (int)needle.Length(),
+                            (int)qs.Length() - p - (int)needle.Length());
+    int amp = (int) rest.Find("&");
+    if (amp >= 0) return rest.Substr(0, amp);
     return rest;
 }
 
 int main() {
     /* 1. d.json() now returns String — works in f-strings and + */
     dict alice = { "id": 1, "name": "Alice", "email": "alice@example.com", "role": "admin" };
-    printf("raw json : %s\n", alice.json());
+    printf("raw json : %s\n", alice.Json());
 
-    String label = f"User payload: {alice.json()}";
+    String label = f"User payload: {alice.Json()}";
     printf("%s\n", label);
 
     /* can also concat */
-    String envelope = "[" + alice.json() + "]";
+    String envelope = "[" + alice.Json() + "]";
     printf("array    : %s\n", envelope);
 
     /* 2. List<dict> — JSON store */
@@ -56,20 +56,20 @@ int main() {
     String arr = "[";
     for (int i = 0; i < store->Count(); i++) {
         if (i > 0) arr = arr + ",";
-        arr = arr + store->Get(i).json();
+        arr = arr + store->Get(i).Json();
     }
     arr = arr + "]";
     printf("store    : %s\n\n", arr);
 
     /* 3. path parsing */
     String path = "  /API/Users/42  ";
-    String norm  = path.trim().lower();
+    String norm  = path.Trim().Lower();
     String pfx   = "/api/users/";
-    String id_s  = norm.substr((int)pfx.length(), (int)norm.length() - (int)pfx.length());
+    String id_s  = norm.Substr((int)pfx.Length(), (int)norm.Length() - (int)pfx.Length());
     int uid = atoi(id_s);
     printf("path     : %s  →  id=%d\n", norm, uid);
     printf("routing  : starts_with=%d  ends_with=%d\n",
-           norm.starts_with("/api/users"), norm.ends_with(id_s));
+           norm.StartsWith("/api/users"), norm.EndsWith(id_s));
 
     /* 4. query string */
     String qs = "page=2&limit=5&sort=name&role=admin";
@@ -79,16 +79,16 @@ int main() {
 
     /* 5. method normalization */
     String method = "  post  ";
-    printf("method   : [%s]\n", method.trim().upper());
+    printf("method   : [%s]\n", method.Trim().Upper());
 
     /* 6. response builder: status line + JSON body */
     int status = 201;
     dict created = { "id": 4, "name": "Dave", "email": "dave@example.com", "role": "viewer" };
     printf("\nHTTP/1.1 %d Created\n", status);
-    printf("Content-Type: application/json\n\n%s\n", created.json());
+    printf("Content-Type: application/json\n\n%s\n", created.Json());
 
     /* 7. f-string composing path + method + status — all String */
-    String log_line = f"[201] POST /api/users → {created.json()}";
+    String log_line = f"[201] POST /api/users → {created.Json()}";
     printf("\nlog: %s\n", log_line);
 
     delete store;

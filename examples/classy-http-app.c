@@ -39,8 +39,8 @@ class UsersController {
     /* The controller owns its db handle.  Schema is created up-front and
        seeded with three rows so the demo has something to list. */
     UsersController() {
-        this.db = Sqlite.open(":memory:");
-        this.db->execute(
+        this.db = Sqlite.Open(":memory:");
+        this.db->Execute(
             "CREATE TABLE users ("
             "  id     INTEGER PRIMARY KEY AUTOINCREMENT,"
             "  name   TEXT NOT NULL,"
@@ -49,11 +49,11 @@ class UsersController {
             "  active INTEGER NOT NULL DEFAULT 1"
             ")");
 
-        this.db->execute("INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
+        this.db->Execute("INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
                          "sssi", "Alice Nguyen", "alice@example.com", "admin",  1);
-        this.db->execute("INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
+        this.db->Execute("INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
                          "sssi", "Bob Okafor",   "bob@example.com",   "editor", 1);
-        this.db->execute("INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
+        this.db->Execute("INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
                          "sssi", "Carol Lima",   "carol@example.com", "viewer", 0);
     }
 
@@ -68,9 +68,9 @@ class UsersController {
 
             /* `owned`: auto-released at scope exit on every path — no defer. */
             owned auto rows = (role == NULL || strcmp(role, "") == 0)
-                ? this.db->query(
+                ? this.db->Query(
                     "SELECT * FROM users ORDER BY id LIMIT ?", "i", limit)
-                : this.db->query(
+                : this.db->Query(
                     "SELECT * FROM users WHERE role=? ORDER BY id LIMIT ?",
                     "si", (char*)role, limit);
 
@@ -78,7 +78,7 @@ class UsersController {
                `rows->ToDict()` turns the List<dict> into a DICT_ARRAY; the dict
                literal deep-copies it under the "data" key. */
             owned auto out = { "total": rows->Count(), "data": rows->ToDict() };
-            return resp_ok(out.json());
+            return resp_ok(out.Json());
         } catch (SqliteError e) {
             return resp_500(e.msg);
         }
@@ -87,10 +87,10 @@ class UsersController {
     /* ─ GET /api/users/{id} ────────────────────────────────────── */
     Response* Get(Request* req, int id) {
         try {
-            owned auto rows = this.db->query(
+            owned auto rows = this.db->Query(
                 "SELECT * FROM users WHERE id=?", "i", id);
             if (rows->Count() == 0) return resp_not_found(f"User {id}");
-            return resp_ok(rows->Get(0).json());
+            return resp_ok(rows->Get(0).Json());
         } catch (SqliteError e) {
             return resp_500(e.msg);
         }
@@ -106,24 +106,24 @@ class UsersController {
         try {
             /* Transaction so the duplicate-email check + INSERT are atomic.
                `owned`: auto-release (ROLLBACK) unless commit() runs. */
-            owned auto tx = this.db->begin();
+            owned auto tx = this.db->Begin();
 
-            owned auto dup = this.db->query(
+            owned auto dup = this.db->Query(
                 "SELECT id FROM users WHERE email=?", "s", (char*)req->body.email);
             if (dup->Count() > 0)
                 return resp_conflict(f"Email {(char*)req->body.email} already registered");
 
             char* role = req->body.role != 0 ? (char*)req->body.role : "viewer";
-            this.db->execute(
+            this.db->Execute(
                 "INSERT INTO users(name,email,role,active) VALUES (?,?,?,?)",
                 "sssi", (char*)req->body.name, (char*)req->body.email, role, 1);
 
-            long new_id = this.db->lastInsertRowId();
-            tx->commit();
+            long new_id = this.db->LastInsertRowId();
+            tx->Commit();
 
-            owned auto created = this.db->query(
+            owned auto created = this.db->Query(
                 "SELECT * FROM users WHERE id=?", "l", new_id);
-            return resp_created(created->Get(0).json());
+            return resp_created(created->Get(0).Json());
         } catch (SqliteError e) {
             return resp_500(e.msg);
         }
@@ -135,7 +135,7 @@ class UsersController {
             return resp_bad_request("Request body is required");
 
         try {
-            owned auto existing = this.db->query(
+            owned auto existing = this.db->Query(
                 "SELECT id FROM users WHERE id=?", "i", id);
             if (existing->Count() == 0) return resp_not_found(f"User {id}");
 
@@ -143,21 +143,21 @@ class UsersController {
             char* em = req->body.email != 0 ? (char*)req->body.email : 0;
             char* rl = req->body.role  != 0 ? (char*)req->body.role  : 0;
 
-            owned auto upd = this.db->prepare(
+            owned auto upd = this.db->Prepare(
                 "UPDATE users SET "
                 "  name  = COALESCE(?, name), "
                 "  email = COALESCE(?, email), "
                 "  role  = COALESCE(?, role)  "
                 "WHERE id = ?");
-            if (nm) upd->bind(1, nm); else upd->bindNull(1);
-            if (em) upd->bind(2, em); else upd->bindNull(2);
-            if (rl) upd->bind(3, rl); else upd->bindNull(3);
-            upd->bind(4, id);
-            upd->execute();
+            if (nm) upd->Bind(1, nm); else upd->BindNull(1);
+            if (em) upd->Bind(2, em); else upd->BindNull(2);
+            if (rl) upd->Bind(3, rl); else upd->BindNull(3);
+            upd->Bind(4, id);
+            upd->Execute();
 
-            owned auto fresh = this.db->query(
+            owned auto fresh = this.db->Query(
                 "SELECT * FROM users WHERE id=?", "i", id);
-            return resp_ok(fresh->Get(0).json());
+            return resp_ok(fresh->Get(0).Json());
         } catch (SqliteError e) {
             return resp_500(e.msg);
         }
@@ -166,7 +166,7 @@ class UsersController {
     /* ─ DELETE /api/users/{id} ───────────────────────────────────── */
     Response* Delete(Request* req, int id) {
         try {
-            int n = this.db->execute("DELETE FROM users WHERE id=?", "i", id);
+            int n = this.db->Execute("DELETE FROM users WHERE id=?", "i", id);
             if (n == 0) return resp_not_found(f"User {id}");
             return resp_no_content();
         } catch (SqliteError e) {
@@ -186,9 +186,9 @@ Response* dispatch(UsersController* ctrl, Request* req) {
         if (req->IsPost()) return ctrl->Create(req);
     }
 
-    if (req->path.starts_with(base + "/")) {
+    if (req->path.StartsWith(base + "/")) {
         String id_str = path_after(req->path, base);
-        if (id_str != NULL && !id_str.empty()) {
+        if (id_str != NULL && !id_str.Empty()) {
             int id = atoi(id_str);
             if (req->IsGet())    return ctrl->Get(req, id);
             if (req->IsPut())    return ctrl->Update(req, id);

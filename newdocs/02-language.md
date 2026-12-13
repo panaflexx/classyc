@@ -15,11 +15,15 @@ everywhere.
 
 ## Naming convention
 
-Members of classes are PascalCase (`e.Message`, `xs.Count()`,
-`t.Fields`); C-side names stay lowercase. The bundled library is not fully
-consistent yet: `String` methods (`split`, `find`, `trim`), `owns()`,
-`json()`, and `File` / `Chan` / `Sqlite` methods are lowercase
-([known issues](known-issues.md)).
+ClassyC uses **Option 1** (C#-style dot calls, C-style free functions):
+
+- **Types and everything after `.` are `PascalCase`**: classes, interfaces,
+  enums, fields, properties, and every method on classes and built-in types
+  (`e.Message`, `xs.Count()`, `xs.Owns()`, `s.Trim()`, `s.StartsWith()`,
+  `d.Length()`, `d.Type()`, `File.ReadText()`, `db.Query()`, `ch.Send()`).
+- **Free C functions and language operators stay lowercase**: `printf`,
+  `strlen`, `json()`, `nameof()`, `typeof()`, `typeinfo()`, and the
+  pseudo-operator `f.nameof()`.
 
 ## auto, for-in
 
@@ -56,12 +60,85 @@ int p = none?.Eng?.Power ?? -1;
 `??` evaluates its left side once and its right side only when needed.
 
 The receiver is evaluated once: `pick(sp)?.Eng?.Power` calls `pick` one
-time. `?.` works on a `String` too: `s?.length()` is 0 for a null String.
+time. `?.` works on a `String` too: `s?.Length()` is 0 for a null String.
 
-## bool
+## Default parameter values
 
-`bool` is built in; `true` and `false` need `#include <stdbool.h>` (without
-it: "undeclared identifier true").
+Functions, methods, constructors, static methods, and generic methods may give
+trailing parameters default values (`= expr`), evaluated at each call site when
+the argument is omitted:
+
+```c
+String url(String host = "127.0.0.1", int port = 8080, bool tls = false);
+
+url();                          // "http://127.0.0.1:8080"
+url("api.io", 443, true);       // "https://api.io:443"
+Endpoint ep;                    // runs all-defaulted constructor automatically
+Endpoint *p = new Endpoint(port = 9000);   // named arg fills earlier defaults
+```
+
+Once a parameter has a default, every following parameter must also have one.
+Exact-arity overloads are preferred over defaulted ones, and virtual calls use
+the static type's declared defaults.
+
+## bool and null
+
+`bool`, `true`, `false`, and `null` are built in (no `<stdbool.h>` or
+`<stddef.h>` needed). `true`/`false` are soft `bool` constants and `null` is a
+soft `(void *) 0` constant, so existing C code that shadows those names or
+includes `<stdbool.h>` continues to work.
+
+## Nullable value types (`T?`)
+
+Append `?` to any value type (`int?`, `double?`, `bool?`, `String?`, `Vec3f?`,
+`Point?`) to represent an optional value that is either null or holds a `T`:
+
+```c
+int? empty;                       // defaults to null (HasValue == false)
+int? z = 0;                       // non-null zero (HasValue == true, Value == 0)
+int? x = 42;                      // implicit wrap from T (or null / NULL)
+
+if (x.HasValue) printf("%d\n", x.Value); // .Value throws NullException when null
+int a = empty.GetValueOrDefault(-1);     // -1 (0-arg form returns zeroed T)
+int b = empty ?? 99;                     // 99 (RHS evaluated lazily)
+int? c = empty ?? x ?? 0;                // chains T? ?? T? ?? T
+bool eq = (x == 42 && empty == null);    // == and != against null, T, or T?
+int raw = (int) x;                       // unwrap cast (throws NullException if null)
+
+Point? pt = Point(3, 4);
+int px = pt?.X ?? -1;                    // ?. safe navigation on T?
+String s = f"{empty}, {x}, {pt}";        // "null, 42, (3, 4)"
+```
+
+`T?` works in parameters, return types, struct/class fields, and generic
+collections (`List<int?>`, `Map<String, Vec3f?>`). Lenient dict bind casts
+keep the `(T)? d` syntax (question mark after the closing parenthesis) so they
+stay unambiguous from `(T?) expr`.
+
+## Vectors (`vec<T, N>`)
+
+Fixed-length math vectors (`N` in `2..16`, arithmetic scalar `T`) are built
+into the compiler with exact packed C struct layout (`sizeof(vec<float, 3>) == 12`,
+ABI-compatible with C graphics libraries):
+
+```c
+typedef vec<float, 3> Vec3f;
+typedef vec<int, 3>   Vec3i;
+
+Vec3f a = Vec3f(1.0f, 2.0f, 3.0f);
+Vec3f b = Vec3f(4.0f, 5.0f, 6.0f);
+auto c = (a + b) * 0.5f;              // element-wise ops + scalar broadcast
+auto d = 2.0 * a - b;                 // scalar on either side
+c += Vec3f(1.0f);                     // splat + compound assignment
+c.y = 10.0f;                          // .x/.y/.z/.w and .r/.g/.b/.a lvalues
+auto xy = c.xy;                       // read-only swizzles (.xy, .rgb, .zyx)
+auto f  = (Vec3f) Vec3i(1, 2, 3);     // explicit lane-wise cast (or Vec3f(iv))
+float dp = a.Dot(b);                  // Dot, Cross (3D), Length, Normalize, Min, Max, Clamp, Lerp
+```
+
+`include/vec.h` adds standard aliases (`Vec2f`..`Vec4f`, `Vec2d`..`Vec4d`,
+`Vec2i`..`Vec4i`, `Vec4u8`), `Color`/`Colors`, and column-major `Mat4f`
+([14](14-libraries.md)).
 
 ## Enums by name, nameof, typeof
 

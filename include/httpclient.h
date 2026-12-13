@@ -995,12 +995,12 @@ class Url {
         this->secure = 0;
 
         /* Strings stored in this object must outlive the constructor's scope,
-           so each one is .detach()'d from the automatic String arena. */
+           so each one is .Detach()'d from the automatic String arena. */
         String rest;
-        int sep = (int)s.find("://");
+        int sep = (int)s.Find("://");
         if (sep >= 0) {
-            this->scheme = s.substr(0, sep).lower().detach();
-            rest = s.substr(sep + 3, (int)s.length() - sep - 3);
+            this->scheme = s.Substr(0, sep).Lower().Detach();
+            rest = s.Substr(sep + 3, (int)s.Length() - sep - 3);
         } else {
             rest = s;
         }
@@ -1011,23 +1011,23 @@ class Url {
 
         /* split host[:port] from the path */
         String hostport;
-        int slash = (int)rest.find("/");
+        int slash = (int)rest.Find("/");
         if (slash >= 0) {
-            hostport   = rest.substr(0, slash);
-            this->path = rest.substr(slash, (int)rest.length() - slash).detach();
+            hostport   = rest.Substr(0, slash);
+            this->path = rest.Substr(slash, (int)rest.Length() - slash).Detach();
         } else {
             hostport   = rest;
             this->path = "/";
         }
 
         /* optional :port */
-        int colon = (int)hostport.find(":");
+        int colon = (int)hostport.Find(":");
         if (colon >= 0) {
-            this->host = hostport.substr(0, colon).detach();
-            String ps  = hostport.substr(colon + 1, (int)hostport.length() - colon - 1);
+            this->host = hostport.Substr(0, colon).Detach();
+            String ps  = hostport.Substr(colon + 1, (int)hostport.Length() - colon - 1);
             this->port = atoi((char *)ps);
         } else {
-            this->host = hostport.detach();
+            this->host = hostport.Detach();
         }
     }
     ~Url() {}
@@ -1070,7 +1070,7 @@ class HttpResponse {
     }
 
     /* Case-insensitive header lookup; returns the value String or NULL. */
-    String header(char *name) {
+    String Header(char *name) {
         char low[256];
         int  i = 0;
         while (name[i] != 0 && i < 255) {
@@ -1085,7 +1085,7 @@ class HttpResponse {
     }
 
     /* Parse a complete, malloc'd response buffer.  Takes ownership of `buf`. */
-    void ingest(char *buf, long len) {
+    void Ingest(char *buf, long len) {
         this->raw = buf;
         if (buf == NULL || len <= 0) { this->error = "empty response"; return; }
 
@@ -1138,7 +1138,7 @@ class HttpResponse {
         }
 
         /* body: decode chunked encoding if present */
-        String te = this->header("transfer-encoding");
+        String te = this->Header("transfer-encoding");
         if (te != NULL && c2m_http__ci_contains((char *)te, "chunked")) {
             long out = 0;
             c2m_http_dechunk(body_start, body_len, &out);
@@ -1149,12 +1149,12 @@ class HttpResponse {
     }
 
     /* 1 when the request completed and the status is in the 2xx range. */
-    int ok() {
+    int Ok() {
         return this->error == NULL && this->status >= 200 && this->status < 300;
     }
 
     /* All header names as a List<String> (caller deletes the list). */
-    List<String>* headerNames() {
+    List<String>* HeaderNames() {
         List<String>* names = new List<String>();
         for (auto k in this->headers) names->Add((String)k);
         return names;
@@ -1164,7 +1164,7 @@ class HttpResponse {
        and reused on subsequent calls; it is freed by `delete` / `defer delete`
        along with the response, so callers must not delete it themselves and
        must not use it after the response is gone. */
-    dict asDict() {
+    dict AsDict() {
         if (!this->jsonParsed) {
             this->jsonCache  = json((char *)this->body);
             this->jsonParsed = 1;
@@ -1172,9 +1172,9 @@ class HttpResponse {
         return this->jsonCache;
     }
 
-    /* Body length in bytes.  For a streamed download (Http.download) the body
+    /* Body length in bytes.  For a streamed download (Http.Download) the body
        lives in the destination FILE*, so we report the bytes written there. */
-    int length() {
+    int Length() {
         if (this->downloaded > 0) return (int)this->downloaded;
         return (int)strlen((char *)this->body);
     }
@@ -1193,11 +1193,11 @@ class HttpResponse {
 };
 
 /* ══════════════════════════════════════════════════════════════════════════
-   Http — static entry points (use like File.open / File.read_text)
+   Http — static entry points (use like File.Open / File.ReadText)
    ══════════════════════════════════════════════════════════════════════════ */
 class Http {
     /* Assemble the wire request (line + headers + optional body) for a URL. */
-    static String buildRequest(char *method, Url *u, List<String>* headers, char *body) {
+    static String BuildRequest(char *method, Url *u, List<String>* headers, char *body) {
         String req = method;
         req = req + " " + u->path + " HTTP/1.1\r\n";
         req = req + "Host: " + u->host + "\r\n";
@@ -1219,19 +1219,19 @@ class Http {
 
     /* Full request.  `headers` is an optional List<String> of "Name: Value"
        lines; `body` is an optional request body.  Always returns a non-NULL
-       HttpResponse* (check ->ok() / ->error).
+       HttpResponse* (check .Ok() / .error).
 
        The underlying TCP/TLS connection is cached per (host, port, https) and
        reused on the next request to the same origin, so back-to-back fetches
        skip DNS, connect and the TLS handshake.  A cached socket the peer has
        since dropped is detected and transparently redialed. */
-    static HttpResponse* request(char *method, char *url, List<String>* headers, char *body) {
+    static HttpResponse* Request(char *method, char *url, List<String>* headers, char *body) {
         Url *u = new Url(url);
         defer delete u;
 
         HttpResponse *r = new HttpResponse();
 
-        String req = Http.buildRequest(method, u, headers, body);
+        String req = Http.BuildRequest(method, u, headers, body);
 
         long  rawlen = 0;
         char *err    = NULL;
@@ -1243,22 +1243,22 @@ class Http {
             return r;
         }
 
-        r->ingest(raw, rawlen);
+        r->Ingest(raw, rawlen);
         return r;
     }
 
     /* GET. */
-    static HttpResponse* get(String url) {
-        return Http.request("GET", url, NULL, NULL);
+    static HttpResponse* Get(String url) {
+        return Http.Request("GET", url, NULL, NULL);
     }
 
     /* GET with extra request headers. */
-    static HttpResponse* get(String url, List<String>* headers) {
-        return Http.request("GET", url, headers, NULL);
+    static HttpResponse* Get(String url, List<String>* headers) {
+        return Http.Request("GET", url, headers, NULL);
     }
 
     /* POST a body with a content type (e.g. "application/json"). */
-    static HttpResponse* post(char *url, char *contentType, char *body) {
+    static HttpResponse* Post(char *url, char *contentType, char *body) {
         List<String>* h = new List<String>();
         defer delete h;
         if (contentType != NULL) {
@@ -1266,11 +1266,11 @@ class Http {
             ct = ct + contentType;
             h->Add(ct);
         }
-        return Http.request("POST", url, h, body);
+        return Http.Request("POST", url, h, body);
     }
 
     /* PUT a body with a content type. */
-    static HttpResponse* put(char *url, char *contentType, char *body) {
+    static HttpResponse* Put(char *url, char *contentType, char *body) {
         List<String>* h = new List<String>();
         defer delete h;
         if (contentType != NULL) {
@@ -1278,27 +1278,27 @@ class Http {
             ct = ct + contentType;
             h->Add(ct);
         }
-        return Http.request("PUT", url, h, body);
+        return Http.Request("PUT", url, h, body);
     }
 
     /* DELETE. */
-    static HttpResponse* del(char *url) {
-        return Http.request("DELETE", url, NULL, NULL);
+    static HttpResponse* Delete(char *url) {
+        return Http.Request("DELETE", url, NULL, NULL);
     }
 
     /* Stream a response body straight to an open FILE* without ever buffering
        the whole thing in memory — ideal for large downloads.  The returned
        HttpResponse carries the status and headers; its `body` is empty (the
-       bytes went to `out`) and `length()` reports how many were written.
-       Keep-alive pooling applies just like request(). */
-    static HttpResponse* download(char *method, char *url, List<String>* headers,
+       bytes went to `out`) and `Length()` reports how many were written.
+       Keep-alive pooling applies just like Request(). */
+    static HttpResponse* Download(char *method, char *url, List<String>* headers,
                                   char *body, FILE *out) {
         Url *u = new Url(url);
         defer delete u;
 
         HttpResponse *r = new HttpResponse();
 
-        String req = Http.buildRequest(method, u, headers, body);
+        String req = Http.BuildRequest(method, u, headers, body);
 
         long  hlen = 0;
         long  blen = 0;
@@ -1311,14 +1311,14 @@ class Http {
             return r;
         }
 
-        r->ingest(hdr, hlen);
+        r->Ingest(hdr, hlen);
         r->downloaded = blen;
         return r;
     }
 
     /* GET a URL, streaming the body to `out`. */
-    static HttpResponse* download(char *url, FILE *out) {
-        return Http.download("GET", url, NULL, NULL, out);
+    static HttpResponse* Download(char *url, FILE *out) {
+        return Http.Download("GET", url, NULL, NULL, out);
     }
 };
 

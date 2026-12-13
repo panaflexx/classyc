@@ -38,7 +38,7 @@ int main() {
 
     auto sc = Second(1, "hello");
     printf("Second(1, \"hello\") = %s\n", sc);
-    if (!sc.equals("hello")) { printf("FAIL: Second(1,hello) expected hello got %s\n", sc); failures++; }
+    if (!sc.Equals("hello")) { printf("FAIL: Second(1,hello) expected hello got %s\n", sc); failures++; }
 
     /* Reuse: a second call with the same inferred types must hit the cache
        (no duplicate specialization). */

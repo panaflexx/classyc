@@ -111,7 +111,7 @@ class WordBag {
 /* Load a file from disk into a WordBag. */
 WordBag* load_file(String name, char* path) {
     WordBag* bag = new WordBag(name);
-    char* text = File.read_text(path);
+    char* text = File.ReadText(path);
     if (text != NULL) {
         bag->Ingest(text);
         free(text);
@@ -130,11 +130,11 @@ int main() {
     char* path2 = "/tmp/classy_words_dogs.txt";
 
     /* Create the corpus on disk (two short, overlapping documents). */
-    File.write_text(path1,
+    File.WriteText(path1,
         "The quick brown cat sat on the warm mat.\n"
         "The cat liked the warm sun and the soft mat.\n"
         "A cat is a small furry animal that many people keep as a pet.\n");
-    File.write_text(path2,
+    File.WriteText(path2,
         "The loyal brown dog ran across the park.\n"
         "The dog liked the park and the warm sun.\n"
         "A dog is a friendly furry animal that many people keep as a pet.\n");
@@ -199,8 +199,8 @@ int main() {
     delete sharedSorted; delete onlyCatsSorted; delete onlyDogsSorted;
 
     /* ── tidy up the scratch files ──────────────────────────────────────── */
-    File.remove_file(path1);
-    File.remove_file(path2);
+    File.RemoveFile(path1);
+    File.RemoveFile(path2);
 
     printf("\nDone.\n");
     return 0;

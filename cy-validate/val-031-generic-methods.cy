@@ -46,7 +46,7 @@ int main() {
     check(e.Count() == 3 && e.Get(0) == 2 && e.Get(2) == 4, "2a  inferred U=int");
 
     printf("\n-- T* → scalar / String --\n");
-    List<User*>* users = new List<User*>().owns();
+    List<User*>* users = new List<User*>().Owns();
     defer delete users;
     users->Add(new User(10, "Ada"));
     users->Add(new User(20, "Bob"));

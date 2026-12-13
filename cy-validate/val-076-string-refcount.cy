@@ -46,7 +46,7 @@ static void *reader(void *arg) {
     for (int r = 0; r < 2000; r++)
         for (int i = 0; i < shared->Count(); i++) {
             String s = shared->Get(i);
-            n += s.length();
+            n += s.Length();
         }
     return (void *) n;
 }
@@ -102,7 +102,7 @@ int main() {
     String esc;
     {
         String inner = (String)"esc-" + 7;
-        esc = inner.detach();
+        esc = inner.Detach();
     }
     check(strcmp(esc, "esc-7") == 0 && REFS(esc) == 1, "a detached String outlives its scope");
     c2m_str_drop(esc);

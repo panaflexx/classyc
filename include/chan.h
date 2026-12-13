@@ -69,34 +69,34 @@ class Chan<T> {
 
     /* Park until the value is sent.  Throws RuntimeException on send to a
        closed channel (Go panics). */
-    void send(T v) {
+    void Send(T v) {
         if (!cy_chan_send_park(this->raw, &v))
             throw new RuntimeException("send on closed channel");
     }
 
     /* Park until a value arrives; false once closed AND drained. */
-    bool recv(T *out) {
+    bool Recv(T *out) {
         return cy_chan_recv_park(this->raw, out) != 0;
     }
 
     /* Non-blocking: 1 transferred, 0 would-block, -1 closed. */
-    int try_send(T v)    { return cy_chan_try_send(this->raw, &v); }
-    int try_recv(T *out) { return cy_chan_try_recv(this->raw, out); }
+    int TrySend(T v)    { return cy_chan_try_send(this->raw, &v); }
+    int TryRecv(T *out) { return cy_chan_try_recv(this->raw, out); }
 
     /* Budgeted: 1 transferred, 0 timed out, -1 closed. */
-    int send_timeout(T v, int ms)    { return cy_chan_send_timeout(this->raw, &v, ms); }
-    int recv_timeout(T *out, int ms) { return cy_chan_recv_timeout(this->raw, out, ms); }
+    int SendTimeout(T v, int ms)    { return cy_chan_send_timeout(this->raw, &v, ms); }
+    int RecvTimeout(T *out, int ms) { return cy_chan_recv_timeout(this->raw, out, ms); }
 
     /* Close the channel; receivers drain then see false.  Throws on
        double close (Go panics). */
-    void close() {
+    void Close() {
         if (!cy_chan_close(this->raw))
             throw new RuntimeException("close of closed channel");
     }
 
-    bool closed() { return cy_chan_is_closed(this->raw) != 0; }
-    int  len()    { return cy_chan_size(this->raw); }
-    int  cap()    { return cy_chan_capacity(this->raw); }
+    bool Closed() { return cy_chan_is_closed(this->raw) != 0; }
+    int  Len()    { return cy_chan_size(this->raw); }
+    int  Cap()    { return cy_chan_capacity(this->raw); }
 };
 
 #endif /* CLASSYC_CHAN_H */

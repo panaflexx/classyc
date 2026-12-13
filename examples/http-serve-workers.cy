@@ -33,7 +33,7 @@ extern int  close(int fd);
 
 static void http_worker_loop(Chan<int> *jobs) {
     int cfd = 0;
-    while (jobs->recv(&cfd)) {
+    while (jobs->Recv(&cfd)) {
         http_handle_client(cfd);
         close(cfd);
     }
@@ -65,7 +65,7 @@ int serve_workers(int port, int nworkers) {
         if (cfd < 0) continue;
         /* Parks main if the inbox is full (workers busy); cy_yield outside a
            fiber just usleeps in multi-worker mode while the pool drains. */
-        jobs->send(cfd);
+        jobs->Send(cfd);
     }
     /* not reached */
     return 0;

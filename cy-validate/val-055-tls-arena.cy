@@ -34,8 +34,8 @@ static void *churn_worker (void *arg) {
 
   for (int i = 0; i < 200; i++) {
     String a = f"thr{id}-item-{i}";
-    String b = a.upper ();
-    assert (b.length () > 0);
+    String b = a.Upper ();
+    assert (b.Length () > 0);
     assert (c2m_str_checkpoint () >= 2);   /* live allocations on THIS thread */
   }
   assert (c2m_str_checkpoint () == 0);     /* loop-body scope release fired */
@@ -50,7 +50,7 @@ static void *handoff_worker (void *arg) {
   assert (c2m_str_checkpoint () == 0);
   assert (strcmp ((char *) h, "handoff-payload") == 0); /* data survived the crossing */
 
-  String s = String.attach (strdup ((char *) h));
+  String s = String.Attach (strdup ((char *) h));
   assert (c2m_str_checkpoint () == 1);           /* tracked HERE, not in main */
   assert (strcmp ((char *) s, "handoff-payload") == 0);
 
@@ -61,15 +61,15 @@ static void *handoff_worker (void *arg) {
 }
 
 int main (void) {
-  String keep = "main-keep".substr (0, 9); /* tracked copy in main's arena */
+  String keep = "main-keep".Substr (0, 9); /* tracked copy in main's arena */
   size_t m0 = c2m_str_checkpoint ();
   assert (m0 >= 1);
   size_t om0 = c2m_obj_checkpoint ();
 
   /* Detach the handoff payload BEFORE crossing: main's arena no longer
      releases it, so the worker can. */
-  String h = "handoff-payload".substr (0, 15); /* tracked (non-literal) */
-  h.detach ();
+  String h = "handoff-payload".Substr (0, 15); /* tracked (non-literal) */
+  h.Detach ();
   assert (c2m_str_checkpoint () == m0);
 
   pthread_t t1, t2, t3;

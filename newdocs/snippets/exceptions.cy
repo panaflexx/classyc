@@ -16,7 +16,7 @@ void withdraw(long have, long want) { if (want > have) throw new Declined(want -
 
 int parse(String s) {
     try {
-        if (s.empty()) throw new ValueException("empty");
+        if (s.Empty()) throw new ValueException("empty");
         return 1;
     } catch (ValueException e) {
         throw new LedgerError("bad input", e);       /* e becomes Inner */

@@ -52,7 +52,7 @@ class Circle {
 /* (a) builds and returns a List<Any<Shape>*>* -- handles retained inline. */
 List<Any<Shape>*>* makeShapes() {
     auto lst = new List<Any<Shape>*>();
-    lst->owns();
+    lst->Owns();
     lst->Add(any<Shape>(new Square(2.0)));
     lst->Add(any<Shape>(new Square(3.0)));
     return lst;
@@ -75,7 +75,7 @@ int main() {
        the loop -- must not be freed at the per-iteration release. */
     {
         List<Any<Shape>*>* shapes = new List<Any<Shape>*>();
-        shapes->owns();
+        shapes->Owns();
         for (int i = 1; i <= 4; i++) {
             shapes->Add(any<Shape>(new Circle((double)i)));
         }

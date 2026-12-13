@@ -33,7 +33,7 @@ sketch.
 - **Classes** with constructors, destructors, `new` / `delete`, and
   `this`.
 - **`String`** — UTF-8, `+` concatenation, methods on values *and*
-  literals (`"MiXeD".lower()`).
+  literals (`"MiXeD".Lower()`).
 - **`dict`** — JSON-shaped maps and arrays, plus `(User) d` to bind a
   dict onto a class or struct.
 - **`List<T>` / `Map<K,V>` / `Set<T>`** as stack values. Pipelines
@@ -198,7 +198,7 @@ A few things that file is quietly showing:
   free a unique resource. `List<Track>` stores `Track` by value and
   relocates elements with `memcpy`, so a destructor that `free`s would
   be a double-free. `String` fields are fine under this attribute;
-  unique heap resources belong in `List<T*>` with `.owns()`.
+  unique heap resources belong in `List<T*>` with `.Owns()`.
 - **`auto crate = List<Track>()`** is a stack shell. `~List` frees the
   buffer at the `}` of `main`. `Where` returns another stack `List`.
 - **`f"{artist} — {title}"`** is an f-string.
@@ -209,24 +209,24 @@ A few things that file is quietly showing:
 
 ## Strings
 
-`String` is a built-in UTF-8 type. `length()` counts **code points**,
-not bytes. `"héllo".length()` is 5.
+`String` is a built-in UTF-8 type. `Length()` counts **code points**,
+not bytes. `"héllo".Length()` is 5.
 
 ```c
-String s = "  Schöne Grüße  ";
-s = s.trim().upper();                    // SCHÖNE GRÜSSE
-size_t n = "hello world".find("world");  // 6, or (size_t)-1
-String path = "report.pdf".replace(".pdf", ".txt");
+String s = "  hello world  ";
+s = s.Trim().Upper();                    // HELLO WORLD
+size_t n = "hello world".Find("world");  // 6, or (size_t)-1
+String path = "report.pdf".Replace(".pdf", ".txt");
 
-List<String> *parts = "a,b,c".split(",");
-String back = parts->join("|");          // "a|b|c"
+List<String> *parts = "a,b,c".Split(",");
+String back = parts.Join("|");           // "a|b|c"
 
-printf("%s\n", (char *)"MiXeD".lower()); // mixed
+printf("%s\n", "MiXeD".Lower());         // mixed
 ```
 
-`replace(needle, repl)` is search-and-replace. `replace(pos, len, repl)`
-is positional — handy next to `find`. Also: `substr`, `starts_with`,
-`ends_with`, `contains`, `equals`, `empty`.
+`Replace(needle, repl)` is search-and-replace. `Replace(pos, len, repl)`
+is positional — handy next to `Find`. Also: `Substr`, `StartsWith`,
+`EndsWith`, `Contains`, `Equals`, `Empty`.
 
 `+` concatenates and will promote numbers and other scalars:
 `"rows: " + 128`. Heap strings are tracked and reclaimed for you; see
@@ -251,7 +251,7 @@ cfg.retries = 5;                         // new key
 
 dict d = json("{\"items\":[{\"name\":\"ada\",\"score\":42}]}");
 printf("%s\n", (char *)d.items[0].name); // ada
-int n = (int)d.items.length();           // 2  (alias: .count())
+int n = (int)d.items.Length();           // 1  (alias: .Count())
 
 for (auto i, item in d.items)
     printf("%d: %s\n", i, (char *)item.name);
@@ -415,16 +415,16 @@ Fire. The Event owns its handlers. It can't be copied or passed by value
 
 ```c
 auto library = List<Track*> ();
-library.owns ();
+library.Owns ();
 library.Add (new Track ("Kashmir", "Led Zeppelin", 508));
 // ~library deletes every Track
 
 auto epics = library.Where ((Track *t) => t.seconds > 360);
-// view — does not steal .owns(), does not free the Tracks
+// view — does not steal .Owns(), does not free the Tracks
 ```
 
 One owner per heap object. `Where` / `Copy` / `Take` never copy
-`.owns()`. `Map` has `.ownsValues()`, `.ownsKeys()`, and `.owns()`.
+`.Owns()`. `Map` has `.OwnsValues()`, `.OwnsKeys()`, and `.Owns()`.
 
 ---
 
@@ -699,15 +699,15 @@ identifiers.
 #include "chan.h"
 
 void worker (Chan<int> *ch) {
-    for (int i = 0; i < 100; i++) ch->send (i);
-    ch->close ();
+    for (int i = 0; i < 100; i++) ch.Send (i);
+    ch.Close ();
 }
 
 int main (void) {
     auto ch = new Chan<int> (16);     // new Chan<int>() is rendezvous
     go worker (ch);
     int sum = 0, v = 0;
-    while (ch->recv (&v)) sum += v;   // false after close+drain
+    while (ch.Recv (&v)) sum += v;    // false after close+drain
     add_scheduler (1);                // run the scheduler on this thread
     delete ch;
     return sum == 4950 ? 0 : 1;
@@ -733,10 +733,10 @@ More: [`DOC/FIBERS.md`](DOC/FIBERS.md), [`DOC/TLS-IMPLEMENTATION.md`](DOC/TLS-IM
 ```c
 #include "httpclient.h"
 
-auto resp = Http.get ("https://pokeapi.co/api/v2/pokemon/ditto");
+auto resp = Http.Get ("https://pokeapi.co/api/v2/pokemon/ditto");
 defer delete resp;
-if (resp->ok ()) {
-    dict d = resp->asDict ();
+if (resp.Ok ()) {
+    dict d = resp.AsDict ();
     printf ("#%d %s\n", (int)d.id, (char *)d.name);
 }
 ```
@@ -744,8 +744,8 @@ if (resp->ok ()) {
 OpenSSL is loaded on demand; you do not link it. Full tour:
 `examples/classy-fetch.cy`.
 
-`include/sqlite.h` is a small wrapper: `Sqlite.open`, bound
-`execute` / `query` → `List<dict>*`, `(User) row` binding,
+`include/sqlite.h` is a small wrapper: `Sqlite.Open`, bound
+`Execute` / `Query` → `List<dict>*`, `(User) row` binding,
 transactions. Needs `-l sqlite3`. See `examples/classy-restful.cy`
 and `examples/classy-querybuilder.cy`.
 

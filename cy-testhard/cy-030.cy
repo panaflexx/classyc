@@ -3,8 +3,8 @@
 
 int main() {
     String s = "  Hello World  ";
-    printf("trimmed: '%s'\n", s.trim());
-    printf("upper: '%s'\n", s.upper());
-    printf("length: %zu\n", s.length());
+    printf("trimmed: '%s'\n", s.Trim());
+    printf("upper: '%s'\n", s.Upper());
+    printf("length: %zu\n", s.Length());
     return 0;
 }

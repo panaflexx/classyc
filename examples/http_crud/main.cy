@@ -103,15 +103,15 @@ int main(int argc, char** argv) {
        bind each argv[i] as a String and use .equals / .starts_with. */
     for (int i = 1; i < argc; i++) {
         String s = argv[i];
-        if (s.equals("--")) continue;   /* classyc -eg -- separator */
-        if (s.equals("test")    || s.equals("--test"))    test = 1;
-        else if (s.equals("fibers")  || s.equals("--fibers"))  fibers = 1;
-        else if (s.equals("workers") || s.equals("--workers")) workers = 1;
-        else if (s.starts_with("--port="))
-            port = atoi((char*) s.substr(7, 16));
-        else if (s.starts_with("--workers=")) {
+        if (s.Equals("--")) continue;   /* classyc -eg -- separator */
+        if (s.Equals("test")    || s.Equals("--test"))    test = 1;
+        else if (s.Equals("fibers")  || s.Equals("--fibers"))  fibers = 1;
+        else if (s.Equals("workers") || s.Equals("--workers")) workers = 1;
+        else if (s.StartsWith("--port="))
+            port = atoi((char*) s.Substr(7, 16));
+        else if (s.StartsWith("--workers=")) {
             workers = 1;
-            nworkers = atoi((char*) s.substr(10, 8));
+            nworkers = atoi((char*) s.Substr(10, 8));
             if (nworkers < 1) nworkers = 1;
         }
     }

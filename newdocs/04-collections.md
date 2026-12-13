@@ -17,17 +17,17 @@ A collection value is **move-only**: `auto ys = xs;` is an error; use
 `List<Shape*>` works directly; the `typedef Shape *ShapeP;` in older
 examples isn't needed.
 
-## Elements that are pointers: owns()
+## Elements that are pointers: Owns()
 
 A collection of pointers doesn't free what they point to unless you say so:
 
 ```c
-ptrs.owns();          // List / Set: delete the elements with the collection
-map.ownsKeys();  map.ownsValues();  map.owns();   // Map: keys, values, both
+ptrs.Owns();          // List / Set: delete the elements with the collection
+map.OwnsKeys();  map.OwnsValues();  map.Owns();   // Map: keys, values, both
 ```
 
 The ownership analyzer warns about a pointer collection that never calls
-`owns()` ("its pointer elements will never be freed"), also when you delete
+`Owns()` ("its pointer elements will never be freed"), also when you delete
 the elements yourself.
 
 Strings and class values in a collection are always owned by it: storing
@@ -63,7 +63,7 @@ LastOr Find FindOr FindIndex IndexOf LastIndexOf Contains Count IsEmpty
 Where Filter Map Select<U> SelectString CountWhere Any All ForEach
 Take Skip Slice Range Repeat Concat Plus Distinct Reverse Sort GroupBy
 Copy CopyTo ToArray ToList ToDict ToDictBy ToJson ToJsonArray FromJson
-View Capacity EnsureCapacity TrimExcess`, plus `join(sep)` on
+View Capacity EnsureCapacity TrimExcess`, plus `Join(sep)` on
 `List<String>`.
 
 ### Indexing

@@ -89,7 +89,7 @@ class Ship {
     String ToString() {
         Sector s = sector;
         Alert a = Level();
-        String sec = ((String)s.nameof()).upper();
+        String sec = ((String)s.nameof()).Upper();
         String rng = RangeLabel();
         return f"#{id} {callsign} [{sec}] heat={heat} alert={a.nameof()} range={rng}";
     }
@@ -119,7 +119,7 @@ class Signal {
     int IsLoud() { return strength >= 70; }
     String ToString() {
         Sector s = (Sector)sector;
-        String sec = ((String)s.nameof()).upper();
+        String sec = ((String)s.nameof()).Upper();
         return f"ch{channel} str={strength} [{sec}]";
     }
 };
@@ -212,13 +212,13 @@ main() {
 
     String sample = hot_names.First();
     printf("  String: equals(AURORA)=%s  starts_with(AU)=%s  contains(ORA)=%s\n",
-           sample.equals("AURORA") ? "true" : "false",
-           sample.starts_with("AU") ? "true" : "false",
-           sample.contains("ORA") ? "true" : "false");
+           sample.Equals("AURORA") ? "true" : "false",
+           sample.StartsWith("AU") ? "true" : "false",
+           sample.Contains("ORA") ? "true" : "false");
 
     String tag = "VEIL-RUN";
-    auto bits = tag.split("-");     /* String.split still heap List* */
-    printf("  split/join: %s → %s\n", tag, bits.join("/"));
+    auto bits = tag.Split("-");     /* String.split still heap List* */
+    printf("  split/join: %s → %s\n", tag, bits.Join("/"));
 
     auto heats = roster.Select((Ship s) => s.heat);
     heats.Sort(ByIntAsc);
@@ -283,7 +283,7 @@ main() {
         group.Sort((Ship a, Ship b) => b.heat - a.heat);
         Ship leader = group.First();
         printf("\n  ▸ %s sector (%d)  leader=%s\n",
-               ((String)sec.nameof()).upper(), group.Count(),
+               ((String)sec.nameof()).Upper(), group.Count(),
                leader.callsign);
         group.ForEach(print_banner);
     }
@@ -336,7 +336,7 @@ main() {
         (void)k;
         return v * 2;
     });
-    printf("  SelectValues(*2):\n    %s\n", doubled.to_string());
+    printf("  SelectValues(*2):\n    %s\n", doubled.ToString());
 
     auto coded = board.SelectKeys<int>((String k, int v) => {
         (void)v;
@@ -428,7 +428,7 @@ main() {
         },
 		"doom": [1,3,5,7,13,17,21,27]
     };
-    printf("  payload: %s\n", uplink.json());
+    printf("  payload: %s\n", uplink.Json());
     printf("  feed:    %s\n",
            f"{cfg.board_name} · {fleet.Count()} ships · {hot.Count()} hot · scout {scout}");
     printf("  nameof: %s · %s.nameof()=%s · Max sample=%d\n",

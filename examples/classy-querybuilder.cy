@@ -32,22 +32,22 @@ class Product {
 int main() {
     printf("=== QueryBuilder<T> (library) ===\n\n");
 
-    Sqlite* db = Sqlite.open(":memory:");
+    Sqlite* db = Sqlite.Open(":memory:");
     if (!db) { printf("open failed\n"); return 1; }
     defer delete db;
 
-    db->execute("CREATE TABLE Users (id INTEGER PRIMARY KEY, name TEXT, age INT, active INT)");
-    db->execute("CREATE TABLE Products (id INTEGER PRIMARY KEY, name TEXT, price REAL)");
+    db->Execute("CREATE TABLE Users (id INTEGER PRIMARY KEY, name TEXT, age INT, active INT)");
+    db->Execute("CREATE TABLE Products (id INTEGER PRIMARY KEY, name TEXT, price REAL)");
 
-    db->execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Alice", 25, 1);
-    db->execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Bob", 17, 1);
-    db->execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Charlie", 30, 0);
-    db->execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Diana", 22, 1);
-    db->execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Eve", 16, 0);
+    db->Execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Alice", 25, 1);
+    db->Execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Bob", 17, 1);
+    db->Execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Charlie", 30, 0);
+    db->Execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Diana", 22, 1);
+    db->Execute("INSERT INTO Users (name, age, active) VALUES (?,?,?)", "sii", "Eve", 16, 0);
 
-    db->execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Apple", 1.50);
-    db->execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Banana", 0.75);
-    db->execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Cherry", 3.00);
+    db->Execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Apple", 1.50);
+    db->Execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Banana", 0.75);
+    db->Execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Cherry", 3.00);
 
     printf("Adults (age > 18) ordered by name:\n");
     owned auto adults = new QueryBuilder<User>(db, "Users")

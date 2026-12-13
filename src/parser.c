@@ -2526,6 +2526,12 @@ static node_t synthesize_any_class (c2m_ctx_t c2m_ctx, const char *iface_name, p
 static node_t parse_any_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
 static node_t parse_ref_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
 static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_p);
+static int vec_type_start_p (c2m_ctx_t c2m_ctx, const char *name);
+static node_t synthesize_vec_class (c2m_ctx_t c2m_ctx, const char *elem_cstr,
+                                    const char *key, int len, pos_t pos);
+static node_t parse_vec_instantiation (c2m_ctx_t c2m_ctx, pos_t pos);
+static node_t synthesize_nullable_class (c2m_ctx_t c2m_ctx, const char *elem_cstr,
+                                         const char *key, int is_prim, pos_t pos);
 static int func_type_start_p (c2m_ctx_t c2m_ctx, const char *name);
 static int ref_view_start_p (c2m_ctx_t c2m_ctx);
 static int any_close_angle_p (c2m_ctx_t c2m_ctx);
@@ -2545,6 +2551,42 @@ static const char *pretty_generic_type_name (c2m_ctx_t c2m_ctx, const char *s) {
   const char *p, *us;
   size_t blen;
 
+  if (s != NULL && strncmp (s, "__Nullable_", 11) == 0) {
+    const char *rest = s + 11;
+    const char *disp = rest;
+    char out[256];
+    if (strcmp (rest, "uchar") == 0) disp = "unsigned char";
+    else if (strcmp (rest, "schar") == 0) disp = "signed char";
+    else if (strcmp (rest, "ushort") == 0) disp = "unsigned short";
+    else if (strcmp (rest, "uint") == 0) disp = "unsigned int";
+    else if (strcmp (rest, "ulong") == 0) disp = "unsigned long";
+    else if (strcmp (rest, "llong") == 0) disp = "long long";
+    else if (strcmp (rest, "ullong") == 0) disp = "unsigned long long";
+    else if (strncmp (rest, "__", 2) == 0) disp = pretty_generic_type_name (c2m_ctx, rest);
+    snprintf (out, sizeof (out), "%s?", disp);
+    return uniq_cstr (c2m_ctx, out).s;
+  }
+  if (s != NULL && strncmp (s, "__Vec_", 6) == 0) {
+    /* vec<T, N> */
+    const char *rest = s + 6;
+    const char *last_us = strrchr (rest, '_');
+    if (last_us != NULL && last_us > rest) {
+      char key[64], out[128];
+      size_t klen = (size_t) (last_us - rest);
+      if (klen < sizeof (key)) {
+        const char *disp = key;
+        memcpy (key, rest, klen);
+        key[klen] = '\0';
+        if (strcmp (key, "uchar") == 0) disp = "unsigned char";
+        else if (strcmp (key, "schar") == 0) disp = "signed char";
+        else if (strcmp (key, "ushort") == 0) disp = "unsigned short";
+        else if (strcmp (key, "uint") == 0) disp = "unsigned int";
+        else if (strcmp (key, "ulong") == 0) disp = "unsigned long";
+        snprintf (out, sizeof (out), "vec<%s, %s>", disp, last_us + 1);
+        return uniq_cstr (c2m_ctx, out).s;
+      }
+    }
+  }
   if (s != NULL && (strncmp (s, "__Func_", 7) == 0 || strncmp (s, "__Event_", 8) == 0)) {
     /* Func<R(A...)> / Event<void(A...)> (OOP 4) */
     char dec[512], out[600];
@@ -3597,6 +3639,8 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
       base = parse_ref_instantiation (c2m_ctx, POS (r));
     } else if (func_type_start_p (c2m_ctx, r->u.s.s)) {
       base = parse_func_instantiation (c2m_ctx, POS (r), strcmp (r->u.s.s, "Event") == 0);
+    } else if (vec_type_start_p (c2m_ctx, r->u.s.s)) {
+      base = parse_vec_instantiation (c2m_ctx, POS (r));
     } else if (C (T_CMP) && curr_token->node_code == N_LT && is_generic_class_p(c2m_ctx, r->u.s.s)) {
       base = parse_generic_instantiation(c2m_ctx, r->u.s.s, POS(r));
     } else {
@@ -3604,6 +3648,27 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
     }
   }
   if (base == NULL) return NULL;
+  if (MP ('?', pos)) {
+    const char *ncstr = NULL, *nkey = NULL;
+    int is_prim = TRUE;
+    switch (base->code) {
+    case N_INT:      ncstr = "int";          nkey = "int";    break;
+    case N_DOUBLE:   ncstr = "double";       nkey = "double"; break;
+    case N_FLOAT:    ncstr = "float";        nkey = "float";  break;
+    case N_CHAR:     ncstr = "char";         nkey = "char";   break;
+    case N_LONG:     ncstr = "long";         nkey = "long";   break;
+    case N_SHORT:    ncstr = "short";        nkey = "short";  break;
+    case N_UNSIGNED: ncstr = "unsigned int"; nkey = "uint";   break;
+    case N_BOOL:     ncstr = "bool";         nkey = "bool";   break;
+    case N_STRING:   ncstr = "String";       nkey = "String"; break;
+    case N_ID:       ncstr = base->u.s.s;    nkey = base->u.s.s; is_prim = FALSE; break;
+    default:         break;
+    }
+    if (ncstr != NULL)
+      base = synthesize_nullable_class (c2m_ctx, ncstr, nkey, is_prim, pos);
+    else
+      error (c2m_ctx, pos, "cannot make nullable type from this type argument");
+  }
   while (MP ('*', pos)) {
     base = new_pos_node1 (c2m_ctx, N_POINTER, pos, base);
   }
@@ -4715,6 +4780,22 @@ D (primary_expr) {
      class), then run post_expr_part so '.method()' / '(args)' compose.
      Rewinds on mismatch so `Name` stays a plain identifier. */
   if (C (T_ID) && curr_token->repr != NULL
+      && strcmp (curr_token->repr, "vec") == 0
+      && !is_generic_class_p (c2m_ctx, "vec")) {
+    size_t v_mark = record_start (c2m_ctx);
+    pos_t v_pos = curr_token->pos;
+    node_t v_id;
+    MN (T_ID, v_id);
+    if (C (T_CMP) && curr_token->node_code == N_LT) {
+      record_stop (c2m_ctx, v_mark, FALSE);
+      r = parse_vec_instantiation (c2m_ctx, v_pos);
+      PA (post_expr_part, r);
+      return r;
+    }
+    record_stop (c2m_ctx, v_mark, TRUE);
+  }
+
+  if (C (T_ID) && curr_token->repr != NULL
       && is_generic_class_p (c2m_ctx, curr_token->repr)) {
     size_t g_mark = record_start (c2m_ctx);
     pos_t g_pos = curr_token->pos;
@@ -4797,6 +4878,7 @@ static node_t parse_copy_expr (c2m_ctx_t c2m_ctx, node_t n) {
     return copy_node (c2m_ctx, n);
   r = new_node (c2m_ctx, n->code);
   set_node_pos (c2m_ctx, r, POS (n));
+  if ((uintptr_t) n->attr <= 4) r->attr = n->attr;
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
     op_append (c2m_ctx, r, parse_copy_expr (c2m_ctx, c));
   return r;
@@ -4809,6 +4891,86 @@ static int safe_nav_tmp_count;
 static int safe_nav_simple_recv_p (node_t n) {
   while (n != NULL && (n->code == N_FIELD || n->code == N_DEREF_FIELD)) n = NL_HEAD (n->u.ops);
   return n != NULL && n->code == N_ID;
+}
+
+/* Speculatively parse a `{ .Name = expr, ... }` object-initializer block
+   (C11/C++23 designated style, matching C11 struct initializers).
+   When HINT_MISSING_DOT is true (used after `T(args)` and bare `T` where a
+   braced `{ id = expr }` can only be a forgotten-dot object initializer),
+   `id = expr` emits a direct diagnostic and recovers so enclosing `TRY`
+   declarations don't backtrack to blame `auto` or the variable name. */
+static node_t try_parse_object_init_list (c2m_ctx_t c2m_ctx, int no_err_p,
+                                          int allow_empty, int hint_missing_dot) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  size_t mark;
+  node_t inits, fnm, r;
+  pos_t fpos;
+  int committed = FALSE;
+
+  if (!C ('{')) return NULL;
+  mark = record_start (c2m_ctx);
+  M ('{');
+  if (C ('}')) {
+    if (!allow_empty) {
+      record_stop (c2m_ctx, mark, TRUE);
+      return NULL;
+    }
+    M ('}');
+    record_stop (c2m_ctx, mark, FALSE);
+    return new_node (c2m_ctx, N_LIST);
+  }
+  inits = new_node (c2m_ctx, N_LIST);
+  for (;;) {
+    int has_dot = M ('.');
+    if (!has_dot) {
+      if (hint_missing_dot || committed) {
+        size_t id_mark = record_start (c2m_ctx);
+        fpos = curr_token->pos;
+        if (MN (T_ID, fnm) && M ('=')) {
+          record_stop (c2m_ctx, id_mark, FALSE);
+          if (!committed) {
+            record_stop (c2m_ctx, mark, FALSE);
+            committed = TRUE;
+          }
+          error (c2m_ctx, fpos,
+                 "object initializer member '%s' requires a leading '.' (write '.%s = ...')",
+                 fnm->u.s.s, fnm->u.s.s);
+          P (assign_expr);
+          op_append (c2m_ctx, inits, new_pos_node2 (c2m_ctx, N_FIELD_ID, fpos, fnm, r));
+          if (!M (',')) break;
+          if (C ('}')) break;
+          continue;
+        }
+        record_stop (c2m_ctx, id_mark, TRUE);
+      }
+      if (!committed) {
+        record_stop (c2m_ctx, mark, TRUE);
+        return NULL;
+      }
+      PT ('.');
+      return err_node;
+    }
+    fpos = curr_token->pos;
+    if (!MN (T_ID, fnm) || !M ('=')) {
+      if (!committed) {
+        record_stop (c2m_ctx, mark, TRUE);
+        return NULL;
+      }
+      if (fnm == NULL) PTFAIL (T_ID);
+      PT ('=');
+      return err_node;
+    }
+    if (!committed) {
+      record_stop (c2m_ctx, mark, FALSE);
+      committed = TRUE;
+    }
+    P (assign_expr);
+    op_append (c2m_ctx, inits, new_pos_node2 (c2m_ctx, N_FIELD_ID, fpos, fnm, r));
+    if (!M (',')) break;
+    if (C ('}')) break; /* allow trailing comma */
+  }
+  PT ('}');
+  return inits;
 }
 
 DA (post_expr_part) {
@@ -4929,10 +5091,20 @@ DA (post_expr_part) {
       op = r;
       P (expr);
       PT (']');
+    } else if (C ('{') && r != NULL && r->code == N_ID && r->u.s.s != NULL
+               && (file_class_name_p (c2m_ctx, r->u.s.s)
+                   || strncmp (r->u.s.s, "__generic_", 10) == 0)) {
+      /* Value-type object initializer without parens: `Point { .X = 3, .Y = 4 }` */
+      pos_t ipos = curr_token->pos;
+      node_t inits = try_parse_object_init_list (c2m_ctx, no_err_p, TRUE, TRUE);
+      if (inits == err_node) return err_node;
+      if (inits == NULL) break;
+      r = new_pos_node3 (c2m_ctx, N_CALL, ipos, r, new_node (c2m_ctx, N_LIST), inits);
+      continue;
     } else if (!MP ('(', pos)) {
       break;
     } else {
-      // Regular function call
+      // Regular function call (or value constructor call `T(args) { .X = 1 }`)
       op = r;
       r = NULL;
       code = N_CALL;
@@ -4946,6 +5118,14 @@ DA (post_expr_part) {
       }
       r = list;
       PT (')');
+      n = new_pos_node2 (c2m_ctx, code, pos, op, r);
+      if (C ('{') && op != NULL && op->code == N_ID) {
+        node_t inits = try_parse_object_init_list (c2m_ctx, no_err_p, TRUE, TRUE);
+        if (inits == err_node) return err_node;
+        if (inits != NULL) op_append (c2m_ctx, n, inits);
+      }
+      r = n;
+      continue;
     }
     n = new_pos_node1 (c2m_ctx, code, pos, op);
     if (r != NULL) op_append (c2m_ctx, n, r);
@@ -5102,13 +5282,8 @@ D (unary_expr) {
         }
       }
       PT (')');
-      /* Optional object-initializer block (C/C++23-style designated fields):
-           new T(args) { .field = value, .field = value }
-         Each `.name = expr` runs as a post-construction field assignment on
-         the freshly-allocated object.  Stored as the optional third N_NEW
-         child: an N_LIST of N_FIELD_ID(name, value) nodes (the same shape as
-         named constructor arguments).  Distinguished from the collection
-         brace-init `new T{e1, e2}` by the leading `.` designators. */
+      /* Optional object-initializer block (C11/C++23 designated style):
+           new T(args) { .field = value, .prop = value } */
       if (C ('{')) {
         node_t inits = new_node (c2m_ctx, N_LIST);
         M ('{');
@@ -5116,9 +5291,16 @@ D (unary_expr) {
           for (;;) {
             node_t fnm;
             pos_t fpos;
-            PT ('.');
+            int has_dot = M ('.');
             fpos = curr_token->pos;
-            if (!MN (T_ID, fnm)) PTFAIL (T_ID);
+            if (!MN (T_ID, fnm)) {
+              if (!has_dot) PT ('.');
+              PTFAIL (T_ID);
+            }
+            if (!has_dot)
+              error (c2m_ctx, fpos,
+                     "object initializer member '%s' requires a leading '.' (write '.%s = ...')",
+                     fnm->u.s.s, fnm->u.s.s);
             PT ('=');
             P (assign_expr);
             op_append (c2m_ctx, inits,
@@ -5136,24 +5318,26 @@ D (unary_expr) {
       return r;
       } /* end if C('(') */
       else if (C ('{')) {
-        /* Brace-init:  new T{e1, e2, ...}  — sugar for the zero-arg constructor
-           followed by one obj->Add(e) call per element (duck-typed protocol:
-           any class with an Add method taking one argument supports it).
-           children: type_id(0), ctor arg_list(1, empty), init_list(2). */
+        /* Either object initializer `new T { .X = 1, .Y = 2 }` (when entries
+           start with `.Name = expr`) or collection brace-init `new T{e1, e2}`. */
         node_t args, inits;
         record_stop (c2m_ctx, mark, FALSE); /* commit: this is a new-expression */
-        M ('{');
-        args = new_node (c2m_ctx, N_LIST); /* empty ctor argument list */
-        inits = new_node (c2m_ctx, N_LIST);
-        if (!C ('}')) {
-          for (;;) {
-            P (assign_expr);
-            op_append (c2m_ctx, inits, r);
-            if (!M (',')) break;
-            if (C ('}')) break; /* allow trailing comma */
+        args = new_node (c2m_ctx, N_LIST);  /* empty ctor argument list */
+        inits = try_parse_object_init_list (c2m_ctx, no_err_p, FALSE, FALSE);
+        if (inits == err_node) return err_node;
+        if (inits == NULL) {
+          M ('{');
+          inits = new_node (c2m_ctx, N_LIST);
+          if (!C ('}')) {
+            for (;;) {
+              P (assign_expr);
+              op_append (c2m_ctx, inits, r);
+              if (!M (',')) break;
+              if (C ('}')) break; /* allow trailing comma */
+            }
           }
+          PT ('}');
         }
-        PT ('}');
         r = new_pos_node3 (c2m_ctx, N_NEW, npos, tid, args, inits);
         PA (post_expr_part, r); /* allow chaining: new Foo{..}->method(..) */
         return r;
@@ -5943,6 +6127,82 @@ D (c23_attr_spec) {
   return list;
 }
 
+static void maybe_parse_nullable_suffix (c2m_ctx_t c2m_ctx, node_t list, node_t prev_type_spec) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (prev_type_spec == NULL || !C ('?')
+      || prev_type_spec->code == N_CLASS || prev_type_spec->code == N_STRUCT
+      || prev_type_spec->code == N_UNION || prev_type_spec->code == N_ENUM
+      || prev_type_spec->code == N_VOID)
+    return;
+  pos_t qpos;
+  int n_unsigned = 0, n_signed = 0, n_long = 0, n_short = 0;
+  int has_int = 0, has_char = 0, has_float = 0, has_double = 0, has_bool = 0, has_str = 0;
+  const char *id_name = NULL;
+  const char *ncstr = NULL, *nkey = NULL;
+  int is_prim = TRUE;
+  MP ('?', qpos);
+  for (node_t sp = NL_HEAD (list->u.ops); sp != NULL; sp = NL_NEXT (sp)) {
+    switch (sp->code) {
+    case N_UNSIGNED: n_unsigned++; break;
+    case N_SIGNED:   n_signed++;   break;
+    case N_LONG:     n_long++;     break;
+    case N_SHORT:    n_short++;    break;
+    case N_INT:      has_int = 1;  break;
+    case N_CHAR:     has_char = 1; break;
+    case N_FLOAT:    has_float = 1; break;
+    case N_DOUBLE:   has_double = 1; break;
+    case N_BOOL:     has_bool = 1; break;
+    case N_STRING:   has_str = 1;  break;
+    case N_ID:       id_name = sp->u.s.s; break;
+    default: break;
+    }
+  }
+  if (id_name != NULL) {
+    ncstr = id_name; nkey = id_name; is_prim = FALSE;
+  } else if (has_str) {
+    ncstr = "String"; nkey = "String";
+  } else if (has_bool) {
+    ncstr = "bool"; nkey = "bool";
+  } else if (has_float) {
+    ncstr = "float"; nkey = "float";
+  } else if (has_double) {
+    ncstr = "double"; nkey = "double";
+  } else if (has_char) {
+    if (n_unsigned) { ncstr = "unsigned char"; nkey = "uchar"; }
+    else if (n_signed) { ncstr = "signed char"; nkey = "schar"; }
+    else { ncstr = "char"; nkey = "char"; }
+  } else if (n_short) {
+    if (n_unsigned) { ncstr = "unsigned short"; nkey = "ushort"; }
+    else { ncstr = "short"; nkey = "short"; }
+  } else if (n_long >= 2) {
+    if (n_unsigned) { ncstr = "unsigned long long"; nkey = "ullong"; }
+    else { ncstr = "long long"; nkey = "llong"; }
+  } else if (n_long == 1) {
+    if (n_unsigned) { ncstr = "unsigned long"; nkey = "ulong"; }
+    else { ncstr = "long"; nkey = "long"; }
+  } else if (has_int || n_unsigned || n_signed) {
+    if (n_unsigned) { ncstr = "unsigned int"; nkey = "uint"; }
+    else { ncstr = "int"; nkey = "int"; }
+  }
+  if (ncstr != NULL) {
+    for (node_t sp = NL_HEAD (list->u.ops); sp != NULL;) {
+      node_t nxt = NL_NEXT (sp);
+      switch (sp->code) {
+      case N_UNSIGNED: case N_SIGNED: case N_LONG: case N_SHORT:
+      case N_INT: case N_CHAR: case N_FLOAT: case N_DOUBLE:
+      case N_BOOL: case N_STRING: case N_ID:
+        NL_REMOVE (list->u.ops, sp);
+        break;
+      default: break;
+      }
+      sp = nxt;
+    }
+    op_append (c2m_ctx, list, synthesize_nullable_class (c2m_ctx, ncstr, nkey, is_prim, qpos));
+  } else {
+    error (c2m_ctx, qpos, "unsupported nullable base type");
+  }
+}
+
 DA (declaration_specs) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t list, r, prev_type_spec = NULL;
@@ -5986,6 +6246,7 @@ DA (declaration_specs) {
     r = new_pos_node (c2m_ctx, N_INT, pos);
     op_append (c2m_ctx, list, r);
   }
+  maybe_parse_nullable_suffix (c2m_ctx, list, prev_type_spec);
   /* `auto x = init;` with no type spec: leave the type unspecified so the
      semantic phase can infer it from the initializer. */
   return list;
@@ -7656,6 +7917,10 @@ DA (type_spec) {
         record_stop (c2m_ctx, any_mark, FALSE); /* commit: Func<R(A...)> */
         return parse_func_instantiation (c2m_ctx, POS (any_id), strcmp (any_id->u.s.s, "Event") == 0);
       }
+      if (any_id != NULL && any_id != err_node && vec_type_start_p (c2m_ctx, any_id->u.s.s)) {
+        record_stop (c2m_ctx, any_mark, FALSE); /* commit: vec<T, N> */
+        return parse_vec_instantiation (c2m_ctx, POS (any_id));
+      }
       record_stop (c2m_ctx, any_mark, TRUE); /* not Any<...>/Ref<...>: rewind */
     }
     P (typedef_name);
@@ -7764,6 +8029,7 @@ D (spec_qual_list) {
     }
     op_append (c2m_ctx, list, op);
   }
+  maybe_parse_nullable_suffix (c2m_ctx, list, arg);
   return list;
 }
 
@@ -8009,7 +8275,7 @@ D (param_type_abstract_declarator) {
   node_t r = err_node;
 
   P (abstract_declarator);
-  if (C (',') || C (')')) return r;
+  if (C (',') || C (')') || C ('=')) return r;
   return err_node;
 }
 
@@ -8024,21 +8290,40 @@ D (param_type_list) {
   for (;;) { /* parameter-list, parameter-declaration */
     PA (declaration_specs, NULL);
     op1 = r;
-    if (C (',') || C (')')) {
+    if (C (',') || C (')') || C ('=')) {
       r = new_node2 (c2m_ctx, N_TYPE, op1,
                      new_node2 (c2m_ctx, N_DECL, new_node (c2m_ctx, N_IGNORE),
                                 new_node (c2m_ctx, N_LIST)));
+      if (M ('=')) {
+        node_t pnode = r;
+        P (assign_expr);
+        op_append (c2m_ctx, pnode, r);
+        r = pnode;
+      }
     } else if ((op2 = TRY (param_type_abstract_declarator)) != err_node) {
       /* Try param_type_abstract_declarator first for possible func
          type case ("<res_type> (<typedef_name>)") which can conflict with declarator ("<res_type>
          (<new decl identifier>)")  */
       r = new_node2 (c2m_ctx, N_TYPE, op1, op2);
+      if (M ('=')) {
+        node_t pnode = r;
+        P (assign_expr);
+        op_append (c2m_ctx, pnode, r);
+        r = pnode;
+      }
     } else {
+      node_t def_val = new_node (c2m_ctx, N_IGNORE);
       P (declarator);
       attrs = try_attr_spec (c2m_ctx, curr_token->pos, NULL);
       if (attrs == err_node) attrs = new_node (c2m_ctx, N_IGNORE);
+      if (M ('=')) {
+        node_t decl_r = r;
+        P (assign_expr);
+        def_val = r;
+        r = decl_r;
+      }
       r = new_pos_node5 (c2m_ctx, N_SPEC_DECL, POS (op2), op1, r, attrs,
-                         new_node (c2m_ctx, N_IGNORE), new_node (c2m_ctx, N_IGNORE));
+                         new_node (c2m_ctx, N_IGNORE), def_val);
     }
     op_append (c2m_ctx, list, r);
     comma_p = FALSE;
@@ -10022,6 +10307,382 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_
     it = nxt;
   }
   return build_id (c2m_ctx, event_p ? ename : cname, pos);
+}
+
+/* ── vec<T, N>: built-in fixed-length math vector types ───────────────────
+   `vec<float, 3>` synthesizes a plain C-layout value class `__Vec_float_3`
+   with `float _v[3];`, constructors (default, splat, component, and sub-vector
+   for N=3,4), and math methods (Dot, LengthSq, Length, Normalize, Cross, Min,
+   Max, Clamp, Lerp, Sum, Count, Zero, One).  check.c and gen.c add element-wise
+   operators (+ - * / += -= *= /= unary -/+ == !=), scalar broadcast, (vec<U,N>)
+   lane casts, .x/.y/.z/.w / .r/.g/.b/.a lvalues, read-only swizzles, and [i]. */
+
+static int vec_type_start_p (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  return strcmp (name, "vec") == 0 && C (T_CMP) && curr_token->node_code == N_LT
+         && !is_generic_class_p (c2m_ctx, "vec");
+}
+
+static node_t synthesize_vec_class (c2m_ctx_t c2m_ctx, const char *elem_cstr,
+                                    const char *key, int len, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
+  char cname_buf[128];
+  const char *cname;
+  int done = FALSE, have_sqrt = FALSE;
+  int is_fp = (strcmp (key, "float") == 0 || strcmp (key, "double") == 0);
+  VARR (char) *sb;
+  size_t tstart, saved_idx;
+  token_t saved_tok;
+  node_t saved_scope, saved_class, cls;
+
+  snprintf (cname_buf, sizeof (cname_buf), "__Vec_%s_%d", key, len);
+  cname = uniq_cstr (c2m_ctx, cname_buf).s;
+
+  for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++) {
+    const char *sn = VARR_GET (generic_spec_t, generic_specs, i).spec_name;
+    if (strcmp (sn, cname) == 0) done = TRUE;
+    if (strcmp (sn, "__vec_sqrt_decl") == 0) have_sqrt = TRUE;
+  }
+  if (done) return build_id (c2m_ctx, cname, pos);
+
+  /* Ensure smaller sub-vector classes exist for N=3,4 so sub-vector ctors
+     like Vec3f(xy, z) and Vec4f(xyz, w) and swizzles like v.xy work out of
+     the box without requiring separate declarations. */
+  if (len == 3) synthesize_vec_class (c2m_ctx, elem_cstr, key, 2, pos);
+  else if (len == 4) {
+    synthesize_vec_class (c2m_ctx, elem_cstr, key, 2, pos);
+    synthesize_vec_class (c2m_ctx, elem_cstr, key, 3, pos);
+  }
+
+  VARR_CREATE (char, sb, alloc, 1024);
+#define VSB_PUTS(s) varr_str_push (sb, (s))
+#define VSB_FMT(fmt, ...)                                     \
+  do {                                                        \
+    char _vb[512];                                            \
+    snprintf (_vb, sizeof (_vb), fmt, __VA_ARGS__);           \
+    varr_str_push (sb, _vb);                                  \
+  } while (0)
+
+  if (is_fp && !have_sqrt) {
+    generic_spec_t gs;
+    memset (&gs, 0, sizeof (gs));
+    gs.orig_name = "vec";
+    gs.spec_name = "__vec_sqrt_decl";
+    VARR_PUSH (generic_spec_t, generic_specs, gs);
+    VSB_PUTS ("extern double sqrt (double __x);\n");
+  }
+
+  VSB_FMT ("class %s {\n", cname);
+  VSB_FMT ("  %s _v[%d];\n", elem_cstr, len);
+
+  /* Default (zero) constructor */
+  VSB_FMT ("  %s () {", cname);
+  for (int i = 0; i < len; i++) VSB_FMT (" _v[%d] = 0;", i);
+  VSB_PUTS (" }\n");
+
+  /* Splat constructor */
+  VSB_FMT ("  %s (%s __s) {", cname, elem_cstr);
+  for (int i = 0; i < len; i++) VSB_FMT (" _v[%d] = __s;", i);
+  VSB_PUTS (" }\n");
+
+  /* Component-wise constructor */
+  VSB_FMT ("  %s (", cname);
+  for (int i = 0; i < len; i++) VSB_FMT ("%s%s __a%d", i ? ", " : "", elem_cstr, i);
+  VSB_PUTS (") {");
+  for (int i = 0; i < len; i++) VSB_FMT (" _v[%d] = __a%d;", i, i);
+  VSB_PUTS (" }\n");
+
+  /* Sub-vector constructors for N == 3 and N == 4 */
+  if (len == 3) {
+    VSB_FMT ("  %s (__Vec_%s_2 __xy, %s __z) { _v[0] = __xy._v[0]; _v[1] = __xy._v[1]; _v[2] = __z; }\n",
+             cname, key, elem_cstr);
+  } else if (len == 4) {
+    VSB_FMT ("  %s (__Vec_%s_3 __xyz, %s __w) { _v[0] = __xyz._v[0]; _v[1] = __xyz._v[1]; _v[2] = __xyz._v[2]; _v[3] = __w; }\n",
+             cname, key, elem_cstr);
+    VSB_FMT ("  %s (__Vec_%s_2 __xy, %s __z, %s __w) { _v[0] = __xy._v[0]; _v[1] = __xy._v[1]; _v[2] = __z; _v[3] = __w; }\n",
+             cname, key, elem_cstr, elem_cstr);
+  }
+
+  /* Dot, LengthSq / SquaredNorm, Sum, Count */
+  VSB_FMT ("  %s Dot (%s __o) { return ", elem_cstr, cname);
+  for (int i = 0; i < len; i++) VSB_FMT ("%s_v[%d] * __o._v[%d]", i ? " + " : "", i, i);
+  VSB_PUTS ("; }\n");
+
+  VSB_FMT ("  %s LengthSq () { return ", elem_cstr);
+  for (int i = 0; i < len; i++) VSB_FMT ("%s_v[%d] * _v[%d]", i ? " + " : "", i, i);
+  VSB_PUTS ("; }\n");
+  VSB_FMT ("  %s SquaredNorm () { return LengthSq (); }\n", elem_cstr);
+
+  VSB_FMT ("  %s Sum () { return ", elem_cstr);
+  for (int i = 0; i < len; i++) VSB_FMT ("%s_v[%d]", i ? " + " : "", i);
+  VSB_PUTS ("; }\n");
+  VSB_FMT ("  int Count () { return %d; }\n", len);
+
+  /* Component-wise Min, Max, Clamp */
+  VSB_FMT ("  %s Min (%s __o) { return %s (", cname, cname, cname);
+  for (int i = 0; i < len; i++)
+    VSB_FMT ("%s_v[%d] < __o._v[%d] ? _v[%d] : __o._v[%d]", i ? ", " : "", i, i, i, i);
+  VSB_PUTS ("); }\n");
+
+  VSB_FMT ("  %s Max (%s __o) { return %s (", cname, cname, cname);
+  for (int i = 0; i < len; i++)
+    VSB_FMT ("%s_v[%d] > __o._v[%d] ? _v[%d] : __o._v[%d]", i ? ", " : "", i, i, i, i);
+  VSB_PUTS ("); }\n");
+
+  VSB_FMT ("  %s Clamp (%s __lo, %s __hi) { return Max (__lo).Min (__hi); }\n", cname, cname, cname);
+
+  /* Float/double math: Length, Norm, Normalize, Lerp */
+  if (is_fp) {
+    VSB_FMT ("  %s Length () { return (%s) sqrt ((double) LengthSq ()); }\n", elem_cstr, elem_cstr);
+    VSB_FMT ("  %s Norm () { return Length (); }\n", elem_cstr);
+    VSB_FMT ("  %s Normalize () { %s __l = Length (); if (__l == 0) return %s (); return %s (",
+             cname, elem_cstr, cname, cname);
+    for (int i = 0; i < len; i++) VSB_FMT ("%s_v[%d] / __l", i ? ", " : "", i);
+    VSB_PUTS ("); }\n");
+    VSB_FMT ("  %s Lerp (%s __o, %s __t) { return %s (", cname, cname, elem_cstr, cname);
+    for (int i = 0; i < len; i++)
+      VSB_FMT ("%s_v[%d] + (__o._v[%d] - _v[%d]) * __t", i ? ", " : "", i, i, i);
+    VSB_PUTS ("); }\n");
+  }
+
+  /* Cross product for 3D vectors */
+  if (len == 3) {
+    VSB_FMT ("  %s Cross (%s __o) { return %s ("
+             "_v[1] * __o._v[2] - _v[2] * __o._v[1], "
+             "_v[2] * __o._v[0] - _v[0] * __o._v[2], "
+             "_v[0] * __o._v[1] - _v[1] * __o._v[0]); }\n",
+             cname, cname, cname);
+  }
+
+  /* Static factories & ToString */
+  VSB_FMT ("  static %s Zero () { return %s (); }\n", cname, cname);
+  VSB_FMT ("  static %s One () { return %s (1); }\n", cname, cname);
+  VSB_PUTS ("  String ToString () { return (String) \"(\"");
+  for (int i = 0; i < len; i++) {
+    if (i > 0) VSB_PUTS (" + \", \"");
+    if (strcmp (key, "char") == 0 || strcmp (key, "schar") == 0 || strcmp (key, "uchar") == 0)
+      VSB_FMT (" + (int) _v[%d]", i);
+    else
+      VSB_FMT (" + _v[%d]", i);
+  }
+  VSB_PUTS (" + \")\"; }\n");
+  VSB_PUTS ("};\n;\n"); /* spare lookahead */
+  VARR_PUSH (char, sb, '\0');
+#undef VSB_PUTS
+#undef VSB_FMT
+
+  if (c2m_options->debug_p)
+    fprintf (stderr, "=== synthesized vec<%s, %d> ===\n%s\n", elem_cstr, len, VARR_ADDR (char, sb));
+
+  tstart = lex_source_into_tokens (c2m_ctx, VARR_ADDR (char, sb), pos);
+  VARR_DESTROY (char, sb);
+  saved_idx = next_token_index;
+  saved_tok = curr_token;
+  saved_scope = curr_scope;
+  saved_class = parse_ctx->curr_class;
+  curr_scope = NULL;
+  parse_ctx->curr_class = NULL;
+  next_token_index = tstart;
+  read_token (c2m_ctx);
+  cls = new_node (c2m_ctx, N_LIST);
+  while (!C (';') && !C (T_EOFILE)) {
+    node_t item = TRY (declaration);
+    if (item == err_node) item = parse_synth_func_def (c2m_ctx);
+    if (item == NULL || item == err_node) break;
+    op_flat_append (c2m_ctx, cls, item);
+  }
+  curr_scope = saved_scope;
+  parse_ctx->curr_class = saved_class;
+  next_token_index = saved_idx;
+  curr_token = saved_tok;
+
+  {
+    generic_spec_t gs;
+    memset (&gs, 0, sizeof (gs));
+    gs.orig_name = "vec";
+    gs.spec_name = cname;
+    VARR_PUSH (generic_spec_t, generic_specs, gs);
+  }
+  for (node_t it = NL_HEAD (cls->u.ops); it != NULL;) {
+    node_t nxt = NL_NEXT (it);
+    NL_REMOVE (cls->u.ops, it);
+    VARR_PUSH (node_t, pending_lambdas, it);
+    it = nxt;
+  }
+  return build_id (c2m_ctx, cname, pos);
+}
+
+static node_t parse_vec_instantiation (c2m_ctx_t c2m_ctx, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  const char *elem_cstr = NULL, *key = NULL;
+  int len = 0;
+  node_t num = NULL;
+
+  M (T_CMP); /* '<' */
+  if (M (T_FLOAT)) {
+    elem_cstr = "float"; key = "float";
+  } else if (M (T_DOUBLE)) {
+    elem_cstr = "double"; key = "double";
+  } else if (M (T_INT)) {
+    elem_cstr = "int"; key = "int";
+  } else if (M (T_SHORT)) {
+    M (T_INT);
+    elem_cstr = "short"; key = "short";
+  } else if (M (T_LONG)) {
+    if (M (T_LONG)) { M (T_INT); elem_cstr = "long"; key = "long"; }
+    else { M (T_INT); elem_cstr = "long"; key = "long"; }
+  } else if (M (T_CHAR)) {
+    elem_cstr = "char"; key = "char";
+  } else if (M (T_SIGNED)) {
+    if (M (T_CHAR)) { elem_cstr = "signed char"; key = "schar"; }
+    else if (M (T_SHORT)) { M (T_INT); elem_cstr = "short"; key = "short"; }
+    else if (M (T_LONG)) { M (T_LONG); M (T_INT); elem_cstr = "long"; key = "long"; }
+    else { M (T_INT); elem_cstr = "int"; key = "int"; }
+  } else if (M (T_UNSIGNED)) {
+    if (M (T_CHAR)) { elem_cstr = "unsigned char"; key = "uchar"; }
+    else if (M (T_SHORT)) { M (T_INT); elem_cstr = "unsigned short"; key = "ushort"; }
+    else if (M (T_LONG)) { M (T_LONG); M (T_INT); elem_cstr = "unsigned long"; key = "ulong"; }
+    else { M (T_INT); elem_cstr = "unsigned int"; key = "uint"; }
+  } else if (C (T_ID)) {
+    node_t tid = NULL;
+    MN (T_ID, tid);
+    const char *tn = tid->u.s.s;
+    if (strcmp (tn, "int8_t") == 0)        { elem_cstr = "signed char"; key = "schar"; }
+    else if (strcmp (tn, "uint8_t") == 0)  { elem_cstr = "unsigned char"; key = "uchar"; }
+    else if (strcmp (tn, "int16_t") == 0)  { elem_cstr = "short"; key = "short"; }
+    else if (strcmp (tn, "uint16_t") == 0) { elem_cstr = "unsigned short"; key = "ushort"; }
+    else if (strcmp (tn, "int32_t") == 0)  { elem_cstr = "int"; key = "int"; }
+    else if (strcmp (tn, "uint32_t") == 0) { elem_cstr = "unsigned int"; key = "uint"; }
+    else if (strcmp (tn, "int64_t") == 0)  { elem_cstr = "long"; key = "long"; }
+    else if (strcmp (tn, "uint64_t") == 0 || strcmp (tn, "size_t") == 0)
+                                           { elem_cstr = "unsigned long"; key = "ulong"; }
+    else {
+      error (c2m_ctx, POS (tid), "vec<T, N>: unsupported element type '%s' (expected arithmetic scalar)", tn);
+      elem_cstr = "float"; key = "float";
+    }
+  } else {
+    error (c2m_ctx, curr_token->pos, "vec<T, N>: expected arithmetic element type");
+    elem_cstr = "float"; key = "float";
+  }
+
+  PT (',');
+  if (MN (T_NUMBER, num) && num != NULL && (num->code == N_I || num->code == N_L)) {
+    len = (int) num->u.l;
+  } else if (num != NULL && num->code == N_LL) {
+    len = (int) num->u.ll;
+  } else if (num != NULL && (num->code == N_U || num->code == N_UL)) {
+    len = (int) num->u.ul;
+  } else if (num != NULL && num->code == N_ULL) {
+    len = (int) num->u.ull;
+  } else {
+    error (c2m_ctx, curr_token->pos, "vec<T, N>: expected integer length (2..16)");
+    len = 2;
+  }
+  if (len < 2 || len > 16) {
+    error (c2m_ctx, pos, "vec<T, N>: length %d out of range (supported: 2..16)", len);
+    len = len < 2 ? 2 : 16;
+  }
+  any_consume_close_angle (c2m_ctx); /* '>' or first half of '>>' */
+  return synthesize_vec_class (c2m_ctx, elem_cstr, key, len, pos);
+}
+
+/* ── T?: built-in nullable value types ────────────────────────────────────
+   `int?`, `Vec3f?`, `Point?` synthesize a value class `__Nullable_<key>` with
+   `bool HasValue; T _value;`, default/value ctors, and `GetValueOrDefault`.
+   check.c and gen.c add implicit T / null wrapping, `.Value` (throwing
+   NullException when null), `??`, `==`/`!=` with null/T/T?, `?.`, `(T)` / `(T?)`
+   casts, and `f"{opt}"` formatting ("null" or formatted inner value). */
+
+static node_t synthesize_nullable_class (c2m_ctx_t c2m_ctx, const char *elem_cstr,
+                                         const char *key, int is_prim, pos_t pos) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
+  char cname_buf[256];
+  const char *cname;
+  int done = FALSE;
+  VARR (char) *sb;
+  size_t tstart, saved_idx;
+  token_t saved_tok;
+  node_t saved_scope, saved_class, cls;
+
+  snprintf (cname_buf, sizeof (cname_buf), "__Nullable_%s", key);
+  cname = uniq_cstr (c2m_ctx, cname_buf).s;
+
+  for (size_t i = 0; i < VARR_LENGTH (generic_spec_t, generic_specs); i++) {
+    if (strcmp (VARR_GET (generic_spec_t, generic_specs, i).spec_name, cname) == 0) {
+      done = TRUE;
+      break;
+    }
+  }
+  if (done) return build_id (c2m_ctx, cname, pos);
+
+  VARR_CREATE (char, sb, alloc, 512);
+#define NSB_PUTS(s) varr_str_push (sb, (s))
+#define NSB_FMT(fmt, ...)                                     \
+  do {                                                        \
+    char _nb[512];                                            \
+    snprintf (_nb, sizeof (_nb), fmt, __VA_ARGS__);           \
+    varr_str_push (sb, _nb);                                  \
+  } while (0)
+
+  NSB_FMT ("class %s {\n", cname);
+  NSB_PUTS ("  bool HasValue;\n");
+  NSB_FMT ("  %s _value;\n", elem_cstr);
+  NSB_FMT ("  %s () { HasValue = false; }\n", cname);
+  NSB_FMT ("  %s (%s __v) { HasValue = true; _value = __v; }\n", cname, elem_cstr);
+  NSB_FMT ("  %s GetValueOrDefault (%s __def) { return HasValue ? _value : __def; }\n",
+           elem_cstr, elem_cstr);
+  if (is_prim)
+    NSB_FMT ("  %s GetValueOrDefault () { %s __z = 0; return HasValue ? _value : __z; }\n",
+             elem_cstr, elem_cstr);
+  else
+    NSB_FMT ("  %s GetValueOrDefault () { %s __z; return HasValue ? _value : __z; }\n",
+             elem_cstr, elem_cstr);
+  NSB_PUTS ("};\n;\n");
+  VARR_PUSH (char, sb, '\0');
+#undef NSB_PUTS
+#undef NSB_FMT
+
+  if (c2m_options->debug_p)
+    fprintf (stderr, "=== synthesized %s? ===\n%s\n", elem_cstr, VARR_ADDR (char, sb));
+
+  tstart = lex_source_into_tokens (c2m_ctx, VARR_ADDR (char, sb), pos);
+  VARR_DESTROY (char, sb);
+  saved_idx = next_token_index;
+  saved_tok = curr_token;
+  saved_scope = curr_scope;
+  saved_class = parse_ctx->curr_class;
+  curr_scope = NULL;
+  parse_ctx->curr_class = NULL;
+  next_token_index = tstart;
+  read_token (c2m_ctx);
+  cls = new_node (c2m_ctx, N_LIST);
+  while (!C (';') && !C (T_EOFILE)) {
+    node_t item = TRY (declaration);
+    if (item == err_node) item = parse_synth_func_def (c2m_ctx);
+    if (item == NULL || item == err_node) break;
+    op_flat_append (c2m_ctx, cls, item);
+  }
+  curr_scope = saved_scope;
+  parse_ctx->curr_class = saved_class;
+  next_token_index = saved_idx;
+  curr_token = saved_tok;
+
+  {
+    generic_spec_t gs;
+    memset (&gs, 0, sizeof (gs));
+    gs.orig_name = "Nullable";
+    gs.spec_name = cname;
+    VARR_PUSH (generic_spec_t, generic_specs, gs);
+  }
+  for (node_t it = NL_HEAD (cls->u.ops); it != NULL;) {
+    node_t nxt = NL_NEXT (it);
+    NL_REMOVE (cls->u.ops, it);
+    VARR_PUSH (node_t, pending_lambdas, it);
+    it = nxt;
+  }
+  return build_id (c2m_ctx, cname, pos);
 }
 
 /* Parse one synthesized top-level function definition from the current token

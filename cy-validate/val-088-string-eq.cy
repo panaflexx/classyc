@@ -29,8 +29,8 @@ int main() {
     check(x != z && !(x == z),            "different text");
     check(x == "abc" && "abc" == y,       "String == literal, both sides");
     check(y != "ab" && !(y == "abcd"),    "prefix and longer text differ");
-    check((x == y) == x.equals(y),        "== agrees with equals(), same text");
-    check((x == z) == x.equals(z),        "== agrees with equals(), different text");
+    check((x == y) == x.Equals(y),        "== agrees with equals(), same text");
+    check((x == z) == x.Equals(z),        "== agrees with equals(), different text");
 
     int took = 0;
     if (y == "abc" && y != "nope") took = 1;
@@ -47,7 +47,7 @@ int main() {
     check(n == (String) 0,                "(String)0 is a null test");
     check(!(empty == 0),                  "\"\" is not a null String");
     check(n == empty && n == "",          "null String counts as \"\", like equals()");
-    check(n.equals("") == 1,              "equals() still treats null as \"\"");
+    check(n.Equals("") == 1,              "equals() still treats null as \"\"");
     check(!(n == z),                      "null String != \"abd\"");
 
     /* Pointer identity stays for char * and for String == char * variable. */

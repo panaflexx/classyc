@@ -16,7 +16,7 @@ int main() {
     printf("%d %d %d %d\n", (int) s.Count(), (int) m.Count(), s.Contains("k1"), s.Contains("k106"));
     if (s.Count() != 171 || m.Count() != 171 || s.Contains("k106")) { printf("WRONG\n"); return 1; }
     int n = 0;
-    for (auto k in m.Keys()) n += (int) m[k].length();
+    for (auto k in m.Keys()) n += (int) m[k].Length();
     printf("%d\n", n > 0);
     return 0;
 }

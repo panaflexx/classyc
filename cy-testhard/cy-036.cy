@@ -3,8 +3,8 @@
 
 int main() {
     String s = "Hello World";
-    printf("length: %zu\n", s.length());
-    printf("substring: %s\n", s.substr(0, 5));
-    printf("find: %d\n", s.find("World"));
+    printf("length: %zu\n", s.Length());
+    printf("substring: %s\n", s.Substr(0, 5));
+    printf("find: %d\n", s.Find("World"));
     return 0;
 }

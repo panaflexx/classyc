@@ -23,7 +23,7 @@ void check(int cond, const char *label) {
 }
 
 int throws(String s, int pos, int len) {
-    try { String r = s.substr(pos, len); return 0; }
+    try { String r = s.Substr(pos, len); return 0; }
     catch (OutOfBoundsException e) { return 1; }
 }
 
@@ -31,9 +31,9 @@ int main() {
     String s = "héllo";                              /* length 5 (6 bytes) */
     check(throws(s, 10, 2), "start past the end throws");
     check(throws(s, 6, 1), "start = length + 1 throws");
-    check(!throws(s, 5, 1) && s.substr(5, 1).length() == 0, "start = length gives \"\"");
-    check(s.substr(3, 10).equals("lo"), "a long length is clamped");
-    check(s.substr(1, 2).equals("él"), "positions count code points");
+    check(!throws(s, 5, 1) && s.Substr(5, 1).Length() == 0, "start = length gives \"\"");
+    check(s.Substr(3, 10).Equals("lo"), "a long length is clamped");
+    check(s.Substr(1, 2).Equals("él"), "positions count code points");
     check(throws(s, -1, 2), "negative start throws");
     check(throws(s, 1, -1), "negative length throws");
     String n = 0;

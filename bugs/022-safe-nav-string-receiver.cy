@@ -16,7 +16,7 @@
 int main() {
     String t = "xy";
     String none = 0;
-    long a = t?.length(), b = none?.length();
+    long a = t?.Length(), b = none?.Length();
     printf("%ld %ld\n", a, b);
     return a == 2 && b == 0 ? 0 : 1;
 }

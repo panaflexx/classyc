@@ -6,10 +6,10 @@ side; the details are in the chapters linked.
 
 | what | who frees it | how you opt out | chapter |
 |---|---|---|---|
-| Strings | reference counts + the per-scope arena | `detach()` / `c2m_str_drop` | [03](03-strings.md) |
+| Strings | reference counts + the per-scope arena | `Detach()` / `c2m_str_drop` | [03](03-strings.md) |
 | class values (stack, fields, elements) | scope exit / owner; copies, compiler moves, `move` | `move` | [05](05-classes.md) |
 | collections held by value | scope exit | `move`, or hold a pointer | [04](04-collections.md) |
-| objects a collection points to | the collection, after `owns()` | don't call `owns()` | [04](04-collections.md) |
+| objects a collection points to | the collection, after `Owns()` | don't call `Owns()` | [04](04-collections.md) |
 | `new` objects | you: `delete`, `defer delete`, or an `owned` binding | — | below |
 | Func / Event environments | their owner, like Strings | — | [09](09-funcs-events.md) |
 | exception objects | the handler that catches them | `throw e;` / `Inner` hand them on | [08](08-exceptions.md) |
@@ -37,7 +37,7 @@ a `readonly` view.
 
 **Warnings:** a leak (still owned at the end of the function and not
 deleted, returned or stored), a "potential leak" (owned on some paths), and
-a pointer collection with no `owns()`.
+a pointer collection with no `Owns()`.
 
 ```c
 owned auto x = new Box(2);     // released exactly once at the end of the scope

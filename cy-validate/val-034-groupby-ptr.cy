@@ -40,7 +40,7 @@ int int_parity(int x) { return x % 2; }
 int main() {
     printf("=== val-034 GroupBy with pointer element types ===\n\n");
 
-    List<Item*>* xs = new List<Item*>().owns();
+    List<Item*>* xs = new List<Item*>().Owns();
     defer delete xs;
     xs->Add(new Item(1, "alpha"));
     xs->Add(new Item(2, "beta"));

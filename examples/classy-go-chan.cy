@@ -22,8 +22,8 @@
 
 void worker(Chan<int> *ch) {
     for (int i = 0; i < 100; i++)
-        ch->send(i);              /* parks if full — never blocks the worker */
-    ch->close();
+        ch->Send(i);              /* parks if full — never blocks the worker */
+    ch->Close();
 }
 
 /* ── multi-worker pipeline: produce → square → sum ─────────────────────── */
@@ -32,22 +32,22 @@ static Chan<long> *pipe_out;
 static atomic_llong pipe_sum;
 
 void produce(long n) {
-    for (long i = 1; i <= n; i++) pipe_in->send(i);
-    pipe_in->close();
+    for (long i = 1; i <= n; i++) pipe_in->Send(i);
+    pipe_in->Close();
 }
 
 void square(void) {
     long v = 0;
-    while (pipe_in->recv(&v)) {
-        pipe_out->send(v * v);
+    while (pipe_in->Recv(&v)) {
+        pipe_out->Send(v * v);
         await;                    /* pure yield: give the sink a turn */
     }
-    pipe_out->close();
+    pipe_out->Close();
 }
 
 void sink(void) {
     long v = 0;
-    while (pipe_out->recv(&v)) atomic_fetch_add(&pipe_sum, v);
+    while (pipe_out->Recv(&v)) atomic_fetch_add(&pipe_sum, v);
 }
 
 int main(void) {
@@ -59,7 +59,7 @@ int main(void) {
         go worker(ch);
         int sum = 0, v = 0;
         for (;;) {
-            if (!ch->recv(&v)) break;   /* false after close+drain */
+            if (!ch->Recv(&v)) break;   /* false after close+drain */
             sum += v;
         }
         add_scheduler(1);
@@ -92,14 +92,14 @@ int main(void) {
         auto ch = new Chan<int>();    /* capacity 0: rendezvous */
         go worker(ch);
         int n = 0, v = 0;
-        while (ch->recv(&v)) n++;
+        while (ch->Recv(&v)) n++;
         add_scheduler(1);
         if (n == 100) printf("PASS rendezvous drained 100\n");
         else { printf("FAIL rendezvous n=%d\n", n); fails++; }
 
         int threw = 0;
         try {
-            ch->send(1);              /* closed → RuntimeException */
+            ch->Send(1);              /* closed → RuntimeException */
         } catch (Exception e) {
             threw = 1;
         }

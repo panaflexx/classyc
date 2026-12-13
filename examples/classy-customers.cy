@@ -72,7 +72,7 @@ class Customer {
    the customer's `id`.  Returns the populated map; the caller owns it (we use
    an `owned` binding in main).  Prints a progress line for visibility. */
 Map<int, Customer*>* load_customers(char *path) {
-    char *text = File.read_text(path);
+    char *text = File.ReadText(path);
     if (!text) {
         printf("FATAL: could not read %s\n", path);
         return 0;
@@ -90,7 +90,7 @@ Map<int, Customer*>* load_customers(char *path) {
     /* `.ownsValues()` flips the value-ownership flag: releasing the map runs
        each Customer's destructor (freeing its owned String fields, including
        the nested Address) in addition to releasing the Map's own table. */
-    Map<int, Customer*>* db = (new Map<int, Customer*>())->ownsValues();
+    Map<int, Customer*>* db = (new Map<int, Customer*>())->OwnsValues();
 
     /* for-in over a dict array binds (index, element-as-dict). */
     int n = 0;

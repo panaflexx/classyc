@@ -1335,7 +1335,7 @@ void view_doc(Doc* d) {
     int used_pandoc = 0;
 
     if (d.kind == kind_md && have_cmd("pandoc")) {
-        File.write_text((char*)src_tmp, raw);
+        File.WriteText((char*)src_tmp, raw);
         free(raw);
         raw = NULL;
         snprintf(cmd, sizeof(cmd),
@@ -1343,7 +1343,7 @@ void view_doc(Doc* d) {
                  src_tmp);
         if (system(cmd) == 0) used_pandoc = 1;
     } else if (d.kind == kind_html && have_cmd("pandoc")) {
-        File.write_text((char*)src_tmp, raw);
+        File.WriteText((char*)src_tmp, raw);
         free(raw);
         raw = NULL;
         snprintf(cmd, sizeof(cmd),
@@ -1374,7 +1374,7 @@ void view_doc(Doc* d) {
             term_enter_raw();
             return;
         }
-        File.write_text((char*)view_tmp, plain);
+        File.WriteText((char*)view_tmp, plain);
         free(plain);
         snprintf(cmd, sizeof(cmd), "less -R '%s'", view_tmp);
         system(cmd);
@@ -2201,10 +2201,10 @@ int main(int argc, char** argv) {
     ensure_parent_dir(g_cdb_path);
 
     auto corpus = List<Doc*>();
-    corpus.owns();
+    corpus.Owns();
 
     auto inv = Map<String, Term*>();
-    inv.ownsValues();   /* ~Map deletes each Term* */
+    inv.OwnsValues();   /* ~Map deletes each Term* */
 
     if (roots.Count() == 0) {
         const char* defs[] = {
@@ -2266,9 +2266,9 @@ int main(int argc, char** argv) {
                 ui_set_status("cache unreadable — will reindex…");
                 /* drop any partial corpus from a failed load */
                 corpus = List<Doc*>();
-                corpus.owns();
+                corpus.Owns();
                 inv = Map<String, Term*>();
-                inv.ownsValues();
+                inv.OwnsValues();
                 g_ui_corpus = &corpus;
                 g_ui_inv = &inv;
                 g_from_cdb = 0;
@@ -2292,9 +2292,9 @@ int main(int argc, char** argv) {
         g_from_cdb = 0;
 
         auto corpus2 = List<Doc*>();
-        corpus2.owns();
+        corpus2.Owns();
         auto inv2 = Map<String, Term*>();
-        inv2.ownsValues();
+        inv2.OwnsValues();
 
         /* Point live search at the in-progress collections. */
         g_ui_corpus = &corpus2;

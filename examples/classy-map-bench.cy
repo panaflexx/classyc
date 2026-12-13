@@ -89,7 +89,7 @@ int main() {
      * reclaimed slots (garbage contents, key collisions).  detach escapes each
      * key to the heap so it survives in the array; we free them at the end. */
     String* keys = (String*) malloc(sizeof(String) * N);
-    for (int i = 0; i < N; i++) keys[i] = (f"key_{i}").detach();
+    for (int i = 0; i < N; i++) keys[i] = (f"key_{i}").Detach();
 
     Map<String, int>* ms = new Map<String, int>((int)N);
     defer delete ms;

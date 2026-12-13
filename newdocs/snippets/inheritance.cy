@@ -35,7 +35,7 @@ class Circle : Shape {
 int main() {
     printf("construct:\n");
     auto shapes = List<Shape*>();
-    shapes.owns();                                   /* the list deletes its shapes */
+    shapes.Owns();                                   /* the list deletes its shapes */
     shapes.Add(new Rect("r", 2, 3));
     shapes.Add(new Square("s", 2));
     shapes.Add(new Circle("c", 1));

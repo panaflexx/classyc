@@ -204,13 +204,13 @@ class List<T> {
     int Capacity() { return this->capacity; }
     int IsEmpty()  { return this->length == 0; }
 
-    /* owns(): mark this list as the owner of its pointer elements.
-     * Usage: List<Track*>* lib = new List<Track*>().owns();
+    /* Owns(): mark this list as the owner of its pointer elements.
+     * Usage: List<Track*>* lib = new List<Track*>().Owns();
      * When the list is deleted, it will also delete each T* element
      * (runs the element's destructor, if any, then frees it).
      * No-op for by-value element lists (List<int>, List<Track>) where
      * __destroy already handles cleanup. Returns this for chaining. */
-    List<T>* owns() {
+    List<T>* Owns() {
         this->_owns_ptrs = 1;
         return this;
     }
@@ -270,7 +270,7 @@ class List<T> {
 
     /* ═════════════════════════ Capacity management ══════════════════════ */
 
-    List<T>* owns(int v) { this->_owns_ptrs = v ? 1 : 0; return this; }
+    List<T>* Owns(int v) { this->_owns_ptrs = v ? 1 : 0; return this; }
 
     /* Ensure capacity >= min. Doubles until satisfied.
      * Bulk memcpy relocates live elements (one MIR block move per growth) —
@@ -993,7 +993,7 @@ class List<T> {
     static List<T>* FromJson(dict array) __mirc_attribute__((da_ignore)) {
         List<T>* r = new List<T>();
         const char* tn = nameof<T>();
-        int n = (int)array.length();
+        int n = (int)array.Length();
         for (int i = 0; i < n; i++) {
             T slot;
             memset((void*)&slot, 0, sizeof(T));
@@ -1032,16 +1032,12 @@ class List<T> {
      * the referenced element dicts). */
     String ToJson() __mirc_attribute__((da_ignore)) {
         dict arr = this->ToJsonArray();
-        String j = arr.json();
+        String j = arr.Json();
         dict_destroy(arr);
         return j;
     }
 
     String ToString() __mirc_attribute__((da_ignore)) {
-        return this->ToJson();
-    }
-
-    String to_string() __mirc_attribute__((da_ignore)) {
         return this->ToJson();
     }
 

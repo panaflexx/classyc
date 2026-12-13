@@ -126,7 +126,7 @@ static int dap_send_message(FILE *out, char *json_str) {
 
 /* Send a dict as a DAP message via its .json() serialization. */
 static int dap_send_dict(FILE *out, dict msg) {
-    char *j = msg.json();
+    char *j = msg.Json();
     if (!j) return -1;
     return dap_send_message(out, j);
 }

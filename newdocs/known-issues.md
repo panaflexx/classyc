@@ -19,7 +19,7 @@ None open in [`bugs/`](../bugs/). Known gaps:
 - `"literal" + int` is pointer arithmetic. It is an error where the result
   becomes a String, but silent where it is a `char *` (e.g. a `printf`
   argument), even past the end of the literal ([03](03-strings.md)).
-- `if (s.find(x))` reads backwards.
+- `if (s.Find(x))` reads backwards.
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).
 - A read through an alias after `delete` isn't caught statically, or by
@@ -30,8 +30,6 @@ None open in [`bugs/`](../bugs/). Known gaps:
 
 ## Diagnostics
 
-- An object initializer on a value (`T v = T(...) { .x = 1 };`) is a syntax
-  error that blames the variable name; on a property it says "no field".
 - `Base b = derived;` first says "use `move d` to hand it over" (which can't
   help), then the real slicing error.
 - Collection errors name internal specializations: `__generic_List_int`,
@@ -44,10 +42,8 @@ None open in [`bugs/`](../bugs/). Known gaps:
 
 - f-string format specs are basic printf specs only: no `{n:5}` without a
   conversion letter, no `,` grouping, no C#-style `{x:N2}`.
-- Object initializers only after `new`, and only fields (not properties).
-- `upper()` / `lower()` are ASCII-only.
+- `Upper()` / `Lower()` are ASCII-only.
 - A String can't be indexed (`s[i]`); cast to `char *`.
-- `true` / `false` need `<stdbool.h>` although `bool` is built in.
 - Binding JSON onto a class with a `Map<K, V> *` field is a compile error.
 - Exception filters (`catch ... when`) don't exist.
 - `-fobject-guards` checks only the dereferences the analyzer marks as
@@ -89,7 +85,7 @@ None open in [`bugs/`](../bugs/). Known gaps:
 | README: `"rows: " + 128` concatenates | pointer arithmetic; a compile error when assigned to a String |
 | README: `"  Schöne Grüße  ".trim().upper()` is `SCHÖNE GRÜSSE` | `SCHöNE GRüßE` |
 | README: `b2obj --dwarf4` | no such flag; DWARF is automatic |
-| README: "`attach` ... does not emit a runtime call yet" | `String.attach(p)` works (and consumes `p`) |
+| README: "`attach` ... does not emit a runtime call yet" | `String.Attach(p)` works (and consumes `p`) |
 | README-OOP: copy `e.Message + ""` to keep it | reading it is enough (refcounted) |
 | SHORTCOMINGS gotcha 8: `Map` fields are left empty by JSON binding | compile error |
 | `examples/classy-oop-scene.cy`: a class can't take itself by value | it can (`val-073`, `Point.Dot(Point o)`) |

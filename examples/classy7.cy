@@ -92,12 +92,12 @@ int main() {
 
     printf("\nMembership: %s\n", ("Kiwi" in Fruit.variants) ? "yes" : "no");
 
-    printf("\nFull declarative structure as JSON:\n%s\n", Fruit.variants.json());
+    printf("\nFull declarative structure as JSON:\n%s\n", Fruit.variants.Json());
 
     /* Still fully dynamic because it's just a dict */
-    dict live = json(Fruit.variants.json());
+    dict live = json(Fruit.variants.Json());
     live.Peach = { "value": 99, "desc": "Furry peach." };
-    printf("\nAfter runtime addition of Peach:\n%s\n", live.json());
+    printf("\nAfter runtime addition of Peach:\n%s\n", live.Json());
 
     return 0;
 }

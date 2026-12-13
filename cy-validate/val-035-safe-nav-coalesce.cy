@@ -139,13 +139,13 @@ int main() {
     printf("\n-- 7. ?. on a String, and in a lambda (bugs/022) --\n");
     String sw = "word";
     String sn = NULL;
-    check(sw?.length() == 4,                         "7a  s?.length()");
-    check(sn?.length() == 0,                         "7b  null String ?.length() yields 0");
-    check(sw?.substr(1, 2)?.length() == 2,           "7c  s?.substr()?.length() chain");
-    check(kitt?.name?.length() == 4,                 "7d  obj?.Name?.length()");
+    check(sw?.Length() == 4,                         "7a  s?.Length()");
+    check(sn?.Length() == 0,                         "7b  null String ?.Length() yields 0");
+    check(sw?.Substr(1, 2)?.Length() == 2,           "7c  s?.Substr()?.Length() chain");
+    check(kitt?.name?.Length() == 4,                 "7d  obj?.Name?.Length()");
     List<String>* ws = new List<String>{"ab", "cde"};
     defer delete ws;
-    auto lens = ws->Select<long>((String w) => w?.length() ?? -1);
+    auto lens = ws->Select<long>((String w) => w?.Length() ?? -1);
     check(lens[0] == 2 && lens[1] == 3,              "7e  ?. and ?? inside a lambda");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);

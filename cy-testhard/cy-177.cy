@@ -19,7 +19,7 @@ Acc fib(int n) {
 int main() {
     Acc root; root.Path = "";
     Acc leaf = descend(root, 30);
-    printf("%d %d %s\n", leaf.Depth, (int) leaf.Path.length(), fib(20).Path);
+    printf("%d %d %s\n", leaf.Depth, (int) leaf.Path.Length(), fib(20).Path);
     printf("%d\n", fib(22).Depth);
     return 0;
 }

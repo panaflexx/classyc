@@ -72,7 +72,7 @@ int main() {
     unsigned long mark = c2m_str_checkpoint();
     for (int i = 0; i < 10000; i++) {
         String s = d.State;
-        if (s.length() != 4) failed++;
+        if (s.Length() != 4) failed++;
     }
     check(c2m_str_checkpoint() == mark, "copies made in a loop are released per iteration");
     for (int i = 0; i < 100000; i++) on_load("loop");

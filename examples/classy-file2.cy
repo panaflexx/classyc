@@ -86,21 +86,21 @@ int main() {
     printf("=== classy-file showcase ===\n\n");
 
     /* ── 1. Write the notes file (static, no handle needed) ─────── */
-    File.write_text(NOTES_PATH, NOTES);
+    File.WriteText(NOTES_PATH, NOTES);
     printf("Wrote  %s\n", NOTES_PATH);
 
     /* ── 2. Size and line/word/char stats ───────────────────────── */
     {
-        File *f = File.open(NOTES_PATH, "r");
+        File *f = File.Open(NOTES_PATH, "r");
         defer delete f;     /* handle closes automatically here */
 
-        printf("Size:  %ld bytes\n\n", f->size());
+        printf("Size:  %ld bytes\n\n", f->Size());
 
         struct Stats stats;
         stats.lines = 0;
         stats.words = 0;
         stats.chars = 0;
-        f->each_line(stats_cb, &stats);
+        f->EachLine(stats_cb, &stats);
 
         printf("Analysis:\n");
         printf("  lines : %d\n", stats.lines);
@@ -112,7 +112,7 @@ int main() {
         srch.needle = "defer";
         srch.found_lineno = 0;
         srch.found_line[0] = '\0';
-        f->each_line(search_cb, &srch);
+        f->EachLine(search_cb, &srch);
 
         if (srch.found_lineno > 0) {
             printf("First occurrence of \"%s\":\n", srch.needle);
@@ -129,18 +129,18 @@ int main() {
         report["keyword"]    = srch.needle;
         report["match_line"] = srch.found_lineno;
 
-        File.write_text(REPORT_PATH, report.json());
+        File.WriteText(REPORT_PATH, report.Json());
         printf("Saved report → %s\n", REPORT_PATH);
     }   /* f closes here via defer delete */
 
     /* ── 5. Load the JSON report back and print it ─────────────── */
     {
-        char *raw = File.read_text(REPORT_PATH);    /* static one-liner; we free it */
+        char *raw = File.ReadText(REPORT_PATH);    /* static one-liner; we free it */
         dict  rep  = json(raw);
         free(raw);
 
         printf("\nLoaded report (JSON round-trip):\n");
-        printf("  %s\n", rep.json());
+        printf("  %s\n", rep.Json());
 
         /* iterate keys to show for-in over a parsed dict */
         printf("\n  keys present:");
@@ -150,22 +150,22 @@ int main() {
     }
 
     /* ── 6. Append a footer and re-read the whole file ───────────── */
-    File.append_text(NOTES_PATH, "---\n(end of notes)\n");
+    File.AppendText(NOTES_PATH, "---\n(end of notes)\n");
 
     {
-        File *f = File.open(NOTES_PATH, "r");
+        File *f = File.Open(NOTES_PATH, "r");
         defer delete f;
 
-        char *full = f->read_all();
-        printf("\nFull file after append (%ld bytes):\n", f->size());
+        char *full = f->ReadAll();
+        printf("\nFull file after append (%ld bytes):\n", f->Size());
         printf("─────────────────────────\n%s", full);
         printf("─────────────────────────\n");
         free(full);
     }
 
     /* ── housekeeping ────────────────────────────────────────────── */
-    File.remove_file(NOTES_PATH);
-    File.remove_file(REPORT_PATH);
+    File.RemoveFile(NOTES_PATH);
+    File.RemoveFile(REPORT_PATH);
 
     printf("\nDone.\n");
     return 0;

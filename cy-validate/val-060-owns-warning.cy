@@ -44,7 +44,7 @@ int main() {
        elements are correctly freed by the collection's own destructor. */
     {
         List<Any<Shape>*>* a = new List<Any<Shape>*>();
-        a->owns();
+        a->Owns();
         a->Add(any<Shape>(new Square(2.0)));
         check(approx_eq (a->Get(0)->area(), 4.0), "(a) separate .owns() -- element correct");
         delete a;
@@ -53,7 +53,7 @@ int main() {
     /* (b) .owns() chained directly onto `new` in the initializer -- no
        warning (this is the idiom cy-validate/val-017 already uses). */
     {
-        List<Any<Shape>*>* b = new List<Any<Shape>*>().owns();
+        List<Any<Shape>*>* b = new List<Any<Shape>*>().Owns();
         b->Add(any<Shape>(new Square(3.0)));
         check(approx_eq (b->Get(0)->area(), 9.0), "(b) chained .owns() -- element correct");
         delete b;

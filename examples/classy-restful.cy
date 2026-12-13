@@ -49,23 +49,23 @@ class User {
 String qparam(String qs, String key) {
     if (qs == NULL || key == NULL) return NULL;
     String needle = key + "=";
-    int p = (int) qs.find(needle);
+    int p = (int) qs.Find(needle);
     if (p < 0) return NULL;
-    String rest = qs.substr(p + (int)needle.length(),
-                            (int)qs.length() - p - (int)needle.length());
-    int amp = (int) rest.find("&");
+    String rest = qs.Substr(p + (int)needle.Length(),
+                            (int)qs.Length() - p - (int)needle.Length());
+    int amp = (int) rest.Find("&");
     if (amp >= 0)
-        return rest.substr(0, amp);
+        return rest.Substr(0, amp);
     return rest;
 }
 
 String path_after(String path, String prefix) {
-    if (!path.starts_with(prefix)) return NULL;
-    int plen = (int) prefix.length();
-    if (plen >= (int) path.length()) return "";
-    String rest = path.substr(plen, (int)path.length() - plen);
-    if (rest.starts_with("/"))
-        return rest.substr(1, (int)rest.length()-1);
+    if (!path.StartsWith(prefix)) return NULL;
+    int plen = (int) prefix.Length();
+    if (plen >= (int) path.Length()) return "";
+    String rest = path.Substr(plen, (int)path.Length() - plen);
+    if (rest.StartsWith("/"))
+        return rest.Substr(1, (int)rest.Length()-1);
     return rest;
 }
 
@@ -73,19 +73,19 @@ String path_after(String path, String prefix) {
 /* Parse a raw query string into a Map<String,String> (best-practice collection) */
 Map<String, String>* parse_query(String qs) {
     auto m = new Map<String, String>();
-    if (qs == NULL || qs.empty()) return m;
+    if (qs == NULL || qs.Empty()) return m;
 
     /* Pythonic: split on "&", iterate pairs — replaces manual while+find loop.
        s.split(delim) -> List<String>* (heap); defer delete cleans it up. */
-    auto pairs = qs.split("&");
+    auto pairs = qs.Split("&");
     for (auto pair in pairs) {
-        int eq = (int) pair.find("=");
+        int eq = (int) pair.Find("=");
         if (eq >= 0) {
-            String k = pair.substr(0, eq);
-            String v = pair.substr(eq + 1, (int)pair.length() - eq - 1);
-            m->Set(k.trim().detach(), v.trim().detach());
-        } else if (!pair.empty()) {
-            m->Set(pair.trim().detach(), "".detach());
+            String k = pair.Substr(0, eq);
+            String v = pair.Substr(eq + 1, (int)pair.Length() - eq - 1);
+            m->Set(k.Trim().Detach(), v.Trim().Detach());
+        } else if (!pair.Empty()) {
+            m->Set(pair.Trim().Detach(), "".Detach());
         }
     }
     return m;
@@ -97,8 +97,8 @@ class Request {
     Map<String, String>* queryParams;   /* parsed once, O(1) lookup, insertion-order iter */
 
     Request(String m, String p, String q, String bodyJson) {
-        this.method = m.trim().upper().detach();
-        this.path   = p.trim().lower().detach();
+        this.method = m.Trim().Upper().Detach();
+        this.path   = p.Trim().Lower().Detach();
         this.body = json(bodyJson);
         this.queryParams = parse_query(q);
     }
@@ -131,13 +131,13 @@ class Response {
     String statusText, body;
 
     Response(int st, String txt, String b) {
-        this.status = st; this.statusText = txt; this.body = b.detach();
+        this.status = st; this.statusText = txt; this.body = b.Detach();
     }
     void Print() {
         printf("HTTP/1.1 %d %s\nContent-Type: application/json\n"
                "Content-Length: %d\n\n%s\n",
                this.status, this.statusText,
-               (int)this.body.length(), this.body);
+               (int)this.body.Length(), this.body);
     }
 };
 
@@ -158,7 +158,7 @@ class UsersController {
     UsersController(Sqlite* d) {
         this.db = d;
         /* ensure table exists (idempotent) */
-        this.db->execute(
+        this.db->Execute(
             "CREATE TABLE IF NOT EXISTS users ("
             " id INTEGER PRIMARY KEY,"
             " name TEXT NOT NULL,"
@@ -167,7 +167,7 @@ class UsersController {
             " active INTEGER DEFAULT 1)"
         );
         /* simple audit log for the Pythonic POST demo */
-        this.db->execute(
+        this.db->Execute(
             "CREATE TABLE IF NOT EXISTS audit ("
             " ts INTEGER DEFAULT (strftime('%s','now')),"
             " action TEXT,"
@@ -195,19 +195,19 @@ class UsersController {
         List<dict>* rows;
         dict cnt;
         if (has_role) {
-            rows = this.db->query(
+            rows = this.db->Query(
                 "SELECT id,name,email,role,active FROM users"
                 " WHERE role=? ORDER BY id LIMIT ? OFFSET ?",
                 "sii", (char*)role, limit, offset);
-            cnt = this.db->query_one(
+            cnt = this.db->QueryOne(
                 "SELECT COUNT(*) AS n FROM users WHERE role=?",
                 "s", (char*)role);
         } else {
-            rows = this.db->query(
+            rows = this.db->Query(
                 "SELECT id,name,email,role,active FROM users"
                 " ORDER BY id LIMIT ? OFFSET ?",
                 "ii", limit, offset);
-            cnt = this.db->query_one(
+            cnt = this.db->QueryOne(
                 "SELECT COUNT(*) AS n FROM users");
         }
         if (!rows) return resp_bad("query failed");
@@ -220,7 +220,7 @@ class UsersController {
         /* Non-capturing free function works in method bodies; fat-arrow HOFs
            inside methods still have parser gaps on some dialects. */
         auto data = rows->Filter(row_is_active);
-        for (auto r in data) printf("  row: %s\n", r.json());
+        for (auto r in data) printf("  row: %s\n", r.Json());
 
         try {
             dict env = {
@@ -229,7 +229,7 @@ class UsersController {
                 "limit": limit,
                 "data":  data.ToDict()
             };
-            return resp_ok(env.json());
+            return resp_ok(env.Json());
         }
         catch (Exception e) {
             return resp_bad("Internal server error");
@@ -238,7 +238,7 @@ class UsersController {
 
     /* ── GET /api/users/{id} ──────────────────────────────────────────── */
     Response* Get(Request* req, int id) {
-        List<dict>* rows = this.db->query(
+        List<dict>* rows = this.db->Query(
             "SELECT id,name,email,role,active FROM users WHERE id=?",
             "i", id);
         if (!rows) return resp_not_found(f"User {id}");
@@ -248,7 +248,7 @@ class UsersController {
         }
         defer delete rows;
         /* Use the dict JSON directly (simpler & avoids manual f-string) */
-        return resp_ok(rows->Get(0).json());
+        return resp_ok(rows->Get(0).Json());
     }
 
     /* ── POST /api/users  (Pythonic: explicit tx + audit log) ─────────── */
@@ -259,7 +259,7 @@ class UsersController {
             return resp_bad("name and email required");
 
         /* duplicate email check via query */
-        List<dict>* dup = this.db->query(
+        List<dict>* dup = this.db->Query(
             "SELECT 1 FROM users WHERE email=?", "s",
             (char*)req->body.email);
         if (dup && dup->Count()>0) {
@@ -270,10 +270,10 @@ class UsersController {
 
         /* Pythonic touch: use a real Transaction so any failure rolls back
            both the INSERT and the audit row. */
-        Transaction* tx = this.db->begin();
+        Transaction* tx = this.db->Begin();
         defer delete tx;
 
-        int rc = this.db->execute(
+        int rc = this.db->Execute(
             "INSERT INTO users(name,email,role,active) VALUES(?,?,?,?)",
             "sssi",
             (char*)req->body.name,
@@ -282,24 +282,24 @@ class UsersController {
             (req->body.active!=0)?(int)(long)req->body.active:1);
         if (rc < 0) return resp_bad("insert failed");
 
-        long new_id = this.db->lastInsertRowId();
+        long new_id = this.db->LastInsertRowId();
 
         /* audit trail inside same tx */
-        this.db->execute("INSERT INTO audit(action,user_id) VALUES(?,?)",
+        this.db->Execute("INSERT INTO audit(action,user_id) VALUES(?,?)",
                          "si", "create", (int)new_id);
 
-        tx->commit();          /* explicit commit — dtor would rollback */
+        tx->Commit();          /* explicit commit — dtor would rollback */
 
         /* return the freshly inserted row (single query) */
-        List<dict>* fresh = this.db->query(
+        List<dict>* fresh = this.db->Query(
             "SELECT id,name,email,role,active FROM users WHERE id=?",
             "i", (int)new_id);
         if (!fresh) {
             dict created = { "id": (int)new_id };
-            return resp_created(created.json());
+            return resp_created(created.Json());
         }
         defer delete fresh;
-        return resp_created(fresh->Get(0).json());
+        return resp_created(fresh->Get(0).Json());
     }
 
     /* ── PUT /api/users/{id}  (partial update via prepared statement) ──── */
@@ -320,15 +320,15 @@ class UsersController {
            so the strings survive in `parts` for the join() below. */
         auto parts = keys->Map(col_eq_placeholder);
 
-        String sql = "UPDATE users SET " + parts.join(",") + " WHERE id=?";
-        Statement* stmt = this.db->prepare((char*)sql);
+        String sql = "UPDATE users SET " + parts.Join(",") + " WHERE id=?";
+        Statement* stmt = this.db->Prepare((char*)sql);
         defer delete stmt;
 
         int idx = 1;
-        for (auto v in vals) stmt->bind(idx++, v);   /* bind(int,dict) dispatches on type tag */
-        stmt->bind(idx, id);
+        for (auto v in vals) stmt->Bind(idx++, v);   /* bind(int,dict) dispatches on type tag */
+        stmt->Bind(idx, id);
 
-        int rc = stmt->execute();
+        int rc = stmt->Execute();
         if (rc < 0) return resp_bad("update failed");
 
         return this->Get(req, id);   /* re-use Get path */
@@ -336,7 +336,7 @@ class UsersController {
 
     /* ── DELETE /api/users/{id}  (soft delete by setting active=0) ────── */
     Response* Delete(Request* req, int id) {
-        int rc = this.db->execute(
+        int rc = this.db->Execute(
             "UPDATE users SET active=0 WHERE id=?", "i", id);
         if (rc < 0) return resp_bad("delete failed");
         return resp_no_content();
@@ -347,13 +347,13 @@ class UsersController {
    the original string logic for path-parameter extraction) ───────────── */
 Response* dispatch(UsersController* ctrl, Request* req) {
     String base = "/api/users";
-    if (req->path.equals(base)) {
+    if (req->path.Equals(base)) {
         if (req->IsGet())  return ctrl->List(req);
         if (req->IsPost()) return ctrl->Create(req);
     }
-    if (req->path.starts_with(base+"/")) {
+    if (req->path.StartsWith(base+"/")) {
         String id_str = path_after(req->path, base);
-        if (id_str!=NULL && !id_str.empty()) {
+        if (id_str!=NULL && !id_str.Empty()) {
             int id = atoi(id_str);
             if (req->IsGet())    return ctrl->Get(req,id);
             if (req->IsPut())    return ctrl->Update(req,id);
@@ -366,7 +366,7 @@ Response* dispatch(UsersController* ctrl, Request* req) {
 void log_req(Request* r) {
     String qs = "";
     if (r->queryParams && r->queryParams->Count() > 0)
-        qs = "?" + r->queryParams->to_string();
+        qs = "?" + r->queryParams->ToString();
     printf("→ %s %s%s\n", r->method, r->path, qs);
 }
 void log_res(Response* r) {
@@ -379,7 +379,7 @@ int main() {
     printf("   classh-restful  —  SQLite-backed classy REST controller   \n");
     printf("════════════════════════════════════════════════════════════\n\n");
 
-    Sqlite* db = Sqlite.open(":memory:");
+    Sqlite* db = Sqlite.Open(":memory:");
     if (!db) { printf("cannot open :memory: db\n"); return 1; }
     defer delete db;
 
@@ -387,9 +387,9 @@ int main() {
     defer delete ctrl;
 
     /* seed a few rows via raw SQL (controller would also work) */
-    db->execute("INSERT INTO users VALUES(1,'Ada Lovelace','ada@analytical.engine','admin',1)");
-    db->execute("INSERT INTO users VALUES(2,'Alan Turing','alan@bletchley.uk','editor',1)");
-    db->execute("INSERT INTO users VALUES(3,'Grace Hopper','grace@cobol.dev','viewer',0)");
+    db->Execute("INSERT INTO users VALUES(1,'Ada Lovelace','ada@analytical.engine','admin',1)");
+    db->Execute("INSERT INTO users VALUES(2,'Alan Turing','alan@bletchley.uk','editor',1)");
+    db->Execute("INSERT INTO users VALUES(3,'Grace Hopper','grace@cobol.dev','viewer',0)");
     printf("Seeded 3 users.\n\n");
 
     /* 1. GET collection (no filter) */

@@ -82,7 +82,7 @@ void print_usage() {
 
 /* Extract filename from URL by finding last '/' */
 String extract_filename_from_url(String url) {
-    int len = (int)url.length();
+    int len = (int)url.Length();
     int i;
     for (i = len - 1; i >= 0; i--) {
         if (((char *)url)[i] == '/') {
@@ -90,7 +90,7 @@ String extract_filename_from_url(String url) {
         }
     }
     if (i >= 0 && i < len - 1) {
-        return url.substr(i + 1, len - i - 1);
+        return url.Substr(i + 1, len - i - 1);
     }
     return "index.html";
 }
@@ -111,11 +111,11 @@ int main(int argc, char *argv[]) {
     while (i < argc) {
         String arg = argv[i];
 
-        if (arg.equals("--help") || arg.equals("-h")) {
+        if (arg.Equals("--help") || arg.Equals("-h")) {
             print_usage();
             return 0;
         }
-        else if (arg.equals("-X") || arg.equals("--request")) {
+        else if (arg.Equals("-X") || arg.Equals("--request")) {
             i = i + 1;
             if (i >= argc) {
                 printf("error: %s requires an argument\n", (char *)arg);
@@ -124,7 +124,7 @@ int main(int argc, char *argv[]) {
             config->method = argv[i];
             i = i + 1;
         }
-        else if (arg.equals("-d") || arg.equals("--data")) {
+        else if (arg.Equals("-d") || arg.Equals("--data")) {
             i = i + 1;
             if (i >= argc) {
                 printf("error: %s requires an argument\n", (char *)arg);
@@ -133,7 +133,7 @@ int main(int argc, char *argv[]) {
             config->data = argv[i];
             i = i + 1;
         }
-        else if (arg.equals("-H") || arg.equals("--header")) {
+        else if (arg.Equals("-H") || arg.Equals("--header")) {
             i = i + 1;
             if (i >= argc) {
                 printf("error: %s requires an argument\n", (char *)arg);
@@ -142,7 +142,7 @@ int main(int argc, char *argv[]) {
             config->headers->Add(argv[i]);
             i = i + 1;
         }
-        else if (arg.equals("-o") || arg.equals("--output")) {
+        else if (arg.Equals("-o") || arg.Equals("--output")) {
             i = i + 1;
             if (i >= argc) {
                 printf("error: %s requires an argument\n", (char *)arg);
@@ -151,25 +151,25 @@ int main(int argc, char *argv[]) {
             config->output_file = argv[i];
             i = i + 1;
         }
-        else if (arg.equals("-O") || arg.equals("--remote-name")) {
+        else if (arg.Equals("-O") || arg.Equals("--remote-name")) {
             config->remote_name = 1;
             i = i + 1;
         }
-        else if (arg.equals("-i") || arg.equals("--include")) {
+        else if (arg.Equals("-i") || arg.Equals("--include")) {
             config->include_headers = 1;
             i = i + 1;
         }
-        else if (arg.equals("-I") || arg.equals("--head")) {
+        else if (arg.Equals("-I") || arg.Equals("--head")) {
             config->head_request = 1;
             i = i + 1;
         }
-        else if (arg.equals("-v") || arg.equals("--verbose")) {
+        else if (arg.Equals("-v") || arg.Equals("--verbose")) {
             config->verbose = 1;
             i = i + 1;
         }
         else {
             /* Treat as URL */
-            if (url.length() == 0) {
+            if (url.Length() == 0) {
                 url = arg;
             } else {
                 printf("error: unexpected argument: %s\n", (char *)arg);
@@ -179,13 +179,13 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (url.length() == 0) {
+    if (url.Length() == 0) {
         printf("error: URL is required\n");
         return 1;
     }
 
     /* Handle remote name option */
-    if (config->remote_name && config->output_file.length() == 0) {
+    if (config->remote_name && config->output_file.Length() == 0) {
         config->output_file = extract_filename_from_url(url);
     }
 
@@ -198,7 +198,7 @@ int main(int argc, char *argv[]) {
         printf("classyc curl-like client\n");
         printf("Method: %s\n", (char *)config->method);
         printf("URL: %s\n", (char *)url);
-        if (config->data.length() > 0) {
+        if (config->data.Length() > 0) {
             printf("Data: %s\n", (char *)config->data);
         }
         if (config->headers->Count() > 0) {
@@ -207,7 +207,7 @@ int main(int argc, char *argv[]) {
                 printf("  %s\n", (char *)header);
             }
         }
-        if (config->output_file.length() > 0) {
+        if (config->output_file.Length() > 0) {
             printf("Output: %s\n", (char *)config->output_file);
         }
         if (config->include_headers) {
@@ -225,10 +225,10 @@ int main(int argc, char *argv[]) {
         /* Use the general request method to support headers and body for all methods */
         if (strcmp((char *)config->method, "HEAD") == 0) {
             /* For HEAD, we can use GET but then discard the body */
-            resp = Http.request("GET", (char *)url, config->headers, NULL);
+            resp = Http.Request("GET", (char *)url, config->headers, NULL);
         } else {
-            resp = Http.request((char *)config->method, (char *)url, config->headers,
-                               (config->data.length() > 0) ? (char *)config->data : NULL);
+            resp = Http.Request((char *)config->method, (char *)url, config->headers,
+                               (config->data.Length() > 0) ? (char *)config->data : NULL);
         }
 
         defer delete resp;
@@ -237,10 +237,10 @@ int main(int argc, char *argv[]) {
             printf("Status: %d %s\n", resp->status, (char *)resp->statusText);
 
             // Print response headers
-            auto headers = resp->headerNames();
+            auto headers = resp->HeaderNames();
             defer delete headers;
             for (auto name in headers) {
-                String value = resp->header((char *)name);
+                String value = resp->Header((char *)name);
                 printf("%s: %s\n", (char *)name, (char *)value);
             }
             printf("\n");
@@ -250,7 +250,7 @@ int main(int argc, char *argv[]) {
         FILE* out = stdout;
         int should_close = 0;
 
-        if (config->output_file.length() > 0) {
+        if (config->output_file.Length() > 0) {
             out = fopen((char *)config->output_file, "w");
             if (out == NULL) {
                 printf("Error: Cannot open output file '%s'\n", (char *)config->output_file);
@@ -264,10 +264,10 @@ int main(int argc, char *argv[]) {
             fprintf(out, "HTTP/%d %d %s\r\n",
                     1, resp->status, (char *)resp->statusText);
 
-            auto headers = resp->headerNames();
+            auto headers = resp->HeaderNames();
             defer delete headers;
             for (auto name in headers) {
-                String value = resp->header((char *)name);
+                String value = resp->Header((char *)name);
                 fprintf(out, "%s: %s\r\n", (char *)name, (char *)value);
             }
             fprintf(out, "\r\n");
@@ -275,12 +275,12 @@ int main(int argc, char *argv[]) {
 
         // Output body (unless it's a HEAD request and we're not including headers)
         if (!(config->head_request && !config->include_headers)) {
-            if (resp->length() > 0) {
-                fwrite((char *)resp->body, 1, resp->length(), out);
-                if (config->include_headers || config->output_file.length() == 0) {
+            if (resp->Length() > 0) {
+                fwrite((char *)resp->body, 1, resp->Length(), out);
+                if (config->include_headers || config->output_file.Length() == 0) {
                     fprintf(out, "\n");
                 }
-            } else if (!config->include_headers && config->output_file.length() == 0) {
+            } else if (!config->include_headers && config->output_file.Length() == 0) {
                 fprintf(out, "(No response body)\n");
             }
         }
@@ -290,7 +290,7 @@ int main(int argc, char *argv[]) {
             out = NULL;
         }
 
-        if (!resp->ok()) {
+        if (!resp->Ok()) {
             printf("Request failed with status %d\n", resp->status);
             return resp->status;
         }

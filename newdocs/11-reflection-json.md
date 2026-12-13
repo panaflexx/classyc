@@ -66,6 +66,9 @@ cfg.host                     // a dict; cast leaves to read them
 (char *) cfg.host            // "localhost"
 (int) cfg.port               // 8080
 "host" in cfg                // 1
+cfg.Length()                 // number of keys (arrays: element count; alias: Count())
+cfg.Type()                   // DictType tag (include "dict_types.h")
+cfg.Json()                   // serialize to String (same as json(cfg))
 json(cfg)                    // {"host":"localhost","port":8080,"tags":["a","b"],"debug":1}
 dict d = json(text);         // parse
 for (auto k in d) ...        // keys

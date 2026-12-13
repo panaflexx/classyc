@@ -22,8 +22,30 @@ String e = f"{ratio:.2f} {n:04d}";    // with a printf spec (02-language.md)
 ```
 
 `+` concatenates when **one operand is a String** (a `String` variable or
-a `(String)` cast); the other may be a String, a literal, a `char *` or a
-number (converted to text).
+a `(String)` cast); the other may be a String, a literal, a `char *`, a
+number, a class value/pointer with `ToString()`, or a nullable `T?`.
+
+### Automatic `.ToString()` in f-strings and `+`
+
+Any class (value or pointer) that defines a zero-argument `String ToString()`
+(or `char * ToString()`) formats automatically inside `f"{obj}"`,
+`f"{obj:-12s}"`, and `str + obj` — including virtual overrides and inherited
+`ToString()` methods. Null class pointers and null `T?` values format as
+`"null"`, and receiver expressions are evaluated once. Built-in `vec<T, N>`
+vectors and `Mat4f` provide `ToString()` automatically. Interpolating a class
+without `ToString()` is a compile-time error.
+
+```c
+class Point {
+    int X, Y;
+    Point(int x, int y) { X = x; Y = y; }
+    String ToString() { return f"({X}, {Y})"; }
+};
+
+Point p = Point(3, 4);
+Point *np = null;
+String s = f"p={p}, np={np}, pad={p:-8s}";   // "p=(3, 4), np=null, pad=(3, 4)  "
+```
 
 ## Methods
 
@@ -31,33 +53,33 @@ These are the built-in methods (`include/string_builtins.h`):
 
 | | |
 |---|---|
-| `length()` | code points, not bytes (`"Schöne"` is 6; `strlen` gives bytes) |
-| `empty()` | 1 when the length is 0 |
-| `find(s)` | code-point index of the first match, or `(size_t) -1` |
-| `contains(s)`, `starts_with(s)`, `ends_with(s)` | 0 / 1 |
-| `equals(s)` | content equality; a null String counts as `""` |
-| `substr(pos, len)` | a negative `pos` or `len`, or `pos` past the end, throws `OutOfBoundsException`; `pos == length()` gives `""`; a `len` past the end is clamped |
-| `replace(old, new)` | every occurrence |
-| `replace(pos, len, new)` | positional, pairs with `find` |
-| `upper()`, `lower()` | **ASCII letters only**: `"grüße".upper()` is `"GRüßE"` |
-| `trim()` | |
-| `split(sep)` | a new `List<String> *` — `delete` it |
-| `detach()` | see Lifetimes |
-| `String.copy(p, n)` | static: a String from the first `n` bytes of `p` |
-| `String.attach(p)` | static: see Lifetimes |
-| `list.join(sep)` | on a `List<String>` |
+| `Length()` | code points, not bytes (`"Schöne"` is 6; `strlen` gives bytes) |
+| `Empty()` | 1 when the length is 0 |
+| `Find(s)` | code-point index of the first match, or `(size_t) -1` |
+| `Contains(s)`, `StartsWith(s)`, `EndsWith(s)` | 0 / 1 |
+| `Equals(s)` | content equality; a null String counts as `""` |
+| `Substr(pos, len)` | a negative `pos` or `len`, or `pos` past the end, throws `OutOfBoundsException`; `pos == Length()` gives `""`; a `len` past the end is clamped |
+| `Replace(old, new)` | every occurrence |
+| `Replace(pos, len, new)` | positional, pairs with `Find` |
+| `Upper()`, `Lower()` | **ASCII letters only**: `"grüße".Upper()` is `"GRüßE"` |
+| `Trim()` | |
+| `Split(sep)` | a new `List<String> *` — `delete` it |
+| `Detach()` | see Lifetimes |
+| `String.Copy(p, n)` | static: a String from the first `n` bytes of `p` |
+| `String.Attach(p)` | static: see Lifetimes |
+| `list.Join(sep)` | on a `List<String>` |
 
 ```c
-"hello world".find("world")          // 6
-h.replace(0, 5, "HELLO")             // "HELLO world"
-List<String> *parts = "a,b,c".split(",");
+"hello world".Find("world")          // 6
+h.Replace(0, 5, "HELLO")             // "HELLO world"
+List<String> *parts = "a,b,c".Split(",");
 defer delete parts;
-parts.join(" | ")                    // "a | b | c"
+parts.Join(" | ")                    // "a | b | c"
 ```
 
 ## Comparing
 
-`==` and `!=` on a `String` compare **text**, the same rule as `equals()`:
+`==` and `!=` on a `String` compare **text**, the same rule as `Equals()`:
 a null String counts as `""`. That includes a String compared with a
 string literal.
 
@@ -67,7 +89,7 @@ String y = (String) "ab" + "c";
 x == y           // 1
 x != y           // 0
 x == "abc"       // 1
-x.equals(y)      // 1
+x.Equals(y)      // 1
 ```
 
 A `switch` on a String compares text the same way. The expression is
@@ -125,8 +147,8 @@ printf("was %s\n", was);          // was closed1
 
 | | |
 |---|---|
-| `s.detach()` | the same String, no longer released by its scope; release it with `c2m_str_drop(s)` (declare `extern void c2m_str_drop(const char *);`) |
-| `String.attach(p)` | adopt a `malloc`'d `char *` (from `strdup`, a C library). It is `realloc`'d to make room for the header, so **`p` is consumed**: don't use or free it afterwards |
+| `s.Detach()` | the same String, no longer released by its scope; release it with `c2m_str_drop(s)` (declare `extern void c2m_str_drop(const char *);`) |
+| `String.Attach(p)` | adopt a `malloc`'d `char *` (from `strdup`, a C library). It is `realloc`'d to make room for the header, so **`p` is consumed**: don't use or free it afterwards |
 | `strdup((char *) s)` | hand a C function a buffer it will `free` |
 
 **Never `free()` a String** — not one you made, not one you detached. Its
@@ -145,12 +167,12 @@ first gets an error, and only where it becomes a String.
    literal + number is pointer arithmetic, not a String". Passed to
    `printf("%s", ...)` or a `char *` it is still silent C. Write
    `(String) "rows: " + 3`, `f"rows: {n}"`, or start from a String variable.
-2. **`if (s.find(x))` is backwards:** a match at 0 is false and a miss
-   (`(size_t) -1`) is true. Use `contains`.
+2. **`if (s.Find(x))` is backwards:** a match at 0 is false and a miss
+   (`(size_t) -1`) is true. Use `Contains`.
 3. **`s == 0` is a null test**, not `s == ""`. A null String and `""` are
    `==` to each other (both empty text) and a null String is `== 0`.
    Comparing a String with a `char *` variable compares addresses.
-4. **`upper` / `lower` are ASCII-only** (the old README's `"Schöne Grüße"`
+4. **`Upper` / `Lower` are ASCII-only** (the old README's `"Schöne Grüße"`
    example shows full Unicode case mapping, which doesn't happen).
 5. **A String can't be indexed:** `s[1]` is an error ("subscripted value is
    neither array nor pointer"). `((char *) s)[1]` gives a byte.

@@ -28,7 +28,7 @@ int main() {
     /* ── List<Item*>.owns() ──────────────────────────────────────────── */
     printf("List<Item*>.owns():\n");
     {
-        List<Item*>* owned = new List<Item*>().owns();
+        List<Item*>* owned = new List<Item*>().Owns();
         owned->Add(new Item(1));
         owned->Add(new Item(2));
         owned->Add(new Item(3));
@@ -51,7 +51,7 @@ int main() {
     /* ── Set<Item*>.owns() ───────────────────────────────────────────── */
     printf("\nSet<Item*>.owns():\n");
     {
-        Set<Item*>* owned = new Set<Item*>().owns();
+        Set<Item*>* owned = new Set<Item*>().Owns();
         owned->Add(new Item(10));
         owned->Add(new Item(20));
         int before = item_dtors;
@@ -62,7 +62,7 @@ int main() {
     /* ── Map<int, Item*>.ownsValues() ────────────────────────────────── */
     printf("\nMap<int, Item*>.ownsValues():\n");
     {
-        Map<int, Item*>* owned = new Map<int, Item*>().ownsValues();
+        Map<int, Item*>* owned = new Map<int, Item*>().OwnsValues();
         owned->Set(1, new Item(100));
         owned->Set(2, new Item(200));
         owned->Set(3, new Item(300));

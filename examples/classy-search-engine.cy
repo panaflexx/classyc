@@ -99,7 +99,7 @@ List<Term*>* reduce_postings(List<Posting*>* postings) {
     });
 
     /* This list OWNS the Terms it creates — deleting it runs ~Term() on each. */
-    List<Term*>* index = new List<Term*>().owns();
+    List<Term*>* index = new List<Term*>().Owns();
     Term* cur = NULL;
     for (auto post in postings) {
         if (cur == NULL || strcmp(cur->word, post->term) != 0) {
@@ -153,7 +153,7 @@ List<Hit*>* search(List<Term*>* index, int nDocs, String query) {
     }
 
     /* This list OWNS its Hits — `delete hits` will reclaim them all. */
-    List<Hit*>* hits = new List<Hit*>().owns();
+    List<Hit*>* hits = new List<Hit*>().Owns();
     for (int d = 0; d < nDocs; d++)
         if (tf[d] > 0) hits->Add(new Hit(d, matched[d] * 1000 + tf[d]));
     free(tf);
@@ -189,7 +189,7 @@ int main() {
 
     /* ── Corpus ─────────────────────────────────────────────────────────── */
     /* corpus OWNS its Docs — `delete corpus` runs ~Doc() on each. */
-    List<Doc*>* corpus = new List<Doc*>().owns();
+    List<Doc*>* corpus = new List<Doc*>().Owns();
     corpus->Add(new Doc(0, "Rust",
         "Rust is a fast systems programming language focused on memory "
         "safety without a garbage collector."));
@@ -210,7 +210,7 @@ int main() {
 
     /* ── MAP ────────────────────────────────────────────────────────────── */
     /* postings OWNS its Postings — `delete postings` reclaims them all. */
-    List<Posting*>* postings = new List<Posting*>().owns();
+    List<Posting*>* postings = new List<Posting*>().Owns();
     for (auto d in corpus) map_doc(d, postings);
     printf("MAP    emitted %d (term, doc) postings.\n", postings->Count());
 

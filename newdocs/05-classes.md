@@ -51,14 +51,22 @@ appear in interfaces.
 
 ### Object initializers
 
+Object initializers work on **both** heap (`new`) and value-type instances,
+with or without constructor parentheses, using C11/C++23 designated `.Name = val`
+syntax (matching C11 struct initializers) for own fields, inherited fields, and
+writable properties (auto-properties and validating setters):
+
 ```c
-Point *z = new Point(0, 0) { .Y = 9 };    // constructor first, then designators
+Point *z = new Point(0, 0) { .Y = 9 };                     // heap + ctor + field
+Point *w = new Point { .X = 3, .Y = 4 };                   // heap, no parens
+auto p   = Point() { .X = 3, .Y = 4 };                     // stack value
+auto q   = Point { .X = 5, .Y = 6 };                       // stack value, no parens
+auto cfg = ServerCfg("api") { .Port = 8443, .Label = "v2" }; // fields + properties
 ```
 
-Only after `new`, and only fields: a property (`.Samples = 3`) is "no field
-'Samples' to initialize", and the value form `Point p = Point(1, 2) { ... };`
-is a syntax error that blames the variable name
-(see [known issues](known-issues.md)).
+Initializing a read-only (`get`-only) property is a compile error. Collection
+brace-init (`new List<int>{ 1, 2, 3 }`) continues to coexist cleanly alongside
+`new List<Point>{ Point { .X = 1, .Y = 2 } }`.
 
 ## new, delete, defer
 

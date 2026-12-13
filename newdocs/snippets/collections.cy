@@ -57,9 +57,9 @@ int main() {
     fleet[0].Boost(5);
     printf("%s speed %d (the local copy still %d)\n", fleet[0].Name, fleet[0].Speed, s.Speed);
 
-    /* a List of pointers frees its objects only after .owns() */
+    /* a List of pointers frees its objects only after .Owns() */
     List<Ship*> *ptrs = new List<Ship*>();
-    ptrs.owns();
+    ptrs.Owns();
     ptrs.Add(new Ship());
     delete ptrs;                         /* deletes the Ship too */
     printf("json: %s\n", nums.ToJson());

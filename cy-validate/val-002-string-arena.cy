@@ -36,8 +36,8 @@ String make_label(String base, int n) {
    Strings must be released, but it must NOT free the caller's live Strings. */
 void churn(int rounds) {
     for (int i = 0; i < rounds; i++) {
-        String junk = ((String)"tmp" + i).upper();
-        if (junk.length() == 0) printf("unreachable\n");
+        String junk = ((String)"tmp" + i).Upper();
+        if (junk.Length() == 0) printf("unreachable\n");
     }
 }
 
@@ -66,7 +66,7 @@ int main() {
     String outer = make_label("outer", 9);
     {
         String inner = make_label("inner", 9);
-        String inner2 = (inner + "!").upper();
+        String inner2 = (inner + "!").Upper();
         check(strcmp(inner2, "INNER#9!") == 0, "4a. inner-scope String correct");
     }   /* inner scope's Strings reclaimed here */
     check(strcmp(outer, "outer#9") == 0, "4b. outer String survives inner scope exit");

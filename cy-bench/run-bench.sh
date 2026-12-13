@@ -2,7 +2,7 @@
 # cy-bench/run-bench.sh — run the benchmark suite.
 # Usage: sh cy-bench/run-bench.sh [path-to-classyc] [core|oop|all]
 #
-#   core  Phase H: List pipeline, Map probes
+#   core  Phase H: List pipeline, Map probes, vec<T, N> & Mat4f
 #   oop   OOP features: dispatch (with and without -fno-devirt), properties,
 #         Func and closures, Events, String ownership, exceptions
 #   all   both (default)
@@ -27,6 +27,7 @@ if [ "$WHICH" = core ] || [ "$WHICH" = all ]; then
         echo "########## $b"
         "$CLASSYC" -I include "$b" -eg
     done
+    run cy-bench/bench-vec.cy
 fi
 
 if [ "$WHICH" = oop ] || [ "$WHICH" = all ]; then

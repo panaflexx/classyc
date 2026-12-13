@@ -3,7 +3,7 @@
 // EXIT: 1
 #include <stdio.h>
 class Loader {
-    int Load(String path) { if (path.empty()) throw new IOException("no path"); return 1; }
+    int Load(String path) { if (path.Empty()) throw new IOException("no path"); return 1; }
 };
 int run(Loader *l) { return l.Load(""); }
 int main() {

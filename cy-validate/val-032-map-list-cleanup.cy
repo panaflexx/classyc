@@ -140,16 +140,16 @@ int main() {
     names->Set(2, "two");
     String ij = names->ToJson();
     /* keys become decimal strings */
-    check(ij != NULL && ((String)ij).contains("\"1\""), "5a  int-key ToJson has \"1\"");
-    check(((String)ij).contains("one") && ((String)ij).contains("two"),
+    check(ij != NULL && ((String)ij).Contains("\"1\""), "5a  int-key ToJson has \"1\"");
+    check(((String)ij).Contains("one") && ((String)ij).Contains("two"),
           "5b  int-key ToJson values");
 
     Map<String, int>* sc = new Map<String, int>();
     defer delete sc;
     sc->Set("x", 1);
     sc->Set("y", 2);
-    String sj = sc->to_string();
-    check(sj != NULL && ((String)sj).contains("\"x\""), "5c  to_string via ToJson");
+    String sj = sc->ToString();
+    check(sj != NULL && ((String)sj).Contains("\"x\""), "5c  to_string via ToJson");
 
     Map<double, int>* bad = new Map<double, int>();
     defer delete bad;

@@ -53,7 +53,7 @@ int main() {
     defer delete d;
     Scores s = (Scores) d;
     check(strcmp((char*)s.name, "ada") == 0, "List<int>*: String sibling field bound");
-    check(s.scores->count() == 3,          "List<int>*: array length bound");
+    check(s.scores->Count() == 3,          "List<int>*: array length bound");
     check(s.scores->Get(0) == 10
           && s.scores->Get(1) == 20
           && s.scores->Get(2) == 30,       "List<int>*: element values bound");
@@ -66,7 +66,7 @@ int main() {
         dict dt = json("{\"name\":\"red\",\"aliases\":[\"crimson\",\"scarlet\",\"ruby\"]}");
         t = (Tag) dt;
         check(strcmp((char*)t.name, "red") == 0,           "List<String>*: String sibling bound");
-        check(t.aliases->count() == 3,                      "List<String>*: array length bound");
+        check(t.aliases->Count() == 3,                      "List<String>*: array length bound");
         check(strcmp((char*)t.aliases->Get(0), "crimson") == 0
               && strcmp((char*)t.aliases->Get(2), "ruby") == 0,
               "List<String>*: string element values bound");
@@ -81,7 +81,7 @@ int main() {
     defer delete dp;
     Polyline p = (Polyline) dp;
     check(strcmp((char*)p.label, "tri") == 0,  "List<Point>*: String sibling bound");
-    check(p.pts->count() == 2,                  "List<Point>*: array length bound");
+    check(p.pts->Count() == 2,                  "List<Point>*: array length bound");
     check(p.pts->Get(0).x == 1 && p.pts->Get(0).y == 2
           && p.pts->Get(1).x == 3 && p.pts->Get(1).y == 4,
           "List<Point>*: nested object element fields bound");

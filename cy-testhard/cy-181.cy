@@ -7,7 +7,7 @@ int deep(int n) {
     Rec r; r.A = f"a{n}"; r.B = f"b{n}";
     if (n == 0) throw new RuntimeException("down");
     Rec copy = r;
-    return deep(n - 1) + (int) copy.A.length();
+    return deep(n - 1) + (int) copy.A.Length();
 }
 int main() {
     long h0 = 0;

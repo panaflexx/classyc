@@ -9,7 +9,7 @@ int main() {
     int limit = 30;
     String prefix = "i1";
     auto cheap = items.Where((Item x) => x.Price < limit);
-    auto ones = items.Where((Item x) => x.Name.starts_with(prefix));
+    auto ones = items.Where((Item x) => x.Name.StartsWith(prefix));
     int any = items.Any((Item x) => x.Price == 99);
     Item best = items.Find((Item x) => x.Cheap() && x.Price > 40);
     printf("%d %d %d %s\n", (int) cheap.Count(), (int) ones.Count(), any, best.Name);

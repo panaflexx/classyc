@@ -120,7 +120,7 @@ typedef Widget *WidgetP;
 
 class Form {
     List<WidgetP> *Widgets;
-    Form() { Widgets = new List<WidgetP>(); Widgets.owns(); }
+    Form() { Widgets = new List<WidgetP>(); Widgets.Owns(); }
     void Add(Widget *w) { Widgets.Add(w); }
     Widget *Find(String id) {
         for (WidgetP w in Widgets) if (strcmp(w.Id, id) == 0) return w;

@@ -49,23 +49,23 @@ class Customer {
 String qparam(String qs, String key) {
     if (qs == NULL || key == NULL) return NULL;
     String needle = key + "=";
-    int p = (int) qs.find(needle);
+    int p = (int) qs.Find(needle);
     if (p < 0) return NULL;
-    String rest = qs.substr(p + (int)needle.length(),
-                            (int)qs.length() - p - (int)needle.length());
-    int amp = (int) rest.find("&");
-    if (amp >= 0) return rest.substr(0, amp);
+    String rest = qs.Substr(p + (int)needle.Length(),
+                            (int)qs.Length() - p - (int)needle.Length());
+    int amp = (int) rest.Find("&");
+    if (amp >= 0) return rest.Substr(0, amp);
     return rest;
 }
 
 /* Path segment after a known prefix, stripping a leading slash. */
 String path_after(String path, String prefix) {
-    if (!path.starts_with(prefix)) return NULL;
-    int plen = (int) prefix.length();
-    if (plen >= (int) path.length()) return "";
-    String rest = path.substr(plen, (int)path.length() - plen);
-    if (rest.starts_with("/"))
-        return rest.substr(1, (int)rest.length() - 1);
+    if (!path.StartsWith(prefix)) return NULL;
+    int plen = (int) prefix.Length();
+    if (plen >= (int) path.Length()) return "";
+    String rest = path.Substr(plen, (int)path.Length() - plen);
+    if (rest.StartsWith("/"))
+        return rest.Substr(1, (int)rest.Length() - 1);
     return rest;
 }
 
@@ -79,8 +79,8 @@ class Request {
     dict   body;
 
     Request(String method, String path, String query, String bodyJson) {
-        this.method = method.trim().upper().detach();
-        this.path   = path.trim().lower().detach();
+        this.method = method.Trim().Upper().Detach();
+        this.path   = path.Trim().Lower().Detach();
         if ((char*)query != NULL) this.query = query; else this.query = "";
         this.body   = 0;
         if ((char*)bodyJson != NULL) this.body = json(bodyJson);
@@ -102,7 +102,7 @@ class Response {
     Response(int status, String statusText, String body) {
         this.status     = status;
         this.statusText = statusText;
-        this.body       = body.detach();
+        this.body       = body.Detach();
     }
 };
 
@@ -128,8 +128,8 @@ class CustomersController {
     /* The controller owns its db handle.  Schema is created up-front and
        seeded with three rows so the demo has something to list. */
     CustomersController() {
-        this.db = Sqlite.open(":memory:");
-        this.db->execute(
+        this.db = Sqlite.Open(":memory:");
+        this.db->Execute(
             "CREATE TABLE customers ("
             "  id        INTEGER PRIMARY KEY AUTOINCREMENT,"
             "  firstName TEXT NOT NULL,"
@@ -140,15 +140,15 @@ class CustomersController {
             ")");
 
         /* Seed */
-        this.db->execute(
+        this.db->Execute(
             "INSERT INTO customers(firstName,lastName,email,phone,state) "
             "VALUES (?, ?, ?, ?, ?)", "sssss",
             "Ada", "Lovelace", "ada@analytical.engine", "555-0001", "CA");
-        this.db->execute(
+        this.db->Execute(
             "INSERT INTO customers(firstName,lastName,email,phone,state) "
             "VALUES (?, ?, ?, ?, ?)", "sssss",
             "Alan", "Turing", "alan@bletchley.uk", "555-0002", "NY");
-        this.db->execute(
+        this.db->Execute(
             "INSERT INTO customers(firstName,lastName,email,phone,state) "
             "VALUES (?, ?, ?, ?, ?)", "sssss",
             "Grace", "Hopper", "grace@cobol.dev", "555-0003", "CA");
@@ -164,7 +164,7 @@ class CustomersController {
         int first = 1;
         for (auto r in rows) {
             if (!first) out = out + ",";
-            out = out + r.json();
+            out = out + r.Json();
             first = 0;
         }
         return out + "]";
@@ -179,10 +179,10 @@ class CustomersController {
 
             List<dict>* rows;
             if (state == NULL) {
-                rows = this.db->query(
+                rows = this.db->Query(
                     "SELECT * FROM customers ORDER BY id LIMIT ?", "i", limit);
             } else {
-                rows = this.db->query(
+                rows = this.db->Query(
                     "SELECT * FROM customers WHERE state=? "
                     "ORDER BY id LIMIT ?", "si", (char*)state, limit);
             }
@@ -198,11 +198,11 @@ class CustomersController {
     /* ── GET /api/customers/{id} ────────────────────────────────────── */
     Response* Get(Request* req, int id) {
         try {
-            List<dict>* rows = this.db->query(
+            List<dict>* rows = this.db->Query(
                 "SELECT * FROM customers WHERE id=?", "i", id);
             defer delete rows;
             if (rows->Count() == 0) return resp_not_found(f"Customer {id}");
-            return resp_ok(rows->Get(0).json());
+            return resp_ok(rows->Get(0).Json());
         } catch (SqliteError e) {
             return resp_500(e.Message);
         }
@@ -217,11 +217,11 @@ class CustomersController {
 
         try {
             /* Use a transaction so duplicate-email check + INSERT are atomic. */
-            Transaction* tx = this.db->begin();
+            Transaction* tx = this.db->Begin();
             defer delete tx;          /* dtor ROLLBACKs if commit() never runs */
 
             if (req->body.email != 0) {
-                List<dict>* dup = this.db->query(
+                List<dict>* dup = this.db->Query(
                     "SELECT id FROM customers WHERE email=?", "s",
                     (char*)req->body.email);
                 defer delete dup;
@@ -235,21 +235,21 @@ class CustomersController {
             char* phone = req->body.phone != 0 ? (char*)req->body.phone : "";
             char* state = req->body.state != 0 ? (char*)req->body.state : "";
 
-            this.db->execute(
+            this.db->Execute(
                 "INSERT INTO customers(firstName,lastName,email,phone,state) "
                 "VALUES (?, ?, ?, ?, ?)", "sssss",
                 (char*)req->body.firstName,
                 (char*)req->body.lastName,
                 email, phone, state);
 
-            long new_id = this.db->lastInsertRowId();
-            tx->commit();
+            long new_id = this.db->LastInsertRowId();
+            tx->Commit();
 
             /* Re-read the row so the response reflects what SQLite stored. */
-            List<dict>* created = this.db->query(
+            List<dict>* created = this.db->Query(
                 "SELECT * FROM customers WHERE id=?", "l", new_id);
             defer delete created;
-            return resp_created(created->Get(0).json());
+            return resp_created(created->Get(0).Json());
         } catch (SqliteError e) {
             return resp_500(e.Message);
         }
@@ -262,7 +262,7 @@ class CustomersController {
 
         try {
             /* Make sure the row exists first so we can 404 cleanly. */
-            List<dict>* existing = this.db->query(
+            List<dict>* existing = this.db->Query(
                 "SELECT * FROM customers WHERE id=?", "i", id);
             defer delete existing;
             if (existing->Count() == 0)
@@ -276,7 +276,7 @@ class CustomersController {
             char* ph = req->body.phone     != 0 ? (char*)req->body.phone     : 0;
             char* st = req->body.state     != 0 ? (char*)req->body.state     : 0;
 
-            Statement* upd = this.db->prepare(
+            Statement* upd = this.db->Prepare(
                 "UPDATE customers SET "
                 "  firstName = COALESCE(?, firstName), "
                 "  lastName  = COALESCE(?, lastName), "
@@ -285,18 +285,18 @@ class CustomersController {
                 "  state     = COALESCE(?, state)   "
                 "WHERE id = ?");
             defer delete upd;
-            if (fn) upd->bind(1, fn); else upd->bindNull(1);
-            if (ln) upd->bind(2, ln); else upd->bindNull(2);
-            if (em) upd->bind(3, em); else upd->bindNull(3);
-            if (ph) upd->bind(4, ph); else upd->bindNull(4);
-            if (st) upd->bind(5, st); else upd->bindNull(5);
-            upd->bind(6, id);
-            upd->execute();
+            if (fn) upd->Bind(1, fn); else upd->BindNull(1);
+            if (ln) upd->Bind(2, ln); else upd->BindNull(2);
+            if (em) upd->Bind(3, em); else upd->BindNull(3);
+            if (ph) upd->Bind(4, ph); else upd->BindNull(4);
+            if (st) upd->Bind(5, st); else upd->BindNull(5);
+            upd->Bind(6, id);
+            upd->Execute();
 
-            List<dict>* fresh = this.db->query(
+            List<dict>* fresh = this.db->Query(
                 "SELECT * FROM customers WHERE id=?", "i", id);
             defer delete fresh;
-            return resp_ok(fresh->Get(0).json());
+            return resp_ok(fresh->Get(0).Json());
         } catch (SqliteError e) {
             return resp_500(e.Message);
         }
@@ -305,7 +305,7 @@ class CustomersController {
     /* ── DELETE /api/customers/{id} ─────────────────────────────────── */
     Response* Delete(Request* req, int id) {
         try {
-            int n = this.db->execute(
+            int n = this.db->Execute(
                 "DELETE FROM customers WHERE id=?", "i", id);
             if (n == 0) return resp_not_found(f"Customer {id}");
             return resp_no_content();
@@ -325,9 +325,9 @@ Response* dispatch(CustomersController* ctrl, Request* req) {
         if (req->IsGet())  return ctrl->List(req);
         if (req->IsPost()) return ctrl->Create(req);
     }
-    if (req->path.starts_with(base + "/")) {
+    if (req->path.StartsWith(base + "/")) {
         String id_str = path_after(req->path, base);
-        if (id_str != NULL && !id_str.empty()) {
+        if (id_str != NULL && !id_str.Empty()) {
             int id = atoi(id_str);
             if (req->IsGet())    return ctrl->Get(req, id);
             if (req->IsPut())    return ctrl->Update(req, id);
@@ -343,8 +343,8 @@ Response* dispatch(CustomersController* ctrl, Request* req) {
 void log_request(Request* req) {
     printf("→ %s %s%s%s\n",
            req->method, req->path,
-           req->query.empty() ? "" : "?", req->query);
-    if (req->body != 0) printf("  body: %s\n", req->body.json());
+           req->query.Empty() ? "" : "?", req->query);
+    if (req->body != 0) printf("  body: %s\n", req->body.Json());
 }
 
 void log_response(Response* res) {

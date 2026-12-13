@@ -95,7 +95,7 @@ int main() {
 
     {
         dtor_count = 0;
-        List<Counter*>* owned = new List<Counter*>().owns();
+        List<Counter*>* owned = new List<Counter*>().Owns();
         owned->Add(new Counter(1));
         owned->Add(new Counter(2));
         owned->Add(new Counter(3));
@@ -111,7 +111,7 @@ int main() {
 
     {
         dtor_count = 0;
-        List<Counter*>* owned = new List<Counter*>().owns();
+        List<Counter*>* owned = new List<Counter*>().Owns();
         owned->Add(new Counter(10));
         owned->Add(new Counter(20));
         int before = dtor_count;
@@ -122,7 +122,7 @@ int main() {
 
     {
         dtor_count = 0;
-        List<Counter*>* c = new List<Counter*>().owns();
+        List<Counter*>* c = new List<Counter*>().Owns();
         c->Add(new Counter(1));
         c->Add(new Counter(2));
         int before = dtor_count;
@@ -135,9 +135,9 @@ int main() {
     /* ── 4. owns() API ─────────────────────────────────────────────── */
     printf("\n-- 4. owns() API --\n");
     {
-        List<int>* a = new List<int>().owns(0);
+        List<int>* a = new List<int>().Owns(0);
         check(a != NULL, "4a  owns(0) chainable");
-        List<int>* b = a->owns();
+        List<int>* b = a->Owns();
         check(b == a, "4b  owns() chaining returns this");
         delete a;
     }
@@ -189,7 +189,7 @@ int main() {
     check(rep.Count() == 3 && rep.Get(1) == 42, "5n  Repeat(42,3)");
 
     dict arrDict = nums->ToArrayDict();
-    check((int)arrDict.length() == 6, "5o  ToArrayDict() alias works");
+    check((int)arrDict.Length() == 6, "5o  ToArrayDict() alias works");
 
     List<int>* jt = new List<int>{ 1, 2, 3 };
     defer delete jt;

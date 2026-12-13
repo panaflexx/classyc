@@ -39,7 +39,7 @@ class Buffer {
     ~Buffer() {}
 
     // Append raw bytes to the buffer
-    void append(char *other, size_t len) {
+    void Append(char *other, size_t len) {
         if (!other || len == 0 || this->size >= this->maxlen - 1) {
             return;  // Nothing to append or no space left
         }
@@ -54,7 +54,7 @@ class Buffer {
     }
 
     // Clear the buffer
-    void clear() {
+    void Clear() {
         if (this->size > 0) {
             __builtin_memset(this->data, 0, this->size);
             this->size = 0;
@@ -63,12 +63,12 @@ class Buffer {
     }
 
     // Get the raw buffer
-    char* get_data() {
+    char* GetData() {
         return this->data;
     }
 
     // Get the current size
-    size_t get_size() {
+    size_t GetSize() {
         return this->size;
     }
 };

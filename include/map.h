@@ -280,23 +280,23 @@ class Map<K, V> {
     int Capacity() const { return this->capacity; }
     int IsEmpty()  const { return this->count == 0; }
 
-    /* ownsValues(): mark this map as owner of its pointer values.
-     * Usage: Map<String, Track*>* m = new Map<String, Track*>().ownsValues();
+    /* OwnsValues(): mark this map as owner of its pointer values.
+     * Usage: Map<String, Track*>* m = new Map<String, Track*>().OwnsValues();
      * When the map is deleted, it also deletes each V* value. Returns this. */
-    Map<K, V>* ownsValues() {
+    Map<K, V>* OwnsValues() {
         this->_owns_vals = 1;
         return this;
     }
 
-    /* ownsKeys(): mark this map as owner of its pointer keys (rare; keys are
+    /* OwnsKeys(): mark this map as owner of its pointer keys (rare; keys are
      * usually String/int). When deleted, it also deletes each K* key. Returns this. */
-    Map<K, V>* ownsKeys() {
+    Map<K, V>* OwnsKeys() {
         this->_owns_keys = 1;
         return this;
     }
 
-    /* owns(): own both keys and values. Returns this. */
-    Map<K, V>* owns() {
+    /* Owns(): own both keys and values. Returns this. */
+    Map<K, V>* Owns() {
         this->_owns_keys = 1;
         this->_owns_vals = 1;
         return this;
@@ -713,15 +713,14 @@ class Map<K, V> {
      * (ToJson() would free the referenced value dicts). */
     String ToJson() const {
         dict obj = this->ToDict();
-        String j = obj.json();
+        String j = obj.Json();
         dict_destroy(obj);
         return j;
     }
 
-    /* C# / f-string friendly aliases.  Must sit after ToJson() so the body can
+    /* C# / f-string friendly alias.  Must sit after ToJson() so the body can
      * call it (method order matters in ClassyC generics). */
     String ToString() const { return this->ToJson(); }
-    String to_string() const { return this->ToJson(); }
 
 };
 

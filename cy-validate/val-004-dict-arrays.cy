@@ -39,9 +39,9 @@ int main() {
 
     /* C1: array length via .length() / .count() (method-call form so they
        do not shadow real dict keys named `length` / `count`). */
-    check((int)d.nums.length() == 3,                "C1: d.nums.length() == 3");
-    check((int)d.nums.count()  == 3,                "C1: d.nums.count()  == 3");
-    check((int)d.length()      == 1,                "C1: d.length() on object (one key)");
+    check((int)d.nums.Length() == 3,                "C1: d.nums.Length() == 3");
+    check((int)d.nums.Count()  == 3,                "C1: d.nums.Count()  == 3");
+    check((int)d.Length()      == 1,                "C1: d.Length() on object (one key)");
 
     /* array of objects: the exact 'name.array[0].value' form */
     dict r = json("{\"items\":[{\"value\":7,\"name\":\"a\"},{\"value\":9,\"name\":\"b\"}]}");
@@ -62,7 +62,7 @@ int main() {
     check(strcmp((char*)json(s0), "\"a\"") == 0,    "C2: json(string-leaf) prints '\"a\"'");
 
     /* round-trip whole structure preserves the nested array */
-    dict d2 = json((char*)r.json());
+    dict d2 = json((char*)r.Json());
     check("items" in d2,                            "round-trip preserves array key");
 
     /* C3: for-in over a dict array iterates N times.
@@ -112,11 +112,11 @@ int main() {
         "rows": [ { "v": 1 }, { "v": 2 } ],
         "nested": [ [1, 2], [3] ]
     };
-    check((int)lit.nums.length() == 3 && (int)lit.nums[1] == 20,
+    check((int)lit.nums.Length() == 3 && (int)lit.nums[1] == 20,
           "C4: [10,20,30] brace-init array");
     check(strcmp((char*)lit.tags[0], "a") == 0,     "C4: string array element");
-    check((int)lit.empty.length() == 0,             "C4: empty [] is array len 0");
-    check((int)lit.obj.length() == 0,               "C4: empty {} is object (0 keys)");
+    check((int)lit.empty.Length() == 0,             "C4: empty [] is array len 0");
+    check((int)lit.obj.Length() == 0,               "C4: empty {} is object (0 keys)");
     check((int)lit.rows[1].v == 2,                  "C4: array of objects");
     check((int)lit.nested[0][1] == 2,               "C4: nested arrays");
     check(strcmp((char*)json(lit.nums), "[10,20,30]") == 0,
@@ -125,7 +125,7 @@ int main() {
     /* Assignment form */
     dict m = {};
     m = { "powers": [1, 2, 3, 4] };
-    check((int)m.powers.length() == 4 && (int)m.powers[3] == 4,
+    check((int)m.powers.Length() == 4 && (int)m.powers[3] == 4,
           "C4: assign dict = { \"k\": [...] }");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);

@@ -71,14 +71,14 @@ int main() {
 
     /* d.json() serialize method (not a key — keys use bare d.json) */
     dict tiny = { "a": 1, "b": 2 };
-    char *j = tiny.json();
+    char *j = tiny.Json();
     check(j != 0 && strlen(j) > 5, "d.json() serializes");
     printf("  tiny.json() = %s\n", j);
 
     /* Bare d.json is a field named "json", not serialization */
     dict mixed = { "a": 1, "json": "payload" };
     check(strcmp((char*)mixed.json, "payload") == 0, "bare d.json is key access");
-    check(strstr(mixed.json(), "payload") != 0, "d.json() still serializes whole object");
+    check(strstr(mixed.Json(), "payload") != 0, "d.Json() still serializes whole object");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;

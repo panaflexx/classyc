@@ -26,38 +26,38 @@ int main() {
     printf("=== val-015 string-literal methods + replace + List.Map ===\n\n");
 
     /* ── B1: instance methods directly on string literals ──────────────── */
-    check(strcmp((char*)"MiXeD".upper(), "MIXED") == 0, "literal.upper()");
-    check(strcmp((char*)"MiXeD".lower(), "mixed") == 0, "literal.lower()");
-    check("abc".equals("abc") == 1,                     "literal.equals() true");
-    check("abc".equals("abd") == 0,                     "literal.equals() false");
-    check("hello world".contains("wor") == 1,           "literal.contains()");
-    check("file.pdf".starts_with("file") == 1,          "literal.starts_with()");
-    check("file.pdf".ends_with(".pdf") == 1,            "literal.ends_with()");
-    check("héllo".length() == 5,                        "literal.length() counts code points");
-    check("abcdef".find("cd") == 2,                     "literal.find() index");
-    check(strcmp((char*)"abcdef".substr(1, 3), "bcd") == 0, "literal.substr()");
-    check(strcmp((char*)"  pad  ".trim(), "pad") == 0,  "literal.trim()");
+    check(strcmp((char*)"MiXeD".Upper(), "MIXED") == 0, "literal.Upper()");
+    check(strcmp((char*)"MiXeD".Lower(), "mixed") == 0, "literal.Lower()");
+    check("abc".Equals("abc") == 1,                     "literal.Equals() true");
+    check("abc".Equals("abd") == 0,                     "literal.Equals() false");
+    check("hello world".Contains("wor") == 1,           "literal.Contains()");
+    check("file.pdf".StartsWith("file") == 1,          "literal.StartsWith()");
+    check("file.pdf".EndsWith(".pdf") == 1,            "literal.EndsWith()");
+    check("héllo".Length() == 5,                        "literal.Length() counts code points");
+    check("abcdef".Find("cd") == 2,                     "literal.Find() index");
+    check(strcmp((char*)"abcdef".Substr(1, 3), "bcd") == 0, "literal.Substr()");
+    check(strcmp((char*)"  pad  ".Trim(), "pad") == 0,  "literal.Trim()");
 
-    /* static String.copy(...) keyword receiver still works */
-    check(strcmp((char*)String.copy("xyz", 3), "xyz") == 0, "String.copy() static still works");
+    /* static String.Copy(...) keyword receiver still works */
+    check(strcmp((char*)String.Copy("xyz", 3), "xyz") == 0, "String.Copy() static still works");
 
     /* ── A2: 2-arg search-and-replace ──────────────────────────────────── */
     String path = "report.pdf";
-    path = path.replace(".pdf", ".txt");
-    check(strcmp((char*)path, "report.txt") == 0,       "replace(needle,repl) single match");
-    check(strcmp((char*)"a-b-c-d".replace("-", "_"), "a_b_c_d") == 0,
-          "replace(needle,repl) multiple matches");
-    check(strcmp((char*)"x x x".replace("x", "[X]"), "[X] [X] [X]") == 0,
-          "replace(needle,repl) replacement longer than needle");
-    check(strcmp((char*)"a,b,c".replace(",", ""), "abc") == 0,
-          "replace(needle,'') deletes");
-    check(strcmp((char*)"abc".replace("z", "Q"), "abc") == 0,
-          "replace(needle,repl) needle absent -> unchanged");
+    path = path.Replace(".pdf", ".txt");
+    check(strcmp((char*)path, "report.txt") == 0,       "Replace(needle,repl) single match");
+    check(strcmp((char*)"a-b-c-d".Replace("-", "_"), "a_b_c_d") == 0,
+          "Replace(needle,repl) multiple matches");
+    check(strcmp((char*)"x x x".Replace("x", "[X]"), "[X] [X] [X]") == 0,
+          "Replace(needle,repl) replacement longer than needle");
+    check(strcmp((char*)"a,b,c".Replace(",", ""), "abc") == 0,
+          "Replace(needle,'') deletes");
+    check(strcmp((char*)"abc".Replace("z", "Q"), "abc") == 0,
+          "Replace(needle,repl) needle absent -> unchanged");
 
-    /* positional 3-arg replace must still behave as before */
+    /* positional 3-arg Replace must still behave as before */
     String p = "abcdef";
-    check(strcmp((char*)p.replace(0, 3, "XYZ"), "XYZdef") == 0,
-          "positional replace(pos,len,repl) preserved");
+    check(strcmp((char*)p.Replace(0, 3, "XYZ"), "XYZdef") == 0,
+          "positional Replace(pos,len,repl) preserved");
 
     /* ── B4: List<T>.Map (chains with Filter; both return by value) ──── */
     List<int>* nums = new List<int>{ 1, 2, 3, 4 };

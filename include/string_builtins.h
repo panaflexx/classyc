@@ -23,63 +23,66 @@
 
 /* ── Instance methods ─────────────────────────────────────────────────── */
 
-[[builtin_method("String", "length", "c2m_str_length", 0, "size_t")]]
-static int __bm_str_length;
+[[builtin_method("String", "Length", "c2m_str_length", 0, "size_t")]]
+static int __bm_str_Length;
 
-[[builtin_method("String", "empty", "c2m_str_empty", 0, "int")]]
-static int __bm_str_empty;
+[[builtin_method("String", "Empty", "c2m_str_empty", 0, "int")]]
+static int __bm_str_Empty;
 
-[[builtin_method("String", "substr", "c2m_str_substr", 2, "String")]]
-static int __bm_str_substr;
+[[builtin_method("String", "Substr", "c2m_str_substr", 2, "String")]]
+static int __bm_str_Substr;
 
-[[builtin_method("String", "find", "c2m_str_find", 1, "size_t")]]
-static int __bm_str_find;
+[[builtin_method("String", "Find", "c2m_str_find", 1, "size_t")]]
+static int __bm_str_Find;
 
-/* replace is overloaded by arity (3 = positional, 2 = search-and-replace) */
-[[builtin_method("String", "replace", "c2m_str_replace", 3, "String")]]
-static int __bm_str_replace;
+/* Replace is overloaded by arity (3 = positional, 2 = search-and-replace) */
+[[builtin_method("String", "Replace", "c2m_str_replace", 3, "String")]]
+static int __bm_str_Replace;
 
-[[builtin_method("String", "replace", "c2m_str_replace_all", 2, "String")]]
-static int __bm_str_replace_all;
+[[builtin_method("String", "Replace", "c2m_str_replace_all", 2, "String")]]
+static int __bm_str_Replace_all;
 
-[[builtin_method("String", "upper", "c2m_str_upper", 0, "String")]]
-static int __bm_str_upper;
+[[builtin_method("String", "Upper", "c2m_str_upper", 0, "String")]]
+static int __bm_str_Upper;
 
-[[builtin_method("String", "lower", "c2m_str_lower", 0, "String")]]
-static int __bm_str_lower;
+[[builtin_method("String", "Lower", "c2m_str_lower", 0, "String")]]
+static int __bm_str_Lower;
 
-[[builtin_method("String", "detach", "c2m_str_detach", 0, "String")]]
-static int __bm_str_detach;
+[[builtin_method("String", "Clone", "c2m_str_clone", 0, "String")]]
+static int __bm_str_Clone;
 
-[[builtin_method("String", "starts_with", "c2m_str_starts_with", 1, "int")]]
-static int __bm_str_starts_with;
+[[builtin_method("String", "Detach", "c2m_str_detach", 0, "String")]]
+static int __bm_str_Detach;
 
-[[builtin_method("String", "ends_with", "c2m_str_ends_with", 1, "int")]]
-static int __bm_str_ends_with;
+[[builtin_method("String", "StartsWith", "c2m_str_starts_with", 1, "int")]]
+static int __bm_str_StartsWith;
 
-[[builtin_method("String", "contains", "c2m_str_contains", 1, "int")]]
-static int __bm_str_contains;
+[[builtin_method("String", "EndsWith", "c2m_str_ends_with", 1, "int")]]
+static int __bm_str_EndsWith;
 
-[[builtin_method("String", "trim", "c2m_str_trim", 0, "String")]]
-static int __bm_str_trim;
+[[builtin_method("String", "Contains", "c2m_str_contains", 1, "int")]]
+static int __bm_str_Contains;
 
-[[builtin_method("String", "split", "c2m_str_split", 1, "ListString")]]
-static int __bm_str_split;
+[[builtin_method("String", "Trim", "c2m_str_trim", 0, "String")]]
+static int __bm_str_Trim;
 
-[[builtin_method("String", "equals", "c2m_str_equals", 1, "int")]]
-static int __bm_str_equals;
+[[builtin_method("String", "Split", "c2m_str_split", 1, "ListString")]]
+static int __bm_str_Split;
+
+[[builtin_method("String", "Equals", "c2m_str_equals", 1, "int")]]
+static int __bm_str_Equals;
 
 /* ── Static type methods ──────────────────────────────────────────────── */
 
-[[builtin_method("String", "copy", "c2m_str_copy", 2, "String", "static")]]
-static int __bm_str_copy;
+[[builtin_method("String", "Copy", "c2m_str_copy", 2, "String", "static")]]
+static int __bm_str_Copy;
 
-[[builtin_method("String", "attach", "c2m_str_attach", 1, "String", "static")]]
-static int __bm_str_attach;
+[[builtin_method("String", "Attach", "c2m_str_attach", 1, "String", "static")]]
+static int __bm_str_Attach;
 
 /* ── List<String> methods that lower to the string runtime ────────────── */
 
-[[builtin_method("ListString", "join", "c2m_str_join", 1, "String")]]
-static int __bm_str_join;
+[[builtin_method("ListString", "Join", "c2m_str_join", 1, "String")]]
+static int __bm_str_Join;
 
 #endif /* CLASSYC_STRING_BUILTINS_H */

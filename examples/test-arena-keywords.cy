@@ -25,7 +25,7 @@ Box* spawn(int v) {
 // (3) detach into a field store
 class Request {
     String method;
-    Request(String m) { this.method = detach m.trim().upper(); }
+    Request(String m) { this.method = detach m.Trim().Upper(); }
 };
 
 // (4) unowned + defer delete + attach stub

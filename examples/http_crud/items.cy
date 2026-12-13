@@ -16,17 +16,17 @@
 Sqlite* g_db = NULL;
 
 void items_boot(void) {
-    g_db = Sqlite.open(":memory:");
-    g_db->execute(
+    g_db = Sqlite.Open(":memory:");
+    g_db->Execute(
         "CREATE TABLE items ("
         "  id   INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  name TEXT NOT NULL,"
         "  qty  INTEGER NOT NULL DEFAULT 0,"
         "  note TEXT"
         ")");
-    g_db->execute("INSERT INTO items(name,qty,note) VALUES (?,?,?)",
+    g_db->Execute("INSERT INTO items(name,qty,note) VALUES (?,?,?)",
                   "sis", "Widget", 10, "bin A");
-    g_db->execute("INSERT INTO items(name,qty,note) VALUES (?,?,?)",
+    g_db->Execute("INSERT INTO items(name,qty,note) VALUES (?,?,?)",
                   "sis", "Gadget", 3, "bin B");
 }
 
@@ -36,7 +36,7 @@ void items_boot(void) {
 static Response* health(Request* req) {
     (void)req;
     owned auto ok = { "ok": true, "service": "http_crud" };
-    return resp_ok(ok.json());
+    return resp_ok(ok.Json());
 }
 
 [[HttpGet("/api/items")]]
@@ -47,14 +47,14 @@ static Response* list_items(Request* req) {
         if (limit <= 0 || limit > 500) limit = 100;
 
         owned auto rows = ((char*)q == NULL || ((char*)q)[0] == 0)
-            ? g_db->query("SELECT * FROM items ORDER BY id LIMIT ?", "i", limit)
-            : g_db->query(
+            ? g_db->Query("SELECT * FROM items ORDER BY id LIMIT ?", "i", limit)
+            : g_db->Query(
                   "SELECT * FROM items WHERE name LIKE '%'||?||'%' "
                   "ORDER BY id LIMIT ?",
                   "si", (char*)q, limit);
 
         owned auto out = { "total": rows->Count(), "items": rows->ToDict() };
-        return resp_ok(out.json());
+        return resp_ok(out.Json());
     } catch (SqliteError e) {
         return resp_500(e.Message);
     }
@@ -65,9 +65,9 @@ static Response* get_item(Request* req) {
     int id = req->argInt("id");
     if (id <= 0) return resp_bad_request("id required");
     try {
-        owned auto rows = g_db->query("SELECT * FROM items WHERE id=?", "i", id);
+        owned auto rows = g_db->Query("SELECT * FROM items WHERE id=?", "i", id);
         if (rows->Count() == 0) return resp_not_found(f"item {id}");
-        return resp_ok(rows->Get(0).json());
+        return resp_ok(rows->Get(0).Json());
     } catch (SqliteError e) {
         return resp_500(e.Message);
     }
@@ -83,11 +83,11 @@ static Response* create_item(Request* req) {
     char* note = req->body.note != 0 ? (char*)req->body.note : "";
 
     try {
-        g_db->execute("INSERT INTO items(name,qty,note) VALUES (?,?,?)",
+        g_db->Execute("INSERT INTO items(name,qty,note) VALUES (?,?,?)",
                       "sis", name, qty, note);
-        long nid = g_db->lastInsertRowId();
-        owned auto row = g_db->query("SELECT * FROM items WHERE id=?", "l", nid);
-        return resp_created(row->Get(0).json());
+        long nid = g_db->LastInsertRowId();
+        owned auto row = g_db->Query("SELECT * FROM items WHERE id=?", "l", nid);
+        return resp_created(row->Get(0).Json());
     } catch (SqliteError e) {
         return resp_500(e.Message);
     }
@@ -100,7 +100,7 @@ static Response* update_item(Request* req) {
     if (req->body == 0) return resp_bad_request("JSON body required");
 
     try {
-        owned auto hit = g_db->query("SELECT id FROM items WHERE id=?", "i", id);
+        owned auto hit = g_db->Query("SELECT id FROM items WHERE id=?", "i", id);
         if (hit->Count() == 0) return resp_not_found(f"item {id}");
 
         /* Partial update: only fields present in the JSON body. */
@@ -109,21 +109,21 @@ static Response* update_item(Request* req) {
         int has_qty = req->body.qty != 0;
         int qty = has_qty ? (int)req->body.qty : 0;
 
-        owned auto st = g_db->prepare(
+        owned auto st = g_db->Prepare(
             "UPDATE items SET "
             "  name = COALESCE(?, name),"
             "  qty  = CASE WHEN ? THEN ? ELSE qty END,"
             "  note = COALESCE(?, note) "
             "WHERE id = ?");
-        if (name) st->bind(1, name); else st->bindNull(1);
-        st->bind(2, has_qty ? 1 : 0);
-        st->bind(3, qty);
-        if (note) st->bind(4, note); else st->bindNull(4);
-        st->bind(5, id);
-        st->execute();
+        if (name) st->Bind(1, name); else st->BindNull(1);
+        st->Bind(2, has_qty ? 1 : 0);
+        st->Bind(3, qty);
+        if (note) st->Bind(4, note); else st->BindNull(4);
+        st->Bind(5, id);
+        st->Execute();
 
-        owned auto row = g_db->query("SELECT * FROM items WHERE id=?", "i", id);
-        return resp_ok(row->Get(0).json());
+        owned auto row = g_db->Query("SELECT * FROM items WHERE id=?", "i", id);
+        return resp_ok(row->Get(0).Json());
     } catch (SqliteError e) {
         return resp_500(e.Message);
     }
@@ -134,7 +134,7 @@ static Response* delete_item(Request* req) {
     int id = req->argInt("id");
     if (id <= 0) return resp_bad_request("id required");
     try {
-        int n = g_db->execute("DELETE FROM items WHERE id=?", "i", id);
+        int n = g_db->Execute("DELETE FROM items WHERE id=?", "i", id);
         if (n == 0) return resp_not_found(f"item {id}");
         return resp_no_content();
     } catch (SqliteError e) {

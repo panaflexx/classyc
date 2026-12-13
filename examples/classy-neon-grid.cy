@@ -92,7 +92,7 @@ class Pilot {
     String ToString() {
         Faction f = faction;
         EloTier t = Tier();
-        String fac = ((String)f.nameof()).upper();
+        String fac = ((String)f.nameof()).Upper();
         String lap = LapLabel();
         return f"#{id} {callsign} [{fac}] elo={elo} tier={t.nameof()} best={lap}";
     }
@@ -140,7 +140,7 @@ class LapSample {
         Faction f = (Faction)faction;
         int sec = ms / 1000;
         int rem = ms % 1000;
-        String fac = ((String)f.nameof()).upper();
+        String fac = ((String)f.nameof()).Upper();
         if (rem < 10)  return f"L{lap} {sec}.00{rem}s [{fac}]";
         if (rem < 100) return f"L{lap} {sec}.0{rem}s [{fac}]";
         return f"L{lap} {sec}.{rem}s [{fac}]";
@@ -204,7 +204,7 @@ int main() {
     hr("1 · ROSTER  (stack List.owns · Seed · ForEach · First/Last · Max)");
 
     auto grid = List<Pilot*>();
-    grid.owns();                         /* delete Pilots in ~List */
+    grid.Owns();                         /* delete Pilots in ~List */
     SeedGrid(&grid);
 
     grid.Get(0).Bump(10).Bump(15);       /* AURORA 2140 → 2165 */
@@ -231,16 +231,16 @@ int main() {
 
     String sample = ace_names.First();
     printf("  String: equals(AURORA)=%s  starts_with(AU)=%s  contains(ORA)=%s\n",
-           sample.equals("AURORA") ? "true" : "false",
-           sample.starts_with("AU") ? "true" : "false",
-           sample.contains("ORA") ? "true" : "false");
+           sample.Equals("AURORA") ? "true" : "false",
+           sample.StartsWith("AU") ? "true" : "false",
+           sample.Contains("ORA") ? "true" : "false");
     printf("  ace_names.Contains(\"AURORA\")=%s  Contains(\"NOPE\")=%s\n",
            ace_names.Contains("AURORA") ? "true" : "false",
            ace_names.Contains("NOPE")   ? "true" : "false");
 
     String tag = "HEX-FIRE";
-    owned auto bits = tag.split("-");
-    printf("  split/join: %s → %s\n", tag, bits.join("/"));
+    owned auto bits = tag.Split("-");
+    printf("  split/join: %s → %s\n", tag, bits.Join("/"));
 
     auto elos = roster.Select((Pilot* p) => p.elo);
     elos.Sort(ByIntAsc);
@@ -304,7 +304,7 @@ int main() {
         Faction fac = (Faction)bucket;
         group.Sort(ByEloDesc);
         printf("\n  ▸ %s division (%d)  leader=%s\n",
-               ((String)fac.nameof()).upper(), group.Count(),
+               ((String)fac.nameof()).Upper(), group.Count(),
                group.First().callsign);
         group.ForEach(print_banner);
     }
@@ -369,7 +369,7 @@ int main() {
         (void)k;
         return v * 2;
     });
-    printf("  SelectValues(*2):\n    %s\n", doubled.to_string());
+    printf("  SelectValues(*2):\n    %s\n", doubled.ToString());
 
     auto coded = board.SelectKeys<int>((String k, int v) => {
         (void)v;
@@ -471,7 +471,7 @@ int main() {
             "tier": nameof<EloTier>()
         }
     };
-    printf("  payload: %s\n", uplink.json());
+    printf("  payload: %s\n", uplink.Json());
     printf("  feed:    %s\n",
            f"{cfg.event_name} · {grid.Count()} pilots · {aces.Count()} aces · pole {polesitter}");
     printf("  nameof: %s · %s.nameof()=%s · Max sample=%d\n",

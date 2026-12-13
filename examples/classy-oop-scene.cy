@@ -74,7 +74,7 @@ typedef Shape *ShapeP;
 /* A group is a shape made of shapes: moving it moves its children. */
 class Group : Shape {
     List<ShapeP> *Children;
-    Group(String name) : base(name, 0, 0) { Children = new List<ShapeP>(); Children.owns(); }
+    Group(String name) : base(name, 0, 0) { Children = new List<ShapeP>(); Children.Owns(); }
     void Add(Shape *s) { Children.Add(s); }
     override double Area() {
         double a = 0;
@@ -128,7 +128,7 @@ void render_ascii(List<ShapeP> *scene, int w, int h) {
 
 int main() {
     auto scene = new List<ShapeP>();
-    scene.owns();                       /* deleting the scene deletes its shapes */
+    scene.Owns();                       /* deleting the scene deletes its shapes */
     scene.Add(new Rect("floor", 0, 9, 40, 2));
     scene.Add(new Circle("sun", 33, 3, 2.5));
     Group *house = new Group("house");

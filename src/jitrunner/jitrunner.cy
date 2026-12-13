@@ -1009,7 +1009,7 @@ int dap_main(RunConfig *cfg) {
 
             dap->send_event("exited", exit_body);
             dap->send_event_simple("terminated");
-        } else if (!File.exists(bmir_path)) {
+        } else if (!File.Exists(bmir_path)) {
             String errmsg = f"[jitrunner] error: {bmir_path} not found\n";
             dap->send_output("stderr", (char *)errmsg);
             dict exit_body2 = {"exitCode": 1};
@@ -1273,7 +1273,7 @@ int dap_stdio_main(RunConfig *cfg) {
             dap->send_event("exited", exit_body);
             dap->send_event_simple("terminated");
             exit_code = 1;
-        } else if (!File.exists(bmir_path)) {
+        } else if (!File.Exists(bmir_path)) {
             String errmsg = f"[jitrunner] error: {bmir_path} not found\n";
             dap->send_output("stderr", (char *)errmsg);
             dict exit_body2 = {"exitCode": 1};
@@ -1444,7 +1444,7 @@ int main(int argc, char **argv) {
         /* Check every .bmir exists */
         int missing = 0;
         for (int i = 0; i < cfg->nbmirs; i++) {
-            if (!File.exists(cfg->bmir_paths[i])) {
+            if (!File.Exists(cfg->bmir_paths[i])) {
                 fprintf(stderr, "[jitrunner] error: %s not found\n",
                         cfg->bmir_paths[i]);
                 missing = 1;

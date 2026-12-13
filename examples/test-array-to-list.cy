@@ -26,13 +26,13 @@ int main() {
     printf("auto:    count=%d  second=%s\n", auto_lst->Count(), auto_lst->Get(1));
 
     /* Explicit array-view constructor — equivalent lowering, written by hand. */
-    List<String> *lst2 = new List<String>(names, names.count());
+    List<String> *lst2 = new List<String>(names, names.Count());
     defer delete lst2;
     printf("ctor:    count=%d  second=%s\n", lst2->Count(), lst2->Get(1));
 
     /* ToList() over a filtered slice (filter returns a slice). */
     int nums[] = { 1, 2, 3, 4, 5, 6 };
-    List<int> *evens = nums.filter((int x) => x % 2 == 0).ToList();
+    List<int> *evens = nums.Filter((int x) => x % 2 == 0).ToList();
     defer delete evens;
     printf("evens:   count=%d  [", evens->Count());
     for (auto v in evens) printf(" %d", v);

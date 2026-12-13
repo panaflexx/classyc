@@ -8,19 +8,19 @@ int main() {
           undefined behaviour.  Make the left side a String. */
     printf("[%s] [%s]\n", "rows: " + 3, (String) "rows: " + 3);
 
-    /* 2. find() returns (size_t) -1 when absent, and 0 for a match at the
-          start: `if (s.find (x))` is backwards.  Use contains(). */
+    /* 2. Find() returns (size_t) -1 when absent, and 0 for a match at the
+          start: `if (s.Find (x))` is backwards.  Use Contains(). */
     String s = "hello";
-    printf("if-find hello: %d, contains: %d\n", s.find("hello") ? 1 : 0, s.contains("hello"));
+    printf("if-find hello: %d, contains: %d\n", s.Find("hello") ? 1 : 0, s.Contains("hello"));
 
     /* 3. == compares text.  s == 0 is a null test, not a comparison with "".
           A String compared with a char * variable compares addresses. */
     String a = (String) "x" + 1, b = (String) "x" + 1;
     char *p = (char *) b;
-    printf("== %d, equals %d, null %d, ptr %d\n", a == b, a.equals(b), a == 0, a == p);
+    printf("== %d, equals %d, null %d, ptr %d\n", a == b, a.Equals(b), a == 0, a == p);
 
-    /* 4. upper() / lower() change ASCII letters only. */
-    printf("%s\n", "grüße".upper());
+    /* 4. Upper() / Lower() change ASCII letters only. */
+    printf("%s\n", "grüße".Upper());
 
     /* 5. A String can't be indexed directly; cast to char * (bytes, not code points). */
     printf("byte 1: %c\n", ((char *) s)[1]);

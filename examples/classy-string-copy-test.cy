@@ -14,15 +14,15 @@ static void check(int cond, const char *label) {
 
 int main(void) {
   const char *buf = "hello, world from copy";
-  String s = String.copy(buf, 5);
+  String s = String.Copy(buf, 5);
   check(strcmp(s, "hello") == 0, "copy-basic");
-  check(s.length() == 5, "copy-len");
+  check(s.Length() == 5, "copy-len");
 
-  String s2 = String.copy(buf + 7, 5); /* "world" */
+  String s2 = String.Copy(buf + 7, 5); /* "world" */
   check(strcmp(s2, "world") == 0, "copy-offset");
 
-  String empty = String.copy(buf, 0);
-  check(empty.empty(), "copy-zero");
+  String empty = String.Copy(buf, 0);
+  check(empty.Empty(), "copy-zero");
 
   if (fails == 0) {
     printf("ALL TESTS PASSED for String.copy\n");

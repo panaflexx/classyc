@@ -18,7 +18,7 @@ int main() {
 
     /* --- substr negative pos --- */
     try {
-        String bad = s.substr(-1, 2);
+        String bad = s.Substr(-1, 2);
         printf("FAIL: substr(-1,2) should have thrown\n");
     } catch (e) {
         printf("PASS: caught substr OOB: %s (line %d)\n", e.Message, e.Line);
@@ -27,7 +27,7 @@ int main() {
 
     /* --- replace negative pos --- */
     try {
-        String r = s.replace(-3, 2, "xx");
+        String r = s.Replace(-3, 2, "xx");
         printf("FAIL: replace(-3,2,...) should have thrown\n");
     } catch (e) {
         printf("PASS: caught replace OOB: %s (line %d)\n", e.Message, e.Line);
@@ -36,7 +36,7 @@ int main() {
 
     /* --- replace negative len --- */
     try {
-        String r2 = s.replace(1, -1, "yy");
+        String r2 = s.Replace(1, -1, "yy");
         printf("FAIL: replace(1,-1,...) should have thrown\n");
     } catch (e) {
         printf("PASS: caught replace OOB (len): %s (line %d)\n", e.Message, e.Line);

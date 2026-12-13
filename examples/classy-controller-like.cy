@@ -84,24 +84,24 @@ class List<T> {
 String qparam(String qs, String key) {
     if (qs == NULL || key == NULL) return NULL;
     String needle = key + "=";
-    int p = (int) qs.find(needle);
+    int p = (int) qs.Find(needle);
     if (p < 0) return NULL;
-    String rest = qs.substr(p + (int)needle.length(),
-                            (int)qs.length() - p - (int)needle.length());
-    int amp = (int) rest.find("&");
-    if (amp >= 0) return rest.substr(0, amp);
+    String rest = qs.Substr(p + (int)needle.Length(),
+                            (int)qs.Length() - p - (int)needle.Length());
+    int amp = (int) rest.Find("&");
+    if (amp >= 0) return rest.Substr(0, amp);
     return rest;
 }
 
 /* Extract the path segment after a known prefix, stripping a leading slash.
    e.g.  path_after("/api/users/42", "/api/users")  →  "42"        */
 String path_after(String path, String prefix) {
-    if (!path.starts_with(prefix)) return NULL;
-    int plen = (int) prefix.length();
-    if (plen >= (int) path.length()) return "";
-    String rest = path.substr(plen, (int)path.length() - plen);
-    if (rest.starts_with("/"))
-        return rest.substr(1, (int)rest.length() - 1);
+    if (!path.StartsWith(prefix)) return NULL;
+    int plen = (int) prefix.Length();
+    if (plen >= (int) path.Length()) return "";
+    String rest = path.Substr(plen, (int)path.Length() - plen);
+    if (rest.StartsWith("/"))
+        return rest.Substr(1, (int)rest.Length() - 1);
     return rest;
 }
 
@@ -118,8 +118,8 @@ class Request {
         /* Value-semantic String fields: the transient arena strings produced by
            trim()/upper()/lower() are *copied* into the object, which then owns
            and frees them.  No `.detach()`, no manual cleanup. */
-        this.method = method.trim().upper();
-        this.path   = path.trim().lower();
+        this.method = method.Trim().Upper();
+        this.path   = path.Trim().Lower();
         if ((char*)query != NULL) this.query = query; else this.query = "";
         this.body   = 0;
         if ((char*)bodyJson != NULL) this.body = json(bodyJson);
@@ -158,7 +158,7 @@ class Response {
     void Print() {
         printf("HTTP/1.1 %d %s\n", this.status, this.statusText);
         printf("Content-Type: application/json\n");
-        printf("Content-Length: %d\n\n", (int) this.body.length());
+        printf("Content-Length: %d\n\n", (int) this.body.Length());
         printf("%s\n", this.body);
     }
 };
@@ -231,7 +231,7 @@ class UsersController {
         int first = 1;
         for (int i = from; i < to && i < this.db->Count(); i++) {
             if (!first) out = out + ",";
-            out   = out + this.db->Get(i).json();
+            out   = out + this.db->Get(i).Json();
             first = 0;
         }
         return out + "]";
@@ -271,7 +271,7 @@ class UsersController {
         int first = 1;
         for (int i = from; i < to; i++) {
             if (!first) arr = arr + ",";
-            arr   = arr + view->Get(i).json();
+            arr   = arr + view->Get(i).Json();
             first = 0;
         }
         arr = arr + "]";
@@ -286,7 +286,7 @@ class UsersController {
         int idx = this->FindIndex(id);
         if (idx < 0)
             return resp_not_found(f"User {id}");
-        return resp_ok(this.db->Get(idx).json());
+        return resp_ok(this.db->Get(idx).Json());
     }
 
     /* ── POST /api/users ─────────────────────────────────────────────── */
@@ -316,7 +316,7 @@ class UsersController {
         user.active = 1;
         this.db->Add(user);
 
-        return resp_created(user.json());
+        return resp_created(user.Json());
     }
 
     /* ── PUT /api/users/{id} ─────────────────────────────────────────── */
@@ -338,7 +338,7 @@ class UsersController {
         /* Write back */
         this.db->Set(idx, existing);
 
-        return resp_ok(this.db->Get(idx).json());
+        return resp_ok(this.db->Get(idx).Json());
     }
 
     /* ── DELETE /api/users/{id} ──────────────────────────────────────── */
@@ -366,9 +366,9 @@ Response* dispatch(UsersController* ctrl, Request* req) {
     }
 
     /* ── resource routes (base + /id) ── */
-    if (req->path.starts_with(base + "/")) {
+    if (req->path.StartsWith(base + "/")) {
         String id_str = path_after(req->path, base);
-        if (id_str != NULL && !id_str.empty()) {
+        if (id_str != NULL && !id_str.Empty()) {
             int id = atoi(id_str);
             if (req->IsGet())    return ctrl->Get(req, id);
             if (req->IsPut())    return ctrl->Update(req, id);
@@ -384,7 +384,7 @@ void log_request(Request* req) {
     String has_body = req->body != 0 ? " (+body)" : "";
     printf("→ %s %s%s%s\n",
            req->method, req->path,
-           req->query.empty() ? "" : "?",
+           req->query.Empty() ? "" : "?",
            req->query);
 }
 

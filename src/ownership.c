@@ -458,7 +458,9 @@ static int subtree_mentions_decl (node_t n, node_t target) {
  * without ever calling `.owns()`) -- this trades recall for zero required
  * new runtime/dataflow machinery, matching the existing helpers' philosophy. */
 
-static const char *const ow_collection_owns_method_names[] = {"owns", "ownsValues", "ownsKeys"};
+static const char *const ow_collection_owns_method_names[] = {
+  "Owns", "OwnsValues", "OwnsKeys"
+};
 
 /* TRUE iff `n` calls one of owns()/ownsValues()/ownsKeys() on a receiver
  * that resolves to `target`. */
@@ -637,10 +639,10 @@ static void check_unowned_pointer_collection_decl (c2m_ctx_t c2m_ctx, node_t spe
   cname = class_type_name (t);
   if (cname == NULL || strncmp (cname, "__generic_", 10) != 0) return;
   class_tag = t->u.tag_type;
-  if (find_class_protocol_method (c2m_ctx, class_tag, "owns", 0, POS (spec_decl)) == NULL
-      && find_class_protocol_method (c2m_ctx, class_tag, "ownsValues", 0, POS (spec_decl)) == NULL
-      && find_class_protocol_method (c2m_ctx, class_tag, "ownsKeys", 0, POS (spec_decl)) == NULL)
-    return; /* not an owns()-capable collection (e.g. a hand-rolled class List<T>) */
+  if (find_class_protocol_method (c2m_ctx, class_tag, "Owns", 0, POS (spec_decl)) == NULL
+      && find_class_protocol_method (c2m_ctx, class_tag, "OwnsValues", 0, POS (spec_decl)) == NULL
+      && find_class_protocol_method (c2m_ctx, class_tag, "OwnsKeys", 0, POS (spec_decl)) == NULL)
+    return; /* not an Owns()-capable collection (e.g. a hand-rolled class List<T>) */
   if (!subtree_adds_owned_ptr_to_decl (body, spec_decl)) return;
   if (subtree_calls_owns_on_decl (body, spec_decl)) return;
   if (subtree_calls_owns_chained (SPEC_DECL_INIT (spec_decl))) return;
@@ -648,9 +650,9 @@ static void check_unowned_pointer_collection_decl (c2m_ctx_t c2m_ctx, node_t spe
   if (subtree_forin_deletes_element_of_decl (body, spec_decl)) return;
   name = ownership_spec_decl_name (spec_decl);
   warning (c2m_ctx, POS (spec_decl),
-           "collection `%s` never calls .owns()/.ownsValues()/.ownsKeys(): its "
+           "collection `%s` never calls .Owns()/.OwnsValues()/.OwnsKeys(): its "
            "pointer elements will never be freed\n"
-           "  hint: add `.owns()`, or ignore if `%s` is a non-owning view",
+           "  hint: add `.Owns()`, or ignore if `%s` is a non-owning view",
            name != NULL ? name : "?", name != NULL ? name : "it");
 }
 

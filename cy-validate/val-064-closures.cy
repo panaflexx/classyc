@@ -45,7 +45,7 @@ IntOp recorder(Tally *t, int weight) {
 
 /* ---- configurable formatters ------------------------------------------ */
 StrOp formatter(String prefix, String suffix, int upper) {
-    return s => upper ? prefix + s.upper() + suffix : prefix + s + suffix;
+    return s => upper ? prefix + s.Upper() + suffix : prefix + s + suffix;
 }
 
 /* ---- middleware: each stage wraps the next ---------------------------- */
@@ -67,7 +67,7 @@ void sort_ints(int *xs, int n, Cmp cmp) {
 /* ---- callback registry: handlers own their closures ------------------- */
 class Registry {
     Map<String, List<StrOp>*> *Handlers;
-    Registry() { Handlers = new Map<String, List<StrOp>*>(); Handlers.ownsValues(); }
+    Registry() { Handlers = new Map<String, List<StrOp>*>(); Handlers.OwnsValues(); }
     ~Registry() { delete Handlers; }
     void On(String ev, StrOp h) {
         if (!Handlers.ContainsKey(ev)) Handlers[ev] = new List<StrOp>();
@@ -84,7 +84,7 @@ class Registry {
 void register_greeters(Registry *r, String who) {
     String polite = "dear " + who;           /* built here, gone after return */
     r.On("hi", s => "hello " + polite + " from " + s);
-    r.On("hi", s => polite.upper());
+    r.On("hi", s => polite.Upper());
     r.On("bye", s => "bye " + who);
 }
 
@@ -102,11 +102,11 @@ Job *make_job(String name, int factor) {
     String label = name + "-job";
     Job *j = new Job();
     j.Name = label;
-    j.Step = x => x * factor + (int) label.length();
+    j.Step = x => x * factor + (int) label.Length();
     return j;
 }
 IntOp current;
-void install(int k) { String note = "k="; note = note + k; current = x => x + k + (int) note.length(); }
+void install(int k) { String note = "k="; note = note + k; current = x => x + k + (int) note.Length(); }
 
 int main() {
     printf("=== val-064: closures ===\n");
@@ -175,7 +175,7 @@ int main() {
     int total = 0;
     for (int i = 0; i < 2000; i++) {
         String tag = "#";
-        IntOp tmp = x => x + i + (int) tag.length();
+        IntOp tmp = x => x + i + (int) tag.Length();
         total += tmp(0);
     }
     check(total == 1999000 + 2000 && c2m_str_checkpoint() == mark,

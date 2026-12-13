@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
     auto l = List<Rec>();
     for (int i = 0; i < 5; i++) l.Add(mk(i));
     int total = 0;
-    for (auto x in l) { Rec y = x; total += (int) y.Name.length(); }
+    for (auto x in l) { Rec y = x; total += (int) y.Name.Length(); }
     Rec *pick = argc > 5 ? &a : &c;
     Rec d = *pick;
     printf("%s %s %s %d\n", a.Name, c.Name, d.Name, total);

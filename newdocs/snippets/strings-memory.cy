@@ -34,15 +34,15 @@ int main() {
     buf[0] = 'B';
     printf("%s / %s\n", copy, buf);
 
-    /* detach: the String leaves the scope's arena; release it with c2m_str_drop */
-    String kept = label(42).detach();
+    /* Detach: the String leaves the scope's arena; release it with c2m_str_drop */
+    String kept = label(42).Detach();
     printf("detached %s\n", kept);
     c2m_str_drop(kept);
 
-    /* attach: adopt a malloc'd buffer (it is realloc'd to add the header,
+    /* Attach: adopt a malloc'd buffer (it is realloc'd to add the header,
        so the old pointer must not be used again) */
     char *raw = strdup("from C");
-    String adopted = String.attach(raw);
+    String adopted = String.Attach(raw);
     printf("attached %s\n", adopted);
 
     /* handing a String to C code that will free() it: give it a strdup */

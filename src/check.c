@@ -448,25 +448,25 @@ static void seed_default_string_methods (void) {
      Headers can re-declare these with [[builtin_method]] (no-ops due to
      idempotent register) or add new SM_EXT entries. */
   static const builtin_method_t defaults[] = {
-    { "String", "length",       "c2m_str_length",       0, 0, SM_LENGTH,      BMR_SIZE },
-    { "String", "empty",        "c2m_str_empty",        0, 0, SM_EMPTY,       BMR_INT },
-    { "String", "substr",       "c2m_str_substr",       2, 0, SM_SUBSTR,      BMR_STRING },
-    { "String", "find",         "c2m_str_find",         1, 0, SM_FIND,        BMR_SIZE },
-    { "String", "replace",      "c2m_str_replace",      3, 0, SM_REPLACE,     BMR_STRING },
-    { "String", "replace",      "c2m_str_replace_all",  2, 0, SM_REPLACE_ALL, BMR_STRING },
-    { "String", "upper",        "c2m_str_upper",        0, 0, SM_UPPER,       BMR_STRING },
-    { "String", "lower",        "c2m_str_lower",        0, 0, SM_LOWER,       BMR_STRING },
-    { "String", "clone",        "c2m_str_clone",        0, 0, SM_CLONE,       BMR_STRING },
-    { "String", "detach",       "c2m_str_detach",       0, 0, SM_DETACH,      BMR_STRING },
-    { "String", "starts_with",  "c2m_str_starts_with",  1, 0, SM_STARTS_WITH, BMR_INT },
-    { "String", "ends_with",    "c2m_str_ends_with",    1, 0, SM_ENDS_WITH,   BMR_INT },
-    { "String", "contains",     "c2m_str_contains",     1, 0, SM_CONTAINS,    BMR_INT },
-    { "String", "trim",         "c2m_str_trim",         0, 0, SM_TRIM,        BMR_STRING },
-    { "String", "split",        "c2m_str_split",        1, 0, SM_SPLIT,       BMR_LIST_STRING },
-    { "String", "equals",       "c2m_str_equals",       1, 0, SM_EQUALS,      BMR_INT },
-    { "StringStatic", "copy",   "c2m_str_copy",         2, 1, SM_COPY,        BMR_STRING },
-    { "StringStatic", "attach", "c2m_str_attach",       1, 1, SM_ATTACH,      BMR_STRING },
-    { "ListString", "join",     "c2m_str_join",         1, 0, SM_JOIN,        BMR_STRING },
+    { "String", "Length",       "c2m_str_length",       0, 0, SM_LENGTH,      BMR_SIZE },
+    { "String", "Empty",        "c2m_str_empty",        0, 0, SM_EMPTY,       BMR_INT },
+    { "String", "Substr",       "c2m_str_substr",       2, 0, SM_SUBSTR,      BMR_STRING },
+    { "String", "Find",         "c2m_str_find",         1, 0, SM_FIND,        BMR_SIZE },
+    { "String", "Replace",      "c2m_str_replace",      3, 0, SM_REPLACE,     BMR_STRING },
+    { "String", "Replace",      "c2m_str_replace_all",  2, 0, SM_REPLACE_ALL, BMR_STRING },
+    { "String", "Upper",        "c2m_str_upper",        0, 0, SM_UPPER,       BMR_STRING },
+    { "String", "Lower",        "c2m_str_lower",        0, 0, SM_LOWER,       BMR_STRING },
+    { "String", "Clone",        "c2m_str_clone",        0, 0, SM_CLONE,       BMR_STRING },
+    { "String", "Detach",       "c2m_str_detach",       0, 0, SM_DETACH,      BMR_STRING },
+    { "String", "StartsWith",   "c2m_str_starts_with",  1, 0, SM_STARTS_WITH, BMR_INT },
+    { "String", "EndsWith",     "c2m_str_ends_with",    1, 0, SM_ENDS_WITH,   BMR_INT },
+    { "String", "Contains",     "c2m_str_contains",     1, 0, SM_CONTAINS,    BMR_INT },
+    { "String", "Trim",         "c2m_str_trim",         0, 0, SM_TRIM,        BMR_STRING },
+    { "String", "Split",        "c2m_str_split",        1, 0, SM_SPLIT,       BMR_LIST_STRING },
+    { "String", "Equals",       "c2m_str_equals",       1, 0, SM_EQUALS,      BMR_INT },
+    { "StringStatic", "Copy",   "c2m_str_copy",         2, 1, SM_COPY,        BMR_STRING },
+    { "StringStatic", "Attach", "c2m_str_attach",       1, 1, SM_ATTACH,      BMR_STRING },
+    { "ListString", "Join",     "c2m_str_join",         1, 0, SM_JOIN,        BMR_STRING },
   };
   for (size_t i = 0; i < sizeof (defaults) / sizeof (defaults[0]); i++)
     register_builtin_method (&defaults[i]);
@@ -795,6 +795,9 @@ struct expr {
   const char *prop_name;
   node_t prop_obj, prop_class;
   int prop_code;
+  /* vec<T, N> read-only swizzle (e.g. v.xy, v.rgb, v.zyx): lane indices. */
+  unsigned int vec_swizzle_p : 1, vec_swizzle_len : 3, nullable_val_p : 1;
+  unsigned char vec_swizzle[4];
 };
 
 struct decl_spec {
@@ -805,6 +808,7 @@ struct decl_spec {
   node_t align_node;                          //  strictest valid N_ALIGNAS node
   node_code_t linkage;  // N_IGNORE - none, N_STATIC - internal, N_EXTERN - external
   struct type *type;
+  node_t default_expr;  /* optional parameter default expression (unchecked AST template) */
 };
 
 struct enum_type {
@@ -1608,6 +1612,7 @@ static void init_decl_spec (struct decl_spec *ds) {
   ds->align_node = NULL;
   ds->linkage = N_IGNORE;
   ds->type = NULL;
+  ds->default_expr = NULL;
 }
 
 /* Iterate over the member list of a struct/union/class tag type.
@@ -2149,6 +2154,36 @@ static void def_symbol (c2m_ctx_t c2m_ctx, enum symbol_mode mode, node_t id, nod
   if (tab_decl_spec.linkage == N_EXTERN && decl_spec.linkage == N_STATIC)
     error (c2m_ctx, POS (id), "static declaration of %s follows non-static declaration", id->u.s.s);
   (void) linkage;
+  /* Propagate default parameter expressions between a prototype and later
+     declaration/definition of the same function (like C++). */
+  if (tab_decl_spec.type != NULL && decl_spec.type != NULL
+      && tab_decl_spec.type->mode == TM_FUNC && decl_spec.type->mode == TM_FUNC) {
+    node_t tpl = tab_decl_spec.type->u.func_type->param_list;
+    node_t npl = decl_spec.type->u.func_type->param_list;
+    if (tpl != NULL && npl != NULL
+        && NL_LENGTH (tpl->u.ops) == NL_LENGTH (npl->u.ops)) {
+      int seen_def = FALSE;
+      for (node_t tp = NL_HEAD (tpl->u.ops), np = NL_HEAD (npl->u.ops);
+           tp != NULL && np != NULL; tp = NL_NEXT (tp), np = NL_NEXT (np)) {
+        if ((tp->code != N_SPEC_DECL && tp->code != N_TYPE)
+            || (np->code != N_SPEC_DECL && np->code != N_TYPE))
+          break;
+        struct decl_spec *tds = get_param_decl_spec (tp);
+        struct decl_spec *nds = get_param_decl_spec (np);
+        if (tds->default_expr != NULL && nds->default_expr != NULL) {
+          error (c2m_ctx, POS (np), "redefinition of default argument for parameter");
+        } else if (tds->default_expr != NULL) {
+          nds->default_expr = tds->default_expr;
+        } else if (nds->default_expr != NULL) {
+          tds->default_expr = nds->default_expr;
+        }
+        if (tds->default_expr != NULL) seen_def = TRUE;
+        else if (seen_def)
+          error (c2m_ctx, POS (np),
+                 "non-default parameter cannot follow a parameter with a default value");
+      }
+    }
+  }
   VARR_PUSH (node_t, sym.defs, def_node);
   if (incomplete_type_p (c2m_ctx, tab_decl_spec.type)) symbol_def_replace (c2m_ctx, sym, def_node);
 }
@@ -2317,6 +2352,10 @@ static void set_class_layout (c2m_ctx_t c2m_ctx, node_t decl_node, struct type *
     }
     mir_size_t size = 0;
     mir_size_t align = 8;
+    if (TAG_ID (type->u.tag_type) != NULL && TAG_ID (type->u.tag_type)->code == N_ID
+        && TAG_ID (type->u.tag_type)->u.s.s != NULL
+        && strncmp (TAG_ID (type->u.tag_type)->u.s.s, "__Vec_", 6) == 0)
+      align = 1;
     node_t decl_list = TAG_MEMBER_LIST (type->u.tag_type);
     if (decl_list->code != N_IGNORE) {
         for (node_t member = NL_HEAD (decl_list->u.ops); member != NULL; member = NL_NEXT (member)) {
@@ -2408,6 +2447,7 @@ static struct decl_spec check_decl_spec (c2m_ctx_t c2m_ctx, node_t r, node_t dec
   res->align = -1;
   res->align_node = NULL;
   res->linkage = N_IGNORE;
+  res->default_expr = NULL;
   res->type = type = create_type (c2m_ctx, NULL);
   type->pos_node = r;
   type->mode = TM_BASIC;
@@ -2896,6 +2936,9 @@ static struct type *append_type (struct type *head, struct type *el) {
   return head;
 }
 
+static void validate_param_default (c2m_ctx_t c2m_ctx, node_t param_node,
+                                    struct decl_spec *pds);
+
 static int void_param_p (node_t param) {
   struct decl_spec *decl_spec;
   struct type *type;
@@ -3020,6 +3063,22 @@ static struct type *check_declarator (c2m_ctx_t c2m_ctx, node_t r, int func_def_
       }
       in_params_p = saved_in_params_p;
       if (!func_def_p) finish_scope (c2m_ctx);
+      /* Validate default parameter ordering and type-check each default on a
+         fresh clone (leaving pds->default_expr unchecked for call-site cloning). */
+      if (!void_param_p (first_param)) {
+        int seen_default = FALSE;
+        for (node_t p = first_param; p != NULL; p = NL_NEXT (p)) {
+          if (p->code != N_SPEC_DECL && p->code != N_TYPE) break;
+          struct decl_spec *pds = get_param_decl_spec (p);
+          if (pds->default_expr != NULL) {
+            seen_default = TRUE;
+            validate_param_default (c2m_ctx, p, pds);
+          } else if (seen_default) {
+            error (c2m_ctx, POS (p),
+                   "non-default parameter cannot follow a parameter with a default value");
+          }
+        }
+      }
       break;
     }
 
@@ -3470,6 +3529,11 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
        matches over compatible/convertible ones; argument counts must match
        (unless the candidate is variadic).  `arg_list` holds the already-checked
        user arguments (no implicit `this`). */
+    static int param_has_default_p (node_t param) {
+      if (param == NULL || (param->code != N_SPEC_DECL && param->code != N_TYPE)) return FALSE;
+      return get_param_decl_spec (param)->default_expr != NULL;
+    }
+
     static node_t select_method_overload (c2m_ctx_t c2m_ctx, symbol_t *msym, node_t class_tag,
                                           node_t arg_list) {
       size_t i, n = VARR_LENGTH (node_t, msym->defs);
@@ -3516,7 +3580,9 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
           else { ok = FALSE; break; }
         }
         if (!ok) continue;
-        if ((param != NULL || a != NULL) && !ft->dots_p) continue; /* arg-count mismatch */
+        if (a != NULL && !ft->dots_p) continue; /* too many arguments */
+        if (param != NULL && !param_has_default_p (param)) continue; /* too few arguments */
+        if (param == NULL && a == NULL) score += 1; /* prefer exact arity over defaulted */
         if (score > best_score) { best_score = score; best = def; }
       }
       return best != NULL ? best : msym->def_node;
@@ -3546,25 +3612,25 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
        type).  Method members and static members are skipped.  Used by the
        object-initializer form `new T(args) { .field = value, ... }` so check
        and gen agree on which field each designator targets. */
-    static node_t find_class_field_member (c2m_ctx_t c2m_ctx MIR_UNUSED, node_t class_tag,
+    static node_t find_class_field_member (c2m_ctx_t c2m_ctx, node_t class_tag,
                                            const char *name) {
-      node_t member_list;
-      if (class_tag == NULL) return NULL;
-      member_list = TAG_MEMBER_LIST (class_tag);
-      if (member_list == NULL || member_list->code != N_LIST) return NULL;
-      for (node_t m = NL_HEAD (member_list->u.ops); m != NULL; m = NL_NEXT (m)) {
-        node_t declarator, mid;
-        decl_t md;
-        struct type *mt;
-        if (m->code != N_MEMBER) continue;
-        md = (decl_t) m->attr;
-        if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
-        if (mt->mode == TM_FUNC || md->decl_spec.static_p) continue;
-        declarator = NL_EL (m->u.ops, 1);
-        mid = (declarator != NULL && declarator->code == N_DECL)
-                ? NL_HEAD (declarator->u.ops) : NULL;
-        if (mid != NULL && mid->code == N_ID && strcmp (mid->u.s.s, name) == 0)
-          return m;
+      for (node_t c = class_tag; c != NULL; c = class_base_of (c2m_ctx, c)) {
+        node_t member_list = TAG_MEMBER_LIST (c);
+        if (member_list == NULL || member_list->code != N_LIST) continue;
+        for (node_t m = NL_HEAD (member_list->u.ops); m != NULL; m = NL_NEXT (m)) {
+          node_t declarator, mid;
+          decl_t md;
+          struct type *mt;
+          if (m->code != N_MEMBER) continue;
+          md = (decl_t) m->attr;
+          if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
+          if (mt->mode == TM_FUNC || md->decl_spec.static_p) continue;
+          declarator = NL_EL (m->u.ops, 1);
+          mid = (declarator != NULL && declarator->code == N_DECL)
+                  ? NL_HEAD (declarator->u.ops) : NULL;
+          if (mid != NULL && mid->code == N_ID && strcmp (mid->u.s.s, name) == 0)
+            return m;
+        }
       }
       return NULL;
     }
@@ -3608,6 +3674,54 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
         if (n == n_user_params) return def;
       }
       return NULL;
+    }
+
+    /* Walk CLASS_TAG and its base chain for a zero-argument instance method
+       `ToString()` returning String or char*.  Sets *VSLOT_OUT to its 1-based
+       vtable slot if virtual (0 otherwise).  Marks the method used so midopt
+       keeps it when referenced implicitly from f"{obj}" / String + obj. */
+    static node_t find_class_tostring_method (c2m_ctx_t c2m_ctx, node_t class_tag, int *vslot_out) {
+      if (vslot_out != NULL) *vslot_out = 0;
+      if (class_tag == NULL || class_tag->code != N_CLASS) return NULL;
+      for (node_t c = class_tag; c != NULL; c = class_base_of (c2m_ctx, c)) {
+        node_t m = find_class_protocol_method (c2m_ctx, c, "ToString", 0, POS (c));
+        if (m == NULL || m->code != N_FUNC_DEF || m->attr == NULL) continue;
+        decl_t d = (decl_t) m->attr;
+        struct func_type *ft = d->decl_spec.type != NULL ? d->decl_spec.type->u.func_type : NULL;
+        struct type *ret = ft != NULL ? ft->ret_type : NULL;
+        if (ret == NULL) continue;
+        if (builtin_string_type_p (ret)
+            || (ret->mode == TM_PTR && ret->u.ptr_type != NULL && char_type_p (ret->u.ptr_type))) {
+          d->used_p = TRUE;
+          if (vslot_out != NULL) {
+            node_t slots = class_vslots_of (c2m_ctx, class_tag);
+            if (slots != NULL) {
+              int idx = 1;
+              for (node_t sl = NL_HEAD (slots->u.ops); sl != NULL; sl = NL_NEXT (sl), idx++) {
+                if (sl->code == N_ID && sl->u.s.s != NULL && strcmp (sl->u.s.s, "ToString") == 0) {
+                  *vslot_out = idx;
+                  break;
+                }
+              }
+            }
+          }
+          return m;
+        }
+      }
+      return NULL;
+    }
+
+    /* Check whether TYPE is a class value or class pointer with a ToString()
+       method suitable for f"{obj}" / String concatenation. */
+    static int class_has_tostring_p (c2m_ctx_t c2m_ctx, struct type *t, node_t *cls_out) {
+      node_t cls = NULL;
+      if (t == NULL) return FALSE;
+      if (t->mode == TM_CLASS) cls = t->u.tag_type;
+      else if (t->mode == TM_PTR && t->u.ptr_type != NULL && t->u.ptr_type->mode == TM_CLASS)
+        cls = t->u.ptr_type->u.tag_type;
+      if (cls == NULL) return FALSE;
+      if (cls_out != NULL) *cls_out = cls;
+      return find_class_tostring_method (c2m_ctx, cls, NULL) != NULL;
     }
 
     /* Phase 1 conformance: does class CLASS_TAG structurally satisfy interface
@@ -4934,6 +5048,223 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
              && strncmp (n, "__Event_", 8) == 0;
     }
 
+    /* vec<T, N>: synthesized value class __Vec_<key>_<N> with single field T _v[N]. */
+    static mir_llong get_arr_type_size (struct type *arr_type);
+    static int vec_class_info (struct type *t, struct type **el_out, int *len_out) {
+      const char *n;
+      node_t mlist, m;
+      if (t == NULL || t->mode != TM_CLASS || t->u.tag_type == NULL) return FALSE;
+      n = class_type_name (t);
+      if (n == NULL || strncmp (n, "__Vec_", 6) != 0) return FALSE;
+      mlist = TAG_MEMBER_LIST (t->u.tag_type);
+      if (mlist == NULL || mlist->code != N_LIST) return FALSE;
+      for (m = NL_HEAD (mlist->u.ops); m != NULL; m = NL_NEXT (m)) {
+        decl_t md;
+        struct type *mt;
+        if (m->code != N_MEMBER || (md = m->attr) == NULL) continue;
+        mt = md->decl_spec.type;
+        if (mt != NULL && mt->mode == TM_ARR && mt->u.arr_type != NULL) {
+          if (el_out != NULL) *el_out = mt->u.arr_type->el_type;
+          if (len_out != NULL) *len_out = (int) get_arr_type_size (mt);
+          return TRUE;
+        }
+      }
+      return FALSE;
+    }
+
+    static int vec_elem_key (struct type *el, const char **cstr_out, const char **key_out) {
+      if (el == NULL || el->mode != TM_BASIC) return FALSE;
+      switch (el->u.basic_type) {
+      case TP_FLOAT:  *cstr_out = "float";          *key_out = "float";  return TRUE;
+      case TP_DOUBLE: *cstr_out = "double";         *key_out = "double"; return TRUE;
+      case TP_INT:    *cstr_out = "int";            *key_out = "int";    return TRUE;
+      case TP_UINT:   *cstr_out = "unsigned int";   *key_out = "uint";   return TRUE;
+      case TP_LONG:   case TP_LLONG:
+                      *cstr_out = "long";           *key_out = "long";   return TRUE;
+      case TP_ULONG:  case TP_ULLONG:
+                      *cstr_out = "unsigned long";  *key_out = "ulong";  return TRUE;
+      case TP_SHORT:  *cstr_out = "short";          *key_out = "short";  return TRUE;
+      case TP_USHORT: *cstr_out = "unsigned short"; *key_out = "ushort"; return TRUE;
+      case TP_CHAR:   *cstr_out = "char";           *key_out = "char";   return TRUE;
+      case TP_SCHAR:  *cstr_out = "signed char";    *key_out = "schar";  return TRUE;
+      case TP_UCHAR:  *cstr_out = "unsigned char";  *key_out = "uchar";  return TRUE;
+      default: return FALSE;
+      }
+    }
+
+    /* T?: synthesized value class __Nullable_<key> with `bool HasValue; T _value;`. */
+    static int nullable_class_info (struct type *t, struct type **inner_out) {
+      const char *n;
+      node_t mlist, m;
+      if (t == NULL || t->mode != TM_CLASS || t->u.tag_type == NULL) return FALSE;
+      n = class_type_name (t);
+      if (n == NULL || strncmp (n, "__Nullable_", 11) != 0) return FALSE;
+      mlist = TAG_MEMBER_LIST (t->u.tag_type);
+      if (mlist == NULL || mlist->code != N_LIST) return FALSE;
+      for (m = NL_HEAD (mlist->u.ops); m != NULL; m = NL_NEXT (m)) {
+        decl_t md;
+        node_t declr, mid;
+        if (m->code != N_MEMBER || (md = m->attr) == NULL) continue;
+        declr = NL_EL (m->u.ops, 1);
+        mid = declr != NULL && declr->code == N_DECL ? NL_HEAD (declr->u.ops) : NULL;
+        if (mid != NULL && mid->code == N_ID && mid->u.s.s != NULL
+            && strcmp (mid->u.s.s, "_value") == 0) {
+          if (inner_out != NULL) *inner_out = md->decl_spec.type;
+          return TRUE;
+        }
+      }
+      return FALSE;
+    }
+
+    /* Strict null pointer constant (`null`, `NULL`, `(void*)0`) — excludes bare
+       integer `0` so `int? x = 0` means non-null 0, not null. */
+    static int nullable_null_node_p (node_t n) {
+      struct expr *e;
+      struct type *t;
+      if (n == NULL || (e = n->attr) == NULL || (t = e->type) == NULL) return FALSE;
+      if (void_ptr_p (t) && e->const_p && e->c.u_val == 0) return TRUE;
+      if (n->code == N_CAST && void_ptr_p (t)) {
+        node_t inner = NL_EL (n->u.ops, 1);
+        struct expr *ie = inner != NULL ? inner->attr : NULL;
+        if (ie != NULL && ie->const_p && ie->c.u_val == 0) return TRUE;
+      }
+      return FALSE;
+    }
+
+    static int char_ptr_string_p (struct type *t);
+    static int nullable_inner_compat_p (struct type *inner_t, struct type *src_t, node_t src_n) {
+      if (inner_t == NULL || src_t == NULL) return FALSE;
+      if (type_eq_p (inner_t, src_t) || compatible_types_p (inner_t, src_t, TRUE)) return TRUE;
+      if (arithmetic_type_p (inner_t) && arithmetic_type_p (src_t)) return TRUE;
+      if (builtin_string_type_p (inner_t)
+          && (str_concat_string_operand_p (src_t, src_n) || char_ptr_string_p (src_t)))
+        return TRUE;
+      return FALSE;
+    }
+
+    static int nullable_formattable_p (c2m_ctx_t c2m_ctx, struct type *t) {
+      struct type *inner_t = NULL;
+      if (!nullable_class_info (t, &inner_t) || inner_t == NULL) return FALSE;
+      if (arithmetic_type_p (inner_t) || builtin_string_type_p (inner_t)) return TRUE;
+      if (class_has_tostring_p (c2m_ctx, inner_t, NULL)) return TRUE;
+      return FALSE;
+    }
+
+    static node_t find_nullable_ctor (c2m_ctx_t c2m_ctx, node_t class_def, int want_nargs,
+                                      pos_t pos) {
+      char cname_buf[300];
+      node_t cid, ctor_id;
+      symbol_t sym;
+      if (class_def == NULL || (cid = TAG_ID (class_def)) == NULL || cid->code != N_ID)
+        return NULL;
+      snprintf (cname_buf, sizeof (cname_buf), "__ctor_%s", cid->u.s.s);
+      ctor_id = build_id (c2m_ctx, cname_buf, pos);
+      if (!find_overload_sym (c2m_ctx, ctor_id, class_def, &sym)) return NULL;
+      for (size_t i = 0; i < VARR_LENGTH (node_t, sym.defs); i++) {
+        node_t cand = VARR_GET (node_t, sym.defs, i);
+        decl_t d;
+        struct func_type *ft;
+        node_t p;
+        int n = 0;
+        if (cand == NULL || cand->code != N_FUNC_DEF || (d = cand->attr) == NULL) continue;
+        if (d->decl_spec.type == NULL || d->decl_spec.type->mode != TM_FUNC) continue;
+        ft = d->decl_spec.type->u.func_type;
+        if (ft->class_scope != class_def) continue;
+        p = NL_HEAD (ft->param_list->u.ops);
+        if (p != NULL) p = NL_NEXT (p); /* skip this */
+        for (; p != NULL; p = NL_NEXT (p)) n++;
+        if (n == want_nargs) return cand;
+      }
+      return NULL;
+    }
+
+    static node_t try_coerce_to_any (c2m_ctx_t c2m_ctx, node_t parent_list, node_t arg,
+                                     struct type *target);
+
+    /* Implicit wrapping into T? (`__Nullable_<key>`):
+         null / NULL -> __Nullable_<key>()        (HasValue = false)
+         val of T    -> __Nullable_<key>(val)     (HasValue = true, _value = val)
+       Constructs a pre-checked N_CALL node without re-checking ARG so method
+       calls like `int? x = obj.GetCount();` never get double-checked. */
+    static node_t try_coerce_to_nullable (c2m_ctx_t c2m_ctx, node_t parent_list, node_t arg,
+                                          struct type *target) {
+      struct type *inner_t = NULL, *at;
+      struct expr *ae, *ce;
+      node_t cdef, ctor_def, args, call;
+      const char *cname;
+      pos_t pos;
+      int is_null;
+
+      if (parent_list == NULL || arg == NULL || target == NULL) return NULL;
+      if (!nullable_class_info (target, &inner_t)) return NULL;
+      ae = arg->attr;
+      if (ae == NULL || (at = ae->type) == NULL) return NULL;
+      if (at->mode == TM_CLASS && at->u.tag_type == target->u.tag_type) return NULL;
+      is_null = nullable_null_node_p (arg);
+      if (!is_null && !nullable_inner_compat_p (inner_t, at, arg)) return NULL;
+
+      cdef = target->u.tag_type;
+      cname = class_type_name (target);
+      pos = POS (arg);
+      ctor_def = find_nullable_ctor (c2m_ctx, cdef, is_null ? 0 : 1, pos);
+      if (ctor_def == NULL) return NULL;
+      if (ctor_def->attr != NULL) ((decl_t) ctor_def->attr)->used_p = TRUE;
+
+      args = new_pos_node (c2m_ctx, N_LIST, pos);
+      call = new_pos_node2 (c2m_ctx, N_CALL, pos, build_id (c2m_ctx, cname, pos), args);
+      DLIST_INSERT_BEFORE (node_t, parent_list->u.ops, arg, call);
+      NL_REMOVE (parent_list->u.ops, arg);
+      if (!is_null) {
+        op_append (c2m_ctx, args, arg);
+        try_coerce_to_any (c2m_ctx, args, arg, inner_t);
+      }
+      ce = create_expr (c2m_ctx, call);
+      *ce->type = *target;
+      set_class_layout (c2m_ctx, cdef, ce->type);
+      ce->builtin_call_p = TRUE;
+      ce->def_node = ctor_def;
+      return call;
+    }
+
+    /* Parse a vector component / swizzle name (1..4 chars, all from xyzw or
+       all from rgba, each lane < vec_len).  Returns swizzle length (1..4) or 0. */
+    static int vec_parse_swizzle (const char *name, int vec_len, unsigned char lanes[4]) {
+      size_t slen;
+      int set = 0; /* 1 = xyzw, 2 = rgba */
+      if (name == NULL) return 0;
+      slen = strlen (name);
+      if (slen < 1 || slen > 4) return 0;
+      for (size_t i = 0; i < slen; i++) {
+        char c = name[i];
+        int idx = -1, cset = 0;
+        if      (c == 'x') { idx = 0; cset = 1; }
+        else if (c == 'y') { idx = 1; cset = 1; }
+        else if (c == 'z') { idx = 2; cset = 1; }
+        else if (c == 'w') { idx = 3; cset = 1; }
+        else if (c == 'r') { idx = 0; cset = 2; }
+        else if (c == 'g') { idx = 1; cset = 2; }
+        else if (c == 'b') { idx = 2; cset = 2; }
+        else if (c == 'a') { idx = 3; cset = 2; }
+        else return 0;
+        if (set != 0 && cset != set) return 0;
+        set = cset;
+        if (idx >= vec_len) return 0;
+        lanes[i] = (unsigned char) idx;
+      }
+      return (int) slen;
+    }
+
+    /* If DEF is a typedef aliasing a TM_CLASS, return its N_CLASS tag node. */
+    static node_t typedef_class_unwrap (node_t def) {
+      if (def != NULL && def->code == N_SPEC_DECL && def->attr != NULL) {
+        decl_t td = def->attr;
+        if (td->decl_spec.typedef_p && td->decl_spec.type != NULL
+            && td->decl_spec.type->mode == TM_CLASS)
+          return td->decl_spec.type->u.tag_type;
+      }
+      return NULL;
+    }
+
     /* ── Class values are values (SHORTCOMINGS gotcha 10) ─────────────────
        A class value owns its String fields, its Func fields' environments
        and its by-value class fields.  Copying one deep-copies those
@@ -5192,7 +5523,7 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       ph = new_node (c2m_ctx, N_IGNORE);
       DLIST_INSERT_BEFORE (node_t, parent->u.ops, n, ph);
       NL_REMOVE (parent->u.ops, n);
-      fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (n), n, build_id (c2m_ctx, "clone", POS (n)));
+      fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (n), n, build_id (c2m_ctx, "Clone", POS (n)));
       call = new_pos_node2 (c2m_ctx, N_CALL, POS (n), fld, new_node (c2m_ctx, N_LIST));
       DLIST_INSERT_BEFORE (node_t, parent->u.ops, ph, call);
       NL_REMOVE (parent->u.ops, ph);
@@ -5580,6 +5911,8 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       if (parent_list == NULL || arg == NULL || target == NULL) return NULL;
       if (builtin_string_type_p (target)) return try_coerce_to_string (c2m_ctx, parent_list, arg);
       if (func_class_type_p (target)) return try_coerce_to_func (c2m_ctx, parent_list, arg, target);
+      if (nullable_class_info (target, NULL))
+        return try_coerce_to_nullable (c2m_ctx, parent_list, arg, target);
       /* Ref<I> target (by value): a C* satisfying I, an Any<I>* handle, or an
          Any<I> handle value becomes ref<I>(arg). */
       if (target->mode == TM_CLASS && (sname = class_type_name (target)) != NULL
@@ -6113,7 +6446,9 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       }
       case N_CAST:
         decl_spec = NL_HEAD (r->u.ops)->attr;
-        if (type_size (c2m_ctx, decl_spec->type) != sizeof (mir_size_t)) return FALSE;
+        if (!scalar_type_p (decl_spec->type)
+            || type_size (c2m_ctx, decl_spec->type) != sizeof (mir_size_t))
+          return FALSE;
         return check_const_addr_p (c2m_ctx, NL_EL (r->u.ops, 1), base, offset, deref);
       default: return FALSE;
       }
@@ -6233,10 +6568,10 @@ static enum seq_method get_seq_method (const char *name, int *nargs) {
     enum seq_method sm;
     int nargs;
   } tab[] = {
-    {"filter", SEQM_FILTER, 1},
-    {"map", SEQM_MAP, 1},
-    {"reduce", SEQM_REDUCE, 2},
-    {"count", SEQM_COUNT, 0},
+    {"Filter", SEQM_FILTER, 1},
+    {"Map", SEQM_MAP, 1},
+    {"Reduce", SEQM_REDUCE, 2},
+    {"Count", SEQM_COUNT, 0},
     {"ToList", SEQM_TOLIST, 0},
   };
   for (size_t i = 0; i < sizeof (tab) / sizeof (tab[0]); i++)
@@ -6522,7 +6857,8 @@ static void func_prime_args (c2m_ctx_t c2m_ctx, VARR (node_t) * defs, node_t sin
       pl = d->decl_spec.type->u.func_type->param_list;
       np = (int) NL_LENGTH (pl->u.ops);
       skip = !d->decl_spec.static_p && d->decl_spec.type->u.func_type->class_scope != NULL;
-      if (np - skip != nargs) continue;
+      if (np - skip < nargs) continue;
+      if (np - skip > nargs && !param_has_default_p (NL_EL (pl->u.ops, nargs + skip))) continue;
       pp = NL_EL (pl->u.ops, ai + skip);
       if (pp == NULL || (pp->code != N_SPEC_DECL && pp->code != N_TYPE)) continue;
       struct type *pt = get_param_decl_spec (pp)->type;
@@ -6531,6 +6867,119 @@ static void func_prime_args (c2m_ctx_t c2m_ctx, VARR (node_t) * defs, node_t sin
       else if (want->u.tag_type != pt->u.tag_type) agree = FALSE;
     }
     if (agree && want != NULL) func_prime_lambda (c2m_ctx, a, want);
+  }
+}
+
+/* Type-check a parameter's default expression on a fresh clone (leaving
+   pds->default_expr clean for call-site cloning). */
+static void validate_param_default (c2m_ctx_t c2m_ctx, node_t param_node,
+                                    struct decl_spec *pds) {
+  if (pds == NULL || pds->default_expr == NULL || pds->type == NULL) return;
+  node_t tmp_list = new_node (c2m_ctx, N_LIST);
+  node_t def_copy = parse_copy_expr (c2m_ctx, pds->default_expr);
+  op_append (c2m_ctx, tmp_list, def_copy);
+  func_prime_lambda (c2m_ctx, def_copy, pds->type);
+  check (c2m_ctx, def_copy, param_node);
+  node_t co = try_coerce_to_any (c2m_ctx, tmp_list, def_copy, pds->type);
+  if (co != NULL) def_copy = co;
+  if (def_copy->attr != NULL)
+    check_assignment_types (c2m_ctx, pds->type, NULL, def_copy->attr, param_node);
+}
+
+/* Append cloned default arguments for trailing defaulted parameters into
+   ARG_LIST, type-checking and coercing each in the caller's scope. */
+static void fill_default_args (c2m_ctx_t c2m_ctx, node_t call_node, node_t arg_list,
+                               node_t *param_ptr) {
+  node_t param = *param_ptr;
+  while (param != NULL && param_has_default_p (param)) {
+    struct decl_spec *pds = get_param_decl_spec (param);
+    node_t def_arg = parse_copy_expr (c2m_ctx, pds->default_expr);
+    op_append (c2m_ctx, arg_list, def_arg);
+    func_prime_lambda (c2m_ctx, def_arg, pds->type);
+    check (c2m_ctx, def_arg, call_node);
+    node_t co = try_coerce_to_any (c2m_ctx, arg_list, def_arg, pds->type);
+    if (co != NULL) def_arg = co;
+    if (def_arg->attr != NULL)
+      check_assignment_types (c2m_ctx, pds->type, NULL, def_arg->attr, call_node);
+    param = NL_NEXT (param);
+  }
+  *param_ptr = param;
+}
+
+/* Validate an object-initializer list `{ [.]Name = expr, ... }` on CLASS_DEF
+   (used by both `new T(...) { ... }` and value `T(...) { ... }`).
+   Each entry targets either a non-static data member (own or inherited) or a
+   writable property (`__set_<Name>`).  For property entries, `el->attr` is set
+   to the setter N_FUNC_DEF so gen and midopt dispatch to the setter; for field
+   entries `el->attr` stays NULL. */
+static void check_object_init_list (c2m_ctx_t c2m_ctx, node_t class_def,
+                                    const char *cls_name, node_t init_list) {
+  if (init_list == NULL || init_list->code != N_LIST) return;
+  for (node_t el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el)) {
+    node_t fname = (el->code == N_FIELD_ID) ? NL_HEAD (el->u.ops) : NULL;
+    node_t fval = (fname != NULL) ? NL_NEXT (fname) : NULL;
+    node_t mem, setter, getter;
+    if (fname == NULL || fname->code != N_ID || fval == NULL) {
+      error (c2m_ctx, POS (el),
+             "malformed object initializer for class '%s'", cls_name);
+      continue;
+    }
+    mem = find_class_field_member (c2m_ctx, class_def, fname->u.s.s);
+    if (mem != NULL) {
+      el->attr = NULL;
+      if (mem->attr != NULL)
+        func_prime_lambda (c2m_ctx, fval, ((decl_t) mem->attr)->decl_spec.type);
+      check (c2m_ctx, fval, el);
+      if (mem->attr != NULL) {
+        struct type *mt = ((decl_t) mem->attr)->decl_spec.type;
+        node_t co = try_coerce_to_any (c2m_ctx, el, fval, mt);
+        if (co != NULL) fval = co;
+        if (func_class_type_p (mt)) {
+          char nm[600];
+          node_t own;
+          snprintf (nm, sizeof (nm), "__func_own_%s", class_type_name (mt) + 7);
+          own = new_pos_node2 (c2m_ctx, N_CALL, POS (fval),
+                               build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, POS (fval)),
+                               new_node (c2m_ctx, N_LIST));
+          DLIST_INSERT_BEFORE (node_t, el->u.ops, fval, own);
+          NL_REMOVE (el->u.ops, fval);
+          op_append (c2m_ctx, NL_EL (own->u.ops, 1), fval);
+          check (c2m_ctx, own, el);
+          fval = own;
+        }
+        if (mt != NULL)
+          check_assignment_types (c2m_ctx, mt, NULL, fval->attr, el);
+      }
+      continue;
+    }
+    setter = class_prop_member (c2m_ctx, class_def, "__set_", fname->u.s.s, NULL);
+    if (setter != NULL && setter->code == N_FUNC_DEF && setter->attr != NULL) {
+      decl_t sd = (decl_t) setter->attr;
+      struct func_type *sft = sd->decl_spec.type->u.func_type;
+      node_t sp = NL_HEAD (sft->param_list->u.ops);
+      if (sp != NULL) sp = NL_NEXT (sp); /* skip 'this' */
+      struct type *pt = sp != NULL ? get_param_decl_spec (sp)->type : NULL;
+      if (pt != NULL) func_prime_lambda (c2m_ctx, fval, pt);
+      check (c2m_ctx, fval, el);
+      if (pt != NULL) {
+        node_t co = try_coerce_to_any (c2m_ctx, el, fval, pt);
+        if (co != NULL) fval = co;
+        check_assignment_types (c2m_ctx, pt, NULL, fval->attr, el);
+      }
+      sd->used_p = TRUE;
+      el->attr = setter;
+      continue;
+    }
+    check (c2m_ctx, fval, el);
+    getter = class_prop_member (c2m_ctx, class_def, "__get_", fname->u.s.s, NULL);
+    if (getter != NULL && getter->code == N_FUNC_DEF) {
+      error (c2m_ctx, POS (el),
+             "property '%s' of class '%s' is read-only", fname->u.s.s, cls_name);
+    } else {
+      error (c2m_ctx, POS (el),
+             "class '%s' has no field or property '%s' to initialize",
+             cls_name, fname->u.s.s);
+    }
   }
 }
 
@@ -8701,7 +9150,7 @@ static void materialize_pending_specs (c2m_ctx_t c2m_ctx, size_t mark) {
    an error. */
 static struct type *check_seq_method_call (c2m_ctx_t c2m_ctx, node_t r, enum seq_method sm,
                                            struct seq_recv *sr, node_t arg_list) {
-  static const char *const seq_names[] = {"?", "filter", "map", "reduce", "count", "ToList"};
+  static const char *const seq_names[] = {"?", "Filter", "Map", "Reduce", "Count", "ToList"};
   check_ctx_t check_ctx = c2m_ctx->check_ctx; /* for the curr_scope macro */
   int nargs;
   node_t arg, cb_node, init_node;
@@ -9397,9 +9846,13 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
         node_t ctor_init_callee
           = (initializer != NULL && initializer->code == N_CALL)
               ? NL_HEAD (initializer->u.ops) : NULL;
+        node_t ctor_init_list
+          = (ctor_init_callee != NULL && NL_NEXT (ctor_init_callee) != NULL)
+              ? NL_NEXT (NL_NEXT (ctor_init_callee)) : NULL;
         int ctor_init_p = (ctor_init_callee != NULL && ctor_init_callee->code == N_ID
                            && cid != NULL && cid->code == N_ID
-                           && strcmp (ctor_init_callee->u.s.s, cid->u.s.s) == 0);
+                           && strcmp (ctor_init_callee->u.s.s, cid->u.s.s) == 0
+                           && ctor_init_list == NULL);
         int move_init_p = (initializer != NULL && initializer->code == N_MOVE);
         /* Function/method call or statement-expression (capturing HOF desugar)
            returning a collection by value is a prvalue ownership transfer
@@ -9471,7 +9924,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
                 cft = cd->decl_spec.type->u.func_type;
                 cp = NL_HEAD (cft->param_list->u.ops);
                 if (cp != NULL) cp = NL_NEXT (cp); /* skip implicit 'this' */
-                if (cp == NULL) { has_default_ctor = TRUE; break; } /* no user params */
+                if (cp == NULL || param_has_default_p (cp)) { has_default_ctor = TRUE; break; } /* 0-arg or all-defaulted */
               }
             }
             if (has_default_ctor) {
@@ -9801,6 +10254,9 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       e->prop_name = NULL;
       e->prop_obj = e->prop_class = NULL;
       e->prop_code = 0;
+      e->vec_swizzle_p = 0;
+      e->vec_swizzle_len = 0;
+      e->nullable_val_p = 0;
       return e;
     }
 
@@ -10958,17 +11414,49 @@ static int char_ptr_string_p (struct type *t) {
         e = create_expr (c2m_ctx, r);
         e->def_node = op1;
         if (op1 == NULL) {
-          error (c2m_ctx, POS (r), "undeclared identifier %s", r->u.s.s);
+          if (strcmp (r->u.s.s, "true") == 0 || strcmp (r->u.s.s, "false") == 0) {
+            /* C23-style built-in boolean constants (soft: shadowed by any
+               local/global/enum of the same name, and still compatible with
+               <stdbool.h>). */
+            e->type->mode = TM_BASIC;
+            e->type->u.basic_type = TP_BOOL;
+            set_type_layout (c2m_ctx, e->type);
+            e->const_p = TRUE;
+            e->c.u_val = (r->u.s.s[0] == 't') ? 1 : 0;
+          } else if (strcmp (r->u.s.s, "null") == 0) {
+            /* Built-in null pointer constant ((void *)0), soft so C11 locals
+               named 'null' shadow it normally. */
+            e->type->mode = TM_PTR;
+            e->type->u.ptr_type = create_type (c2m_ctx, NULL);
+            e->type->u.ptr_type->mode = TM_BASIC;
+            e->type->u.ptr_type->u.basic_type = TP_VOID;
+            set_type_layout (c2m_ctx, e->type->u.ptr_type);
+            set_type_layout (c2m_ctx, e->type);
+            e->const_p = TRUE;
+            e->c.u_val = 0;
+          } else {
+            error (c2m_ctx, POS (r), "undeclared identifier %s", r->u.s.s);
+          }
         } else if (op1->code == N_IGNORE) {
           e->type->mode = TM_BASIC;
           e->type->u.basic_type = TP_INT;
         } else if (op1->code == N_SPEC_DECL) {
           decl = op1->attr;
-          if (decl->decl_spec.typedef_p)
-            error (c2m_ctx, POS (r), "typedef name %s as an operand", r->u.s.s);
-          decl->used_p = TRUE;
-          *e->type = *decl->decl_spec.type;
-          if (e->type->mode != TM_FUNC) e->u.lvalue_node = op1;
+          node_t td_cls = (decl->decl_spec.typedef_p && context != NULL && context->code == N_FIELD)
+                            ? typedef_class_unwrap (op1)
+                            : NULL;
+          if (td_cls != NULL) {
+            e->type->mode = TM_CLASS;
+            e->type->u.tag_type = td_cls;
+            e->def_node = td_cls;
+            decl->used_p = TRUE;
+          } else {
+            if (decl->decl_spec.typedef_p)
+              error (c2m_ctx, POS (r), "typedef name %s as an operand", r->u.s.s);
+            decl->used_p = TRUE;
+            *e->type = *decl->decl_spec.type;
+            if (e->type->mode != TM_FUNC) e->u.lvalue_node = op1;
+          }
         } else if (op1->code == N_CLASS) {
           // Bare class name used as namespace for static members (e.g. Fruit.variants or direct Fruit.Apple for const)
           e->type->mode = TM_CLASS;
@@ -11059,6 +11547,34 @@ static int char_ptr_string_p (struct type *t) {
         e = create_expr (c2m_ctx, r);
         e->type->mode = TM_BASIC;
         e->type->u.basic_type = TP_INT;
+        /* T? == / != with null, T?, or T (checked BEFORE vec so Vec3f? == Vec3f works). */
+        if (nullable_class_info (t1, NULL) || nullable_class_info (t2, NULL)) {
+          struct type *in1 = NULL, *in2 = NULL;
+          int n1 = nullable_class_info (t1, &in1);
+          int n2 = nullable_class_info (t2, &in2);
+          if (r->code != N_EQ && r->code != N_NE) {
+            error (c2m_ctx, POS (r), "nullable values only support == and != comparisons");
+          } else if (n1 && n2) {
+            if (!type_eq_p (t1, t2))
+              error (c2m_ctx, POS (r), "cannot compare nullable values of different types");
+          } else if (n1) {
+            if (!nullable_null_node_p (op2) && !nullable_inner_compat_p (in1, t2, op2))
+              error (c2m_ctx, POS (r), "incompatible operand in nullable comparison");
+          } else {
+            if (!nullable_null_node_p (op1) && !nullable_inner_compat_p (in2, t1, op1))
+              error (c2m_ctx, POS (r), "incompatible operand in nullable comparison");
+          }
+          break;
+        }
+        /* vec<T, N> == vec<T, N> / != */
+        if (vec_class_info (t1, NULL, NULL) || vec_class_info (t2, NULL, NULL)) {
+          if (r->code != N_EQ && r->code != N_NE) {
+            error (c2m_ctx, POS (r), "vectors only support == and != comparisons");
+          } else if (!type_eq_p (t1, t2)) {
+            error (c2m_ctx, POS (r), "cannot compare vectors of different types");
+          }
+          break;
+        }
         if ((r->code == N_EQ || r->code == N_NE)
             && ((t1->mode == TM_PTR && null_const_p (e2, t2))
                 || (t2->mode == TM_PTR && null_const_p (e1, t1))
@@ -11218,6 +11734,10 @@ static int char_ptr_string_p (struct type *t) {
         if (NL_NEXT (NL_HEAD (r->u.ops)) == NULL) { /* unary */
           process_unop (c2m_ctx, r, &op1, &e1, &t1, r);
           e = create_expr (c2m_ctx, r);
+          if (vec_class_info (t1, NULL, NULL)) {
+            *e->type = *t1;
+            break;
+          }
           e->type->mode = TM_BASIC;
           e->type->u.basic_type = TP_INT;
           if (!arithmetic_type_p (t1)) {
@@ -11277,8 +11797,12 @@ static int char_ptr_string_p (struct type *t) {
             int char_ptr2 = (t2 != NULL && t2->mode == TM_PTR
                              && t2->u.ptr_type != NULL
                              && char_type_p (t2->u.ptr_type));
-            int ok1 = s1 || char_ptr1 || (arithmetic_type_p (t1) && has_real_str);
-            int ok2 = s2 || char_ptr2 || (arithmetic_type_p (t2) && has_real_str);
+            int ok1 = s1 || char_ptr1 || (arithmetic_type_p (t1) && has_real_str)
+                      || class_has_tostring_p (c2m_ctx, t1, NULL)
+                      || nullable_formattable_p (c2m_ctx, t1);
+            int ok2 = s2 || char_ptr2 || (arithmetic_type_p (t2) && has_real_str)
+                      || class_has_tostring_p (c2m_ctx, t2, NULL)
+                      || nullable_formattable_p (c2m_ctx, t2);
 
             if (ok1 && ok2) {
               debug (c2m_ctx, POS (r), "Overload N_ADD to N_CONCAT (String concat)");
@@ -11292,7 +11816,51 @@ static int char_ptr_string_p (struct type *t) {
               e->type->pos_node = r;
               break;
             }
+            if (has_real_str) {
+              node_t bad_cls = NULL;
+              struct type *bad_t = !ok1 ? t1 : (!ok2 ? t2 : NULL);
+              if (bad_t != NULL) {
+                if (bad_t->mode == TM_CLASS) bad_cls = bad_t->u.tag_type;
+                else if (bad_t->mode == TM_PTR && bad_t->u.ptr_type != NULL
+                         && bad_t->u.ptr_type->mode == TM_CLASS)
+                  bad_cls = bad_t->u.ptr_type->u.tag_type;
+              }
+              if (bad_cls != NULL && TAG_ID (bad_cls) != NULL && TAG_ID (bad_cls)->code == N_ID) {
+                error (c2m_ctx, POS (r),
+                       "cannot convert class '%s' to String (add a 'String ToString()' method)",
+                       TAG_ID (bad_cls)->u.s.s);
+                e = create_expr (c2m_ctx, r);
+                e->type->mode = TM_BASIC;
+                e->type->u.basic_type = TP_STRING;
+                e->type->raw_size = 8;
+                e->type->align = 8;
+                break;
+              }
+            }
           }
+        }
+        /* vec<T, N> element-wise arithmetic (+ - * /) and scalar broadcast */
+        if (vec_class_info (t1, NULL, NULL) || vec_class_info (t2, NULL, NULL)) {
+          int v1 = vec_class_info (t1, NULL, NULL), v2 = vec_class_info (t2, NULL, NULL);
+          e = create_expr (c2m_ctx, r);
+          if (r->code != N_ADD && r->code != N_SUB && r->code != N_MUL && r->code != N_DIV) {
+            error (c2m_ctx, POS (r), "unsupported binary operator on vector type");
+            *e->type = *(v1 ? t1 : t2);
+          } else if (v1 && v2) {
+            if (!type_eq_p (t1, t2))
+              error (c2m_ctx, POS (r),
+                     "vector operands have different types; cast explicitly");
+            *e->type = *t1;
+          } else if (v1 && arithmetic_type_p (t2)) {
+            *e->type = *t1;
+          } else if (v2 && arithmetic_type_p (t1)) {
+            *e->type = *t2;
+          } else {
+            error (c2m_ctx, POS (r),
+                   "vector arithmetic requires matching vectors or a numeric scalar");
+            *e->type = *(v1 ? t1 : t2);
+          }
+          break;
         }
         e = check_assign_op (c2m_ctx, r, e1, e2, t1, t2);
         break;
@@ -11325,6 +11893,25 @@ static int char_ptr_string_p (struct type *t) {
           *r = *call;
           r->op_link = saved_link;
           e = r->attr;
+          break;
+        }
+        /* vec<T, N> compound assignment: += -= *= /= (vector or scalar RHS) */
+        if (vec_class_info (t1, NULL, NULL)) {
+          e = create_expr (c2m_ctx, r);
+          *e->type = *t1;
+          if (!e1->u.lvalue_node)
+            error (c2m_ctx, POS (r), "lvalue required as left operand of assignment");
+          if (r->code != N_ADD_ASSIGN && r->code != N_SUB_ASSIGN
+              && r->code != N_MUL_ASSIGN && r->code != N_DIV_ASSIGN) {
+            error (c2m_ctx, POS (r), "unsupported compound assignment on vector type");
+          } else if (vec_class_info (t2, NULL, NULL)) {
+            if (!type_eq_p (t1, t2))
+              error (c2m_ctx, POS (r),
+                     "vector operands have different types; cast explicitly");
+          } else if (!arithmetic_type_p (t2)) {
+            error (c2m_ctx, POS (r),
+                   "vector compound assignment requires matching vector or numeric scalar");
+          }
           break;
         }
         saved_expr = *e1;
@@ -11507,7 +12094,7 @@ static int char_ptr_string_p (struct type *t) {
                   && (fn->code == N_FIELD || fn->code == N_DEREF_FIELD)) {
                 node_t mid = NL_EL (fn->u.ops, 1);
                 if (mid != NULL && mid->code == N_ID
-                    && strcmp (mid->u.s.s, "detach") == 0)
+                    && strcmp (mid->u.s.s, "Detach") == 0)
                   safe_p = 1;
               }
             }
@@ -11566,6 +12153,20 @@ static int char_ptr_string_p (struct type *t) {
         } else if (t1->mode == TM_SLICE) {
           /* slice[i] — filter/map result element access (read/write lvalue) */
           *e->type = *t1->u.ptr_type;
+        } else if (t1->mode == TM_CLASS && vec_class_info (t1, NULL, NULL)) {
+          /* vec[i] -> vec._v[i] (real lvalue + array bounds check). */
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          node_t fld, repl;
+          NL_REMOVE (r->u.ops, op1);
+          NL_REMOVE (r->u.ops, op2);
+          fld = new_pos_node2 (c2m_ctx, N_FIELD, POS (op1), op1,
+                               build_id (c2m_ctx, "_v", POS (op1)));
+          repl = new_pos_node2 (c2m_ctx, N_IND, POS (r), fld, op2);
+          check (c2m_ctx, repl, context);
+          *r = *repl;
+          r->op_link = saved_link;
+          e = r->attr;
+          break;
         } else if (t1->mode == TM_CLASS
                    || (t1->mode == TM_PTR && t1->u.ptr_type != NULL
                        && t1->u.ptr_type->mode == TM_CLASS)) {
@@ -11956,9 +12557,14 @@ static int char_ptr_string_p (struct type *t) {
                   }
                 }
                 if (found_val == NULL) {
-                  error (c2m_ctx, POS (r),
-                         "no argument provided for constructor parameter '%s'",
-                         pname != NULL ? pname : "?");
+                  node_t def_expr = get_param_decl_spec (param)->default_expr;
+                  if (def_expr != NULL) {
+                    op_append (c2m_ctx, reordered, parse_copy_expr (c2m_ctx, def_expr));
+                  } else {
+                    error (c2m_ctx, POS (r),
+                           "no argument provided for constructor parameter '%s'",
+                           pname != NULL ? pname : "?");
+                  }
                 } else {
                   NL_REMOVE (a2->u.ops, found_val); /* detach value from its marker */
                   op_append (c2m_ctx, reordered, found_val);
@@ -12028,6 +12634,7 @@ static int char_ptr_string_p (struct type *t) {
           if (arg != NULL)
             error (c2m_ctx, POS (r), "too many arguments to constructor of '%s'",
                    type_id->u.s.s);
+          fill_default_args (c2m_ctx, r, arg_list, &param);
           if (param != NULL)
             error (c2m_ctx, POS (r), "too few arguments to constructor of '%s'",
                    type_id->u.s.s);
@@ -12052,64 +12659,40 @@ static int char_ptr_string_p (struct type *t) {
           node_t first_init = (init_list != NULL) ? NL_HEAD (init_list->u.ops) : NULL;
 
           if (first_init != NULL && first_init->code == N_FIELD_ID) {
-            /* Object initializer: type-check each `.field = value` against the
-               named member's declared type. */
-            for (node_t el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el)) {
-              node_t fname = (el->code == N_FIELD_ID) ? NL_HEAD (el->u.ops) : NULL;
-              node_t fval = (fname != NULL) ? NL_NEXT (fname) : NULL;
-              node_t mem;
-              if (fname == NULL || fname->code != N_ID || fval == NULL) {
-                error (c2m_ctx, POS (el),
-                       "malformed object initializer for class '%s'", type_id->u.s.s);
-                continue;
-              }
-              mem = find_class_field_member (c2m_ctx, class_def, fname->u.s.s);
-              if (mem != NULL && mem->attr != NULL)
-                func_prime_lambda (c2m_ctx, fval, ((decl_t) mem->attr)->decl_spec.type);
-              check (c2m_ctx, fval, el);
-              if (mem != NULL && mem->attr != NULL) {
-                struct type *mt = ((decl_t) mem->attr)->decl_spec.type;
-                node_t co = try_coerce_to_any (c2m_ctx, el, fval, mt);
-                if (co != NULL) fval = co;
-                if (func_class_type_p (mt)) {
-                  /* the new object owns a private clone (OOP 4b) */
-                  char nm[600];
-                  node_t own;
-                  snprintf (nm, sizeof (nm), "__func_own_%s", class_type_name (mt) + 7);
-                  own = new_pos_node2 (c2m_ctx, N_CALL, POS (fval),
-                                       build_id (c2m_ctx, uniq_cstr (c2m_ctx, nm).s, POS (fval)),
-                                       new_node (c2m_ctx, N_LIST));
-                  DLIST_INSERT_BEFORE (node_t, el->u.ops, fval, own);
-                  NL_REMOVE (el->u.ops, fval);
-                  op_append (c2m_ctx, NL_EL (own->u.ops, 1), fval);
-                  check (c2m_ctx, own, el);
-                  fval = own;
-                }
-              }
-              if (mem == NULL) {
-                error (c2m_ctx, POS (el),
-                       "class '%s' has no field '%s' to initialize",
-                       type_id->u.s.s, fname->u.s.s);
-              } else {
-                decl_t md = (decl_t) mem->attr;
-                if (md != NULL && md->decl_spec.type != NULL)
-                  check_assignment_types (c2m_ctx, md->decl_spec.type, NULL, fval->attr, el);
-              }
-            }
+            check_object_init_list (c2m_ctx, class_def, type_id->u.s.s, init_list);
             break;
           }
-          if (init_list != NULL) {
+          if (init_list != NULL && first_init != NULL) {
             node_t el, add_def;
 
-            for (el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el))
-              check (c2m_ctx, el, r);
             add_def = find_class_protocol_method (c2m_ctx, class_def, "Add", 1, POS (r));
             if (add_def == NULL) {
-              error (c2m_ctx, POS (r),
-                     "class '%s' does not support brace initialization "
-                     "(needs an 'Add' method taking one argument)",
-                     type_id->u.s.s);
+              /* Detect forgotten leading '.' in `new T { X = 1 }` before
+                 checking elements (avoids cascading 'undeclared identifier'). */
+              int reported_dot = FALSE;
+              for (el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el)) {
+                if (el->code == N_ASSIGN && NL_HEAD (el->u.ops) != NULL
+                    && NL_HEAD (el->u.ops)->code == N_ID) {
+                  node_t lhs_id = NL_HEAD (el->u.ops);
+                  if (init_list->attr == NULL)
+                    error (c2m_ctx, POS (lhs_id),
+                           "object initializer member '%s' requires a leading '.' (write '.%s = ...')",
+                           lhs_id->u.s.s, lhs_id->u.s.s);
+                  reported_dot = TRUE;
+                }
+              }
+              if (reported_dot) init_list->attr = (void *) (intptr_t) 1;
+              if (!reported_dot) {
+                for (el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el))
+                  check (c2m_ctx, el, r);
+                error (c2m_ctx, POS (r),
+                       "class '%s' does not support brace initialization "
+                       "(needs an 'Add' method taking one argument)",
+                       type_id->u.s.s);
+              }
             } else {
+              for (el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el))
+                check (c2m_ctx, el, r);
               decl_t adecl = add_def->attr;
               struct func_type *aft;
               if (adecl != NULL) adecl->used_p = TRUE; /* midopt: gen emits Add calls */
@@ -12508,12 +13091,19 @@ if (base != NULL && base->code == N_ID) {
   symbol_t vsym;
   int is_var = symbol_find (c2m_ctx, S_REGULARS, base, curr_scope, &vsym)
                && vsym.def_node != NULL
-               && vsym.def_node->code != N_CLASS;
+               && vsym.def_node->code != N_CLASS
+               && typedef_class_unwrap (vsym.def_node) == NULL;
   if (!is_var) {
     symbol_t csym;
+    node_t td_cls = (symbol_find (c2m_ctx, S_REGULARS, base, curr_scope, &vsym)
+                     ? typedef_class_unwrap (vsym.def_node) : NULL);
     int found_class = (symbol_find (c2m_ctx, S_TAG, base, NULL, &csym)
                        && csym.def_node != NULL
                        && csym.def_node->code == N_CLASS);
+    if (!found_class && td_cls != NULL) {
+      csym.def_node = td_cls;
+      found_class = TRUE;
+    }
     /* Also check if it's a generic type parameter name by scanning
        the registered generic templates for a matching param name. */
     int is_tpname = 0;
@@ -12615,6 +13205,84 @@ if (base != NULL && base->code == N_ID) {
 	            && t1->u.ptr_type->mode == TM_CLASS) {
 	          t1 = t1->u.ptr_type;
 	          r->code = N_DEREF_FIELD; // rewrite so gen takes the pointer-deref path
+	        }
+	        /* Nullable T? members: .Value (throws NullException if null), read-only
+	           .HasValue, and safe-navigation `?.` forwarding to inner T. */
+	        {
+	          struct type *nin = NULL;
+	          if (nullable_class_info (t1, &nin)) {
+	            if (strcmp (op2->u.s.s, "Value") == 0) {
+	              *e->type = *nin;
+	              e->u.lvalue_node = NULL;
+	              e->nullable_val_p = 1;
+	              break;
+	            }
+	            if (r->code == N_DEREF_FIELD && safe_nav_deref_p (c2m_ctx, r)
+	                && strcmp (op2->u.s.s, "HasValue") != 0
+	                && strcmp (op2->u.s.s, "_value") != 0
+	                && strcmp (op2->u.s.s, "GetValueOrDefault") != 0) {
+	              /* opt?.Member -> opt._value.Member */
+	              DLIST_LINK (node_t) saved_link = r->op_link;
+	              node_t obj = NL_HEAD (r->u.ops), valf, repl;
+	              NL_REMOVE (r->u.ops, obj);
+	              NL_REMOVE (r->u.ops, op2);
+	              valf = new_pos_node2 (c2m_ctx, N_FIELD, POS (r), obj,
+	                                    build_id (c2m_ctx, "_value", POS (op2)));
+	              repl = new_pos_node2 (c2m_ctx, N_FIELD, POS (r), valf, op2);
+	              check (c2m_ctx, repl, context);
+	              *r = *repl;
+	              r->op_link = saved_link;
+	              e = r->attr;
+	              break;
+	            }
+	          }
+	        }
+	        /* vec<T, N> component (.x/.y/.z/.w, .r/.g/.b/.a) and read-only swizzle (.xy, .rgb). */
+	        {
+	          struct type *vel = NULL;
+	          int vlen = 0;
+	          unsigned char lanes[4];
+	          int sw;
+	          if (vec_class_info (t1, &vel, &vlen)
+	              && (sw = vec_parse_swizzle (op2->u.s.s, vlen, lanes)) > 0) {
+	            if (sw == 1) {
+	              /* Single lane: rewrite to recv._v[idx] / recv->_v[idx] (real lvalue). */
+	              DLIST_LINK (node_t) saved_link = r->op_link;
+	              node_t obj = NL_HEAD (r->u.ops), fld, repl;
+	              int code = r->code;
+	              NL_REMOVE (r->u.ops, obj);
+	              fld = new_pos_node2 (c2m_ctx, code, POS (r), obj,
+	                                   build_id (c2m_ctx, "_v", POS (op2)));
+	              repl = new_pos_node2 (c2m_ctx, N_IND, POS (r), fld,
+	                                    new_i_node (c2m_ctx, lanes[0], POS (op2)));
+	              check (c2m_ctx, repl, context);
+	              *r = *repl;
+	              r->op_link = saved_link;
+	              e = r->attr;
+	              break;
+	            } else {
+	              /* Multi-lane read-only swizzle (2..4 lanes -> vec<T, sw>). */
+	              const char *ecstr = NULL, *ekey = NULL;
+	              if (vec_elem_key (vel, &ecstr, &ekey)) {
+	                parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+	                size_t pend_mark = VARR_LENGTH (node_t, pending_lambdas);
+	                node_t cid = synthesize_vec_class (c2m_ctx, ecstr, ekey, sw, POS (r));
+	                node_t ctag;
+	                materialize_pending_specs (c2m_ctx, pend_mark);
+	                ctag = find_def (c2m_ctx, S_TAG, cid, top_scope, NULL);
+	                if (ctag != NULL && ctag->code == N_CLASS) {
+	                  struct type *vt = create_class_type (c2m_ctx, ctag);
+	                  set_class_layout (c2m_ctx, ctag, vt);
+	                  e->type = vt;
+	                  e->u.lvalue_node = NULL;
+	                  e->vec_swizzle_p = 1;
+	                  e->vec_swizzle_len = (unsigned int) sw;
+	                  for (int k = 0; k < sw; k++) e->vec_swizzle[k] = lanes[k];
+	                  break;
+	                }
+	              }
+	            }
+	          }
 	        }
 	        /* Built-in String method access (s.length, s.substr, ...): the N_CALL
 	           handler does the real work; here we just type the N_FIELD as a
@@ -12915,9 +13583,27 @@ if (base != NULL && base->code == N_ID) {
         e = create_expr (c2m_ctx, r);
         e->type->mode = TM_BASIC;
         e->type->u.basic_type = TP_INT;
-        if (!scalar_type_p (t1)) {
+        if (!scalar_type_p (t1) && !(safe_nav_p && nullable_class_info (t1, NULL))) {
           error (c2m_ctx, POS (r), "condition should be of a scalar type");
           break;
+        }
+        /* cond ? opt : null  or  cond ? opt : val  (and reversed): result is T?. */
+        if (!safe_nav_p && (nullable_class_info (t2, NULL) || nullable_class_info (t3, NULL))) {
+          struct type *nt = nullable_class_info (t2, NULL) ? t2 : t3;
+          node_t other = nullable_class_info (t2, NULL) ? op3 : op2;
+          struct type *ot = nullable_class_info (t2, NULL) ? t3 : t2;
+          if (type_eq_p (t2, t3)) {
+            *e->type = *nt;
+            break;
+          }
+          if (try_coerce_to_nullable (c2m_ctx, r, other, nt) != NULL) {
+            *e->type = *nt;
+            break;
+          }
+          if (!type_eq_p (ot, nt)) {
+            error (c2m_ctx, POS (r), "incompatible types in true and false parts of cond-expression");
+            break;
+          }
         }
         if (e1->const_p) {
           if (floating_type_p (t1))
@@ -13027,6 +13713,30 @@ if (base != NULL && base->code == N_ID) {
         e = create_expr (c2m_ctx, r);
         e->type->mode = TM_BASIC;
         e->type->u.basic_type = TP_INT;
+        /* Nullable T? ?? fallback:
+             T? ?? T? -> T?
+             T? ?? T  -> T  (scalar or aggregate, evaluated lazily) */
+        {
+          struct type *nin = NULL;
+          if (nullable_class_info (t1, &nin)) {
+            if (type_eq_p (t1, t2)) {
+              *e->type = *t1;
+              break;
+            }
+            if (nullable_null_node_p (op2)) {
+              try_coerce_to_nullable (c2m_ctx, r, op2, t1);
+              *e->type = *t1;
+              break;
+            }
+            if (nullable_inner_compat_p (nin, t2, op2)) {
+              if (builtin_string_type_p (nin)) try_coerce_to_string (c2m_ctx, r, op2);
+              *e->type = *nin;
+              break;
+            }
+            error (c2m_ctx, POS (r), "incompatible right operand for nullable ??");
+            break;
+          }
+        }
         if (!scalar_type_p (t1)) {
           error (c2m_ctx, POS (r), "left operand of ?? should be of a scalar type");
           break;
@@ -13186,6 +13896,37 @@ if (base != NULL && base->code == N_ID) {
                  "the `?` (lenient) cast form is only valid when casting a dict to a class or struct");
         }
 
+        /* Nullable T? casts: (T?) null / (T?) val, and unwrapping (T) opt. */
+        if (!void_p && nullable_class_info (decl_spec->type, NULL)) {
+          struct type *nin = NULL;
+          nullable_class_info (decl_spec->type, &nin);
+          if (!type_eq_p (t2, decl_spec->type) && !nullable_null_node_p (op2)
+              && !nullable_inner_compat_p (nin, t2, op2))
+            error (c2m_ctx, POS (r), "cannot cast to nullable type");
+          break;
+        }
+        if (!void_p && nullable_class_info (t2, NULL)) {
+          struct type *nin = NULL;
+          nullable_class_info (t2, &nin);
+          if (!nullable_inner_compat_p (decl_spec->type, nin, op2)
+              && !(arithmetic_type_p (decl_spec->type) && arithmetic_type_p (nin)))
+            error (c2m_ctx, POS (r), "cannot unwrap nullable to incompatible type");
+          break;
+        }
+        /* vec<T, N> explicit cast: (vec<T, N>) vec<U, N> (lane-wise) or (vec<T, N>) scalar (splat). */
+        if (!void_p && vec_class_info (decl_spec->type, NULL, NULL)) {
+          int dst_len = 0, src_len = 0;
+          vec_class_info (decl_spec->type, NULL, &dst_len);
+          if (vec_class_info (t2, NULL, &src_len)) {
+            if (src_len != dst_len)
+              error (c2m_ctx, POS (r),
+                     "cannot cast vector of length %d to vector of length %d", src_len, dst_len);
+          } else if (!arithmetic_type_p (t2)) {
+            error (c2m_ctx, POS (r),
+                   "cast to vector requires a same-length vector or numeric scalar");
+          }
+          break;
+        }
         /* Escape hatch for generic code: casting a class/struct VALUE to a
            pointer type (e.g. `(char*)this->vals[i]` inside a generic
            Map<K,V>::to_string()).  ClassyC monomorphizes *every* method of a
@@ -13882,6 +14623,10 @@ if (base != NULL && base->code == N_ID) {
           if (class_def == NULL)
             class_def = find_def (c2m_ctx, S_TAG, op1,
                                  skip_struct_scopes (curr_scope), NULL);
+          {
+            node_t td_cls = typedef_class_unwrap (class_def);
+            if (td_cls != NULL) class_def = td_cls;
+          }
           if (class_def != NULL && class_def->code == N_CLASS) {
             node_t val_arg_list = NL_NEXT (op1);
             node_t arg, param, ctor_def = NULL;
@@ -13890,14 +14635,45 @@ if (base != NULL && base->code == N_ID) {
             symbol_t ctor_sym;
             int has_ctor_sym;
             struct type *class_type;
+            const char *cname = (TAG_ID (class_def) != NULL && TAG_ID (class_def)->code == N_ID)
+                                  ? TAG_ID (class_def)->u.s.s : op1->u.s.s;
 
             if (val_arg_list == NULL) val_arg_list = new_node (c2m_ctx, N_LIST);
-            snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", op1->u.s.s);
+            snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", cname);
             ctor_id = build_id (c2m_ctx, ctor_name, POS (r));
             if (find_overload_sym (c2m_ctx, ctor_id, curr_scope, &ctor_sym))
               func_prime_args (c2m_ctx, ctor_sym.defs, ctor_sym.def_node, val_arg_list);
             for (arg = NL_HEAD (val_arg_list->u.ops); arg != NULL; arg = NL_NEXT (arg))
               check (c2m_ctx, arg, r);
+            /* Constructor-style vector conversion: Vec3f(ivec) -> (Vec3f) ivec. */
+            if (strncmp (cname, "__Vec_", 6) == 0 && NL_LENGTH (val_arg_list->u.ops) == 1) {
+              node_t a0 = NL_HEAD (val_arg_list->u.ops);
+              struct expr *ae0 = a0 != NULL ? a0->attr : NULL;
+              if (ae0 != NULL && vec_class_info (ae0->type, NULL, NULL)) {
+                struct type *dst_vt = create_class_type (c2m_ctx, class_def);
+                int dst_n = 0, src_n = 0;
+                set_class_layout (c2m_ctx, class_def, dst_vt);
+                vec_class_info (dst_vt, NULL, &dst_n);
+                vec_class_info (ae0->type, NULL, &src_n);
+                if (src_n == dst_n) {
+                  DLIST_LINK (node_t) saved_link = r->op_link;
+                  node_t tnode = new_pos_node2 (c2m_ctx, N_TYPE, POS (r),
+                                                new_node1 (c2m_ctx, N_LIST,
+                                                           build_id (c2m_ctx, cname, POS (r))),
+                                                new_pos_node2 (c2m_ctx, N_DECL, POS (r),
+                                                               new_node (c2m_ctx, N_IGNORE),
+                                                               new_node (c2m_ctx, N_LIST)));
+                  node_t cast_n;
+                  NL_REMOVE (val_arg_list->u.ops, a0);
+                  cast_n = new_pos_node2 (c2m_ctx, N_CAST, POS (r), tnode, a0);
+                  check (c2m_ctx, cast_n, context);
+                  *r = *cast_n;
+                  r->op_link = saved_link;
+                  e = r->attr;
+                  break;
+                }
+              }
+            }
             char why[256];
             if (class_abstract_why (c2m_ctx, class_def, why, sizeof (why)) != NULL)
               error (c2m_ctx, POS (r), "cannot create an instance of abstract class %s (%s)",
@@ -13908,7 +14684,7 @@ if (base != NULL && base->code == N_ID) {
               inject_typeinfo (c2m_ctx, vt);
             }
 
-            snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", op1->u.s.s);
+            snprintf (ctor_name, sizeof (ctor_name), "__ctor_%s", cname);
             ctor_id = build_id (c2m_ctx, ctor_name, POS (r));
             has_ctor_sym = find_overload_sym (c2m_ctx, ctor_id, curr_scope, &ctor_sym);
             if (has_ctor_sym)
@@ -13939,6 +14715,7 @@ if (base != NULL && base->code == N_ID) {
               if (arg != NULL)
                 error (c2m_ctx, POS (r),
                        "too many arguments to constructor of '%s'", op1->u.s.s);
+              fill_default_args (c2m_ctx, r, val_arg_list, &param);
               if (param != NULL)
                 error (c2m_ctx, POS (r),
                        "too few arguments to constructor of '%s'", op1->u.s.s);
@@ -13947,11 +14724,20 @@ if (base != NULL && base->code == N_ID) {
                      "class '%s' has no constructor matching these arguments",
                      op1->u.s.s);
             }
+            /* Optional value-type object initializer: `T(args) { [.]Name = val, ... }` */
+            {
+              node_t val_init_list = NL_NEXT (val_arg_list);
+              if (val_init_list != NULL && val_init_list->code == N_LIST)
+                check_object_init_list (c2m_ctx, class_def, op1->u.s.s, val_init_list);
+            }
             /* Reserve stack call-arg area for the temporary (same as return-by-value). */
             if (curr_scope != top_scope)
               update_call_arg_area_offset (c2m_ctx, class_type, TRUE);
             break;
           }
+          if (NL_NEXT (op1) != NULL && NL_NEXT (NL_NEXT (op1)) != NULL)
+            error (c2m_ctx, POS (NL_NEXT (NL_NEXT (op1))),
+                   "object initializer requires a class type, '%s' is not a class", op1->u.s.s);
         }
         if (op1->code == N_ID) {
           alloca_p = str_eq_p(op1->u.s.s, ALLOCA);
@@ -14602,6 +15388,10 @@ if (base != NULL && base->code == N_ID) {
 	                         `v->render()`) must fall through to the `else` branch
 	                         below so it is handled as a method call on a value. */
 	                      node_t class_node = find_def (c2m_ctx, S_TAG, obj, top_scope, NULL);
+	                      if (class_node == NULL) {
+	                        node_t rdef = find_def (c2m_ctx, S_REGULARS, obj, curr_scope, NULL);
+	                        class_node = typedef_class_unwrap (rdef);
+	                      }
 	                      int is_generic_spec = (strncmp(obj->u.s.s, "__generic_", 10) == 0);
 	                      if ((class_node != NULL && class_node->code == N_CLASS)
 	                          || is_generic_spec) {
@@ -14710,10 +15500,15 @@ if (base != NULL && base->code == N_ID) {
 	                    continue;
 	                  }
 	                  struct decl_spec *ds = get_param_decl_spec(param);
+	                  {
+	                    node_t co = try_coerce_to_any (c2m_ctx, arg_list, arg, ds->type);
+	                    if (co != NULL) { arg = co; e2 = arg->attr; }
+	                  }
 	                  check_assignment_types(c2m_ctx, ds->type, NULL, e2, r);
 	                  param = NL_NEXT(param);
 	                  arg = arg_next;
 	                }
+	                fill_default_args (c2m_ctx, r, arg_list, &param);
 	                if (param != NULL)
 	                  error(c2m_ctx, POS(r), "too few arguments in static method call");
 	                method_call_p = TRUE;
@@ -14970,6 +15765,7 @@ if (base != NULL && base->code == N_ID) {
 		                          param = NL_NEXT (param);
 		                          arg = arg_next;
 		                        }
+		                        fill_default_args (c2m_ctx, r, arg_list, &param);
 		                        if (param != NULL)
 		                          error (c2m_ctx, POS (r),
 		                                 "too few arguments in generic method call");
@@ -15217,6 +16013,7 @@ if (base != NULL && base->code == N_ID) {
 	                  param = NL_NEXT(param);
 	                  arg = arg_next;
 	                }
+	                fill_default_args (c2m_ctx, r, arg_list, &param);
 	                if (param != NULL) {
 	                  error(c2m_ctx, POS(r), "too few arguments in method call");
 	                }
@@ -15376,17 +16173,18 @@ if (base != NULL && base->code == N_ID) {
 	              } else if (obj_type->mode == TM_DICT) {
 	                /* Built-in dict methods (not properties — keys of the same
 	                   name stay readable via bare field access):
-	                     d.length() / d.count() → size
-	                     d.type()               → DictType tag
-	                     d.json()               → JSON String (serialize) */
+	                     d.Length() / d.Count() → size
+	                     d.Type()               → DictType tag
+	                     d.Json()               → JSON String */
 	                node_t method_id = NL_NEXT(obj);
 	                const char *mname = (method_id && method_id->code == N_ID)
 	                                      ? method_id->u.s.s : "?";
-	                if (strcmp(mname, "length") != 0 && strcmp(mname, "count") != 0
-	                    && strcmp(mname, "type") != 0
-	                    && strcmp(mname, "json") != 0) {
+	                int is_len = (strcmp(mname, "Length") == 0 || strcmp(mname, "Count") == 0);
+	                int is_type = (strcmp(mname, "Type") == 0);
+	                int is_json = (strcmp(mname, "Json") == 0);
+	                if (!is_len && !is_type && !is_json) {
 	                  error(c2m_ctx, POS(r),
-	                        "unknown dict method '%s' (only 'length' / 'count' / 'type' / 'json' are built in)",
+	                        "unknown dict method '%s' (only 'Length' / 'Count' / 'Type' / 'Json' are built in)",
 	                        mname);
 	                  break;
 	                }
@@ -15395,9 +16193,9 @@ if (base != NULL && base->code == N_ID) {
 	                        "dict method '%s' takes no arguments", mname);
 	                init_type(&res_type);
 	                res_type.mode = TM_BASIC;
-	                if (strcmp(mname, "type") == 0)
+	                if (is_type)
 	                  res_type.u.basic_type = TP_INT;  /* DictType tag */
-	                else if (strcmp(mname, "json") == 0) {
+	                else if (is_json) {
 	                  /* String result; TP_STRING size not in basic_type_size. */
 	                  res_type.u.basic_type = TP_STRING;
 	                  res_type.type_qual.const_p = 1;
@@ -15405,7 +16203,7 @@ if (base != NULL && base->code == N_ID) {
 	                  res_type.align = 8;
 	                } else
 	                  res_type.u.basic_type = get_uint_basic_type(sizeof(mir_size_t)); /* size_t */
-	                if (strcmp(mname, "json") != 0)
+	                if (!is_json)
 	                  set_type_layout(c2m_ctx, &res_type);
 	                ret_type = &res_type;
 	                method_call_p = TRUE;
@@ -15470,8 +16268,39 @@ if (base != NULL && base->code == N_ID) {
           assert(param->code == N_SPEC_DECL || param->code == N_TYPE);
           decl_spec = get_param_decl_spec(param);
           /* Implicitly erase a concrete C* argument into Any<I> when the
-             parameter is an erased handle. */
+             parameter is an erased handle.  Also convert class/class-ptr
+             arguments with ToString() when called by f"{obj:spec}" (c2m_str_format_s). */
           {
+            if (op1->code == N_ID && op1->u.s.s != NULL
+                && strcmp (op1->u.s.s, "c2m_str_format_s") == 0
+                && builtin_string_type_p (decl_spec->type)
+                && (class_has_tostring_p (c2m_ctx, e2->type, NULL)
+                    || nullable_formattable_p (c2m_ctx, e2->type))) {
+              pos_t ap = POS (arg);
+              node_t empty_s = new_pos_node (c2m_ctx, N_STR, ap);
+              struct expr *ese = create_expr (c2m_ctx, empty_s);
+              node_t cat;
+              struct expr *ce;
+              empty_s->u.s.s = "";
+              empty_s->u.s.len = 1;
+              ese->type->mode = TM_BASIC;
+              ese->type->u.basic_type = TP_STRING;
+              ese->type->raw_size = 8;
+              ese->type->align = 8;
+              ese->str_headed_p = TRUE;
+              cat = new_pos_node (c2m_ctx, N_CONCAT, ap);
+              DLIST_INSERT_BEFORE (node_t, arg_list->u.ops, arg, cat);
+              NL_REMOVE (arg_list->u.ops, arg);
+              op_append (c2m_ctx, cat, empty_s);
+              op_append (c2m_ctx, cat, arg);
+              ce = create_expr (c2m_ctx, cat);
+              ce->type->mode = TM_BASIC;
+              ce->type->u.basic_type = TP_STRING;
+              ce->type->raw_size = 8;
+              ce->type->align = 8;
+              arg = cat;
+              e2 = ce;
+            }
             node_t coerced = try_coerce_to_any(c2m_ctx, arg_list, arg, decl_spec->type);
             if (coerced != NULL) { arg = coerced; e2 = arg->attr; }
           }
@@ -15479,6 +16308,7 @@ if (base != NULL && base->code == N_ID) {
           param = NL_NEXT(param);
           arg = arg_next;
         }
+        fill_default_args (c2m_ctx, r, arg_list, &param);
         curr_call_arg_area_offset = saved_call_arg_area_offset_before_args;
         if (param != NULL) error(c2m_ctx, POS(r), "too few arguments");
         /* ---- printf-family format-string type checking ---- */
@@ -15613,6 +16443,14 @@ if (base != NULL && base->code == N_ID) {
     node_t attrs = SPEC_DECL_ATTRS (r);
     node_t asm_part = SPEC_DECL_ASM (r);
     node_t initializer = SPEC_DECL_INIT (r);
+    node_t param_default = NULL;
+    if (context != NULL && context->code == N_FUNC
+        && initializer != NULL && initializer->code != N_IGNORE) {
+      param_default = initializer;
+      NL_REMOVE (r->u.ops, initializer);
+      initializer = new_ignore (c2m_ctx);
+      op_append (c2m_ctx, r, initializer);
+    }
     node_t unshared_specs = UNSHARE (specs);
     struct decl_spec decl_spec = check_decl_spec (c2m_ctx, unshared_specs, r);
     int i;
@@ -15806,6 +16644,7 @@ if (base != NULL && base->code == N_ID) {
       create_decl (c2m_ctx, curr_scope, r, decl_spec, initializer,
                    context != NULL && context->code == N_FUNC);
       decl_t decl = r->attr;
+      if (param_default != NULL) decl->decl_spec.default_expr = param_default;
       // Refresh the (laid-out) class type for a by-value class variable, but
       // only when no pointer/array/function declarator was applied -- otherwise
       // this would discard the pointer from `ClassName *p` (needed by `new`).
@@ -16340,7 +17179,10 @@ if (base != NULL && base->code == N_ID) {
     struct type *type;
     node_t specs = NL_HEAD (r->u.ops);
     node_t abstract_declarator = NL_NEXT (specs);
+    node_t param_default = NL_NEXT (abstract_declarator);
+    if (param_default != NULL) NL_REMOVE (r->u.ops, param_default);
     struct decl_spec decl_spec = check_decl_spec (c2m_ctx, specs, r); /* only spec_qual_list here */
+    if (param_default != NULL) decl_spec.default_expr = param_default;
 
     type = check_declarator (c2m_ctx, abstract_declarator, FALSE);
     assert (NL_HEAD (abstract_declarator->u.ops)->code == N_IGNORE);

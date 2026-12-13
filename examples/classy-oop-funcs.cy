@@ -28,7 +28,7 @@ double power(double a, double b) { double r = 1; for (int i = 0; i < (int) b; i+
 double eval_rpn(Map<String, BinOp> *ops, String expr) {
     double stack[16];
     int sp = 0;
-    List<String> *toks = expr.split(" ");
+    List<String> *toks = expr.Split(" ");
     defer delete toks;
     for (String t in toks) {
         if (ops.ContainsKey(t)) {

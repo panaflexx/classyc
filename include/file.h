@@ -71,14 +71,14 @@ class File {
     /* Open a file.  mode follows fopen conventions: "r", "w", "a",
        "rb", "wb", "r+", …  Returns a heap-allocated File* that the
        caller should free with `delete` (or `defer delete`). */
-    static File* open(char *path, char *mode) {
+    static File* Open(char *path, char *mode) {
         FILE *fp = fopen(path, mode);
         return new File(fp, fp ? 0 : 1);
     }
 
     /* Read the entire file into a malloc'd C string.  The caller must
        free() the result.  Returns NULL on error. */
-    static char* read_text(char *path) {
+    static char* ReadText(char *path) {
         FILE *fp = fopen(path, "r");
         if (!fp) return 0;
         fseek(fp, 0, SEEK_END);
@@ -95,7 +95,7 @@ class File {
 
     /* Write a C string to a file (creates or overwrites).
        Returns 0 on success, -1 on error. */
-    static int write_text(char *path, char *data) {
+    static int WriteText(char *path, char *data) {
         FILE *fp = fopen(path, "w");
         if (!fp) return -1;
         int r = fputs(data, fp);
@@ -105,7 +105,7 @@ class File {
 
     /* Append a C string to a file (creates if not present).
        Returns 0 on success, -1 on error. */
-    static int append_text(char *path, char *data) {
+    static int AppendText(char *path, char *data) {
         FILE *fp = fopen(path, "a");
         if (!fp) return -1;
         int r = fputs(data, fp);
@@ -114,7 +114,7 @@ class File {
     }
 
     /* Return 1 if path names an existing, readable file; 0 otherwise. */
-    static int exists(char *path) {
+    static int Exists(char *path) {
         FILE *fp = fopen(path, "r");
         if (!fp) return 0;
         fclose(fp);
@@ -123,7 +123,7 @@ class File {
 
     /* Delete a file.  Returns 0 on success, non-zero on failure.
        (Delegates to the C standard-library remove() function.) */
-    static int remove_file(char *path) {
+    static int RemoveFile(char *path) {
         return remove(path);
     }
 
@@ -132,14 +132,14 @@ class File {
        ================================================================ */
 
     /* 1 when the file was opened successfully and is still open. */
-    int ok() {
+    int Ok() {
         return this->handle != 0 && this->error == 0;
     }
 
     /* 1 when positioned at (or past) end of file, or when not open.
        Uses position comparison in addition to feof() so that seeking to
        the end also reports eof (matching Python/C# behaviour). */
-    int eof() {
+    int Eof() {
         if (this->handle == 0) return 1;
         if (feof(this->handle)) return 1;
         /* feof() only fires after a failed read; check position too */
@@ -157,7 +157,7 @@ class File {
 
     /* Total size of the file in bytes, or -1 on error.
        Preserves the current read/write position. */
-    long size() {
+    long Size() {
         if (!this->handle) return -1;
         long saved = ftell(this->handle);
         fseek(this->handle, 0, SEEK_END);
@@ -167,14 +167,14 @@ class File {
     }
 
     /* Current byte offset, or -1 on error. */
-    long pos() {
+    long Pos() {
         if (!this->handle) return -1;
         return ftell(this->handle);
     }
 
     /* Seek to offset.  whence: 0 = start, 1 = current, 2 = end.
        Returns 0 on success, -1 on error. */
-    int seek(long offset, int whence) {
+    int Seek(long offset, int whence) {
         if (!this->handle) return -1;
         return fseek(this->handle, offset, whence);
     }
@@ -185,7 +185,7 @@ class File {
 
     /* Close the underlying stream immediately (the destructor will
        also close it, so this is optional). */
-    void close() {
+    void Close() {
         if (this->handle) {
             fclose(this->handle);
             this->handle = 0;
@@ -193,7 +193,7 @@ class File {
     }
 
     /* Flush any buffered output to the OS. */
-    void flush() {
+    void Flush() {
         if (this->handle) fflush(this->handle);
     }
 
@@ -204,7 +204,7 @@ class File {
     /* Read from the current position to EOF into a malloc'd C string.
        The caller must free() the result.  Returns NULL on error or when
        the handle is not open. */
-    char* read_all() {
+    char* ReadAll() {
         if (!this->handle) return 0;
         long start = ftell(this->handle);
         fseek(this->handle, 0, SEEK_END);
@@ -222,7 +222,7 @@ class File {
     /* Read the next line, stripping the trailing newline (CR+LF safe).
        Returns a malloc'd string that the caller must free().
        Returns NULL at EOF or on error. */
-    char* read_line() {
+    char* ReadLine() {
         if (!this->handle || feof(this->handle)) return 0;
         size_t cap = 256;
         size_t len = 0;
@@ -255,14 +255,14 @@ class File {
        ================================================================ */
 
     /* Write a string to the file.  Returns 0 on success, -1 on error. */
-    int write(char *data) {
+    int Write(char *data) {
         if (!this->handle || !data) return -1;
         return (fputs(data, this->handle) >= 0) ? 0 : -1;
     }
 
     /* Write a string followed by a newline.
        Returns 0 on success, -1 on error. */
-    int writeln(char *data) {
+    int WriteLn(char *data) {
         if (!this->handle || !data) return -1;
         if (fputs(data, this->handle) < 0) return -1;
         fputc('\n', this->handle);
@@ -279,7 +279,7 @@ class File {
        copy it if you need it to outlive the callback.  `line_number` is
        1-based.  Return 0 from cb to stop early, non-zero to continue.
        Lines are stripped of their trailing newline; CRLF is handled. */
-    void each_line(int (*cb)(char *, int, void *), void *ctx) {
+    void EachLine(int (*cb)(char *, int, void *), void *ctx) {
         if (!this->handle) return;
         fseek(this->handle, 0, SEEK_SET);
 
@@ -329,7 +329,7 @@ class File {
        for each one.  `chunk` is a temporary buffer owned by the method.
        Return 0 from cb to stop early, non-zero to continue.
        chunk_size must be > 0. */
-    void each_chunk(int (*cb)(char *, int, void *), void *ctx, int chunk_size) {
+    void EachChunk(int (*cb)(char *, int, void *), void *ctx, int chunk_size) {
         if (!this->handle || chunk_size <= 0) return;
         fseek(this->handle, 0, SEEK_SET);
 

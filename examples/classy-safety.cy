@@ -100,7 +100,7 @@ void test_arr_neg() {
 void test_slice_oob() {
     printf("[7] slice out-of-bounds (filter result)\n");
     int nums[] = {1, 2, 3, 4, 5};
-    auto evens = nums.filter((int x) => x % 2 == 0);  /* {2, 4} - 2 elements */
+    auto evens = nums.Filter((int x) => x % 2 == 0);  /* {2, 4} - 2 elements */
     int idx = 5;  /* OOB */
     try {
         int v = evens[idx];

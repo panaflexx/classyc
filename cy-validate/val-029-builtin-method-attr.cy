@@ -23,11 +23,11 @@ int main() {
     printf("=== val-029 builtin_method attribute ===\n\n");
 
     String s = "MiXeD";
-    check(s.upcase().equals("MIXED"),   "attr method upcase -> c2m_str_upper");
-    check(s.downcase().equals("mixed"), "attr method downcase -> c2m_str_lower");
+    check(s.upcase().Equals("MIXED"),   "attr method upcase -> c2m_str_upper");
+    check(s.downcase().Equals("mixed"), "attr method downcase -> c2m_str_lower");
     /* Stock methods still work (seeded + redeclared in string_builtins.h). */
-    check("  x  ".trim().equals("x"),   "stock trim still works");
-    check("abc".length() == 3,          "stock length still works");
+    check("  x  ".Trim().Equals("x"),   "stock trim still works");
+    check("abc".Length() == 3,          "stock length still works");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;

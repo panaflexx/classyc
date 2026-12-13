@@ -59,13 +59,13 @@ int main() {
         User *u0 = c.users->Get(0);
         User *u1 = c.users->Get(1);
         check(u0 != 0 && u1 != 0, "elements are non-NULL pointers");
-        check(u0->name.equals("alice") && u0->age == 30, "element 0 fields correct");
-        check(u1->name.equals("bob") && u1->age == 25, "element 1 fields correct");
+        check(u0->name.Equals("alice") && u0->age == 30, "element 0 fields correct");
+        check(u1->name.Equals("bob") && u1->age == 25, "element 1 fields correct");
         {
             int i = 0, name_ok = 1, age_sum = 0;
             for (auto u in c.users) {
-                if (i == 0 && !u->name.equals("alice")) name_ok = 0;
-                if (i == 1 && !u->name.equals("bob")) name_ok = 0;
+                if (i == 0 && !u->name.Equals("alice")) name_ok = 0;
+                if (i == 1 && !u->name.Equals("bob")) name_ok = 0;
                 age_sum += u->age;
                 i++;
             }
@@ -101,8 +101,8 @@ int main() {
         Company co = (Company) d;
         check(co.staff != 0 && co.staff->Count() == 1, "nested List<Employee*>* bound, Count() == 1");
         Employee *e0 = co.staff->Get(0);
-        check(e0 != 0 && e0->name.equals("cy"), "Employee element name correct");
-        check(e0->addr.city.equals("nyc") && e0->addr.zip == 10001,
+        check(e0 != 0 && e0->name.Equals("cy"), "Employee element name correct");
+        check(e0->addr.city.Equals("nyc") && e0->addr.zip == 10001,
               "Employee's by-value nested Address bound correctly through the pointer element");
         delete co.staff;
     }

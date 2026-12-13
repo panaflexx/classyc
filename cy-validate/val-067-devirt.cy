@@ -98,7 +98,7 @@ int main() {
     check(h.Score() == 40 && h.Weight() == 4, "Weight through Heading*");
 
     auto doc = new List<NodeP>();
-    doc.owns();
+    doc.Owns();
     doc.Add(h); doc.Add(p); doc.Add(q); doc.Add(c);
     String html = "";
     int total = 0;

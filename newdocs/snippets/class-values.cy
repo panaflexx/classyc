@@ -11,7 +11,7 @@ class Handle {                      /* has a destructor, so it is move-only */
 };
 
 Person make(int i) { Person p; p.Name = f"p{i}"; p.Age = i; return p; }   /* returning a local moves it */
-int name_len(Person p) { return p.Name.length(); }                       /* only reads: borrows, no copy */
+int name_len(Person p) { return p.Name.Length(); }                       /* only reads: borrows, no copy */
 void consume(Handle h) { printf("  consume %d\n", h.Fd); }               /* owns h, destroys it */
 
 int main() {

@@ -9,13 +9,13 @@ int work(int n) {
     defer printf("");
     for (int i = 0; i < 10; i++) {
         Rec t = r;
-        if (i == n % 10) { Rec u = t; return (int) u.A.length() + i; }
+        if (i == n % 10) { Rec u = t; return (int) u.A.Length() + i; }
         if (i == 7) break;
         Rec v = mk(i);
         if (i % 2) continue;
     }
     Rec w = move r;
-    return (int) w.B.length();
+    return (int) w.B.Length();
 }
 int main() {
     int s = 0;

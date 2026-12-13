@@ -42,15 +42,15 @@ void print_pokemon(dict d) {
 /* Fetch one Pokémon by name and print a one-line summary. */
 void show_pokemon(String name) {
     String url = POKE_API + name;
-    auto   resp = Http.get((char *)url);
+    auto   resp = Http.Get((char *)url);
     defer delete resp;
 
-    if (!resp->ok()) {
+    if (!resp->Ok()) {
         printf("  %-12s  -> HTTP %d %s\n", (char *)name, resp->status,
                resp->error != NULL ? (char *)resp->error : (char *)resp->statusText);
         return;
     }
-    print_pokemon(resp->asDict());
+    print_pokemon(resp->AsDict());
 }
 
 int main() {
@@ -70,23 +70,23 @@ int main() {
 		/* ── 1. One detailed fetch: inspect the response envelope ──────────── */
 		printf("-- 1. GET %sditto --\n", POKE_API);
 		{
-			auto resp = Http.get(POKE_API + "ditto");
+			auto resp = Http.Get(POKE_API + "ditto");
 			defer delete resp;
 
 			printf("  status      : %d %s\n", resp->status, (char *)resp->statusText);
-			printf("  ok()        : %d\n", resp->ok());
-			printf("  content-type: %s\n", (char *)resp->header("content-type"));
-			printf("  server      : %s\n", (char *)resp->header("server"));
-			printf("  body length : %d bytes\n", resp->length());
+			printf("  ok()        : %d\n", resp->Ok());
+			printf("  content-type: %s\n", (char *)resp->Header("content-type"));
+			printf("  server      : %s\n", (char *)resp->Header("server"));
+			printf("  body length : %d bytes\n", resp->Length());
 
 			/* response headers are a dict; their names come back as a List<String> */
-			auto names = resp->headerNames();
+			auto names = resp->HeaderNames();
 			defer delete names;
 			printf("  headers     : %d returned\n", names->Count());
 
-			if (resp->ok()) {
+			if (resp->Ok()) {
 				printf("  parsed JSON :\n  ");
-				print_pokemon(resp->asDict());
+				print_pokemon(resp->AsDict());
 			}
 		}
 
@@ -98,11 +98,11 @@ int main() {
 			headers->Add("Accept: application/json");
 			headers->Add("X-Powered-By: ClassyC");
 
-			auto resp = Http.get( POKE_API + "charizard", headers);
+			auto resp = Http.Get( POKE_API + "charizard", headers);
 			defer delete resp;
 
-			if (resp->ok()) {
-				dict d = resp->asDict();
+			if (resp->Ok()) {
+				dict d = resp->AsDict();
 				printf("  sent 2 custom headers; got #%d %s back\n",
 					   (int)d.id, (char *)d.name);
 			} else {
@@ -127,10 +127,10 @@ int main() {
 		/* ── 4. Graceful handling of a 404 ─────────────────────────────────── */
 		printf("\n-- 4. A request that 404s --\n");
 		{
-			auto resp = Http.get(POKE_API + "definitely-not-a-pokemon");
+			auto resp = Http.Get(POKE_API + "definitely-not-a-pokemon");
 			defer delete resp;
 			printf("  status %d %s -> ok()=%d\n",
-				   resp->status, (char *)resp->statusText, resp->ok());
+				   resp->status, (char *)resp->statusText, resp->Ok());
 		}
 
 		printf("\n%d Done.\n", i);

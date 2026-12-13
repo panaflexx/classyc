@@ -1,6 +1,5 @@
 /* Smaller extensions: auto, for-in, defer, ?. and ??, bool, enums by name, nameof/typeof. */
 #include <stdio.h>
-#include <stdbool.h>                 /* bool is built in; true / false come from here */
 
 enum Faction { nova, drift, ember };
 class Engine { int Power; int Boost() { return Power * 2; } };

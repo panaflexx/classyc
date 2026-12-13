@@ -104,7 +104,7 @@ int main() {
 
     /* heterogeneous List<Any<Shape>*> -- .owns() so ~List deletes each handle */
     List<Any<Shape>*>* shapes = new List<Any<Shape>*>();
-    shapes->owns();
+    shapes->Owns();
     defer delete shapes;
     shapes->Add(any<Shape>(new Circle(1.0)));
     shapes->Add(any<Shape>(new Square(2.0)));
@@ -114,7 +114,7 @@ int main() {
 
     /* heterogeneous Map<String, Any<Shape>*> -- ownsValues() so ~Map deletes each handle */
     Map<String, Any<Shape>*>* byName = new Map<String, Any<Shape>*>();
-    byName->ownsValues();
+    byName->OwnsValues();
     defer delete byName;
     byName["unit-circle"] = any<Shape>(new Circle(1.0));
     byName["2x2-square"]  = any<Shape>(new Square(2.0));

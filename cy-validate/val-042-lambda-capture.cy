@@ -84,7 +84,7 @@ int main() {
         logs.Add("error late");
         logs.Add("debug x");
         String prefix = "error";
-        auto bad = logs.Where((String s) => s.starts_with(prefix));
+        auto bad = logs.Where((String s) => s.StartsWith(prefix));
         check(bad.Count() == 2, "4a Where captures String prefix");
         check(strcmp(bad.Get(0), "error boom") == 0, "4b first match");
     }

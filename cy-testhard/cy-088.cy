@@ -3,6 +3,6 @@
 
 int main() {
     String s = "  Hello World  ";
-    printf("methods: '%s', '%s', %zu\n", s.trim(), s.upper(), s.length());
+    printf("methods: '%s', '%s', %zu\n", s.Trim(), s.Upper(), s.Length());
     return 0;
 }

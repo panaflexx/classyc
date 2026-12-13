@@ -1727,33 +1727,31 @@ static op_t modify_for_block_move (c2m_ctx_t c2m_ctx, op_t mem, op_t index) {
   return mem;
 }
 
+static void gen_memcpy_aligned (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t val,
+                                mir_size_t len, mir_size_t align);
 static void gen_memcpy (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t val,
                         mir_size_t len);
+static void gen_memset_aligned (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base,
+                                mir_size_t len, mir_size_t align);
 
-static void block_move (c2m_ctx_t c2m_ctx, op_t var, op_t val, mir_size_t size) {
-  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+static void block_move_aligned (c2m_ctx_t c2m_ctx, op_t var, op_t val, mir_size_t size,
+                                mir_size_t align) {
   MIR_context_t ctx = c2m_ctx->ctx;
-  MIR_label_t repeat_label;
-  op_t index;
 
   if (MIR_op_eq_p (ctx, var.mir_op, val.mir_op) || size == 0) return;
-  if (size > 5) {
-    var = mem_to_address (c2m_ctx, var, TRUE);
-    assert (var.mir_op.mode == MIR_OP_REG);
-    gen_memcpy (c2m_ctx, 0, var.mir_op.u.reg, val, size);
-  } else {
-    repeat_label = MIR_new_label (ctx);
-    index = get_new_temp (c2m_ctx, MIR_T_I64);
-    emit2 (c2m_ctx, MIR_MOV, index.mir_op, MIR_new_int_op (ctx, size));
-    val = modify_for_block_move (c2m_ctx, val, index);
-    var = modify_for_block_move (c2m_ctx, var, index);
-    emit_label_insn_opt (c2m_ctx, repeat_label);
-    emit3 (c2m_ctx, MIR_SUB, index.mir_op, index.mir_op, one_op.mir_op);
-    assert (var.mir_op.mode == MIR_OP_MEM && val.mir_op.mode == MIR_OP_MEM);
-    val.mir_op.u.mem.type = var.mir_op.u.mem.type = MIR_T_I8;
-    emit2 (c2m_ctx, MIR_MOV, var.mir_op, val.mir_op);
-    emit3 (c2m_ctx, MIR_BGT, MIR_new_label_op (ctx, repeat_label), index.mir_op, zero_op.mir_op);
-  }
+  var = mem_to_address (c2m_ctx, var, TRUE);
+  assert (var.mir_op.mode == MIR_OP_REG);
+  gen_memcpy_aligned (c2m_ctx, 0, var.mir_op.u.reg, val, size, align);
+}
+
+static void block_move (c2m_ctx_t c2m_ctx, op_t var, op_t val, mir_size_t size) {
+  block_move_aligned (c2m_ctx, var, val, size, 1);
+}
+
+static void block_move_type (c2m_ctx_t c2m_ctx, op_t var, op_t val, struct type *type) {
+  mir_size_t sz = type_size (c2m_ctx, type);
+  mir_size_t al = type->align >= 1 ? type->align : 1;
+  block_move_aligned (c2m_ctx, var, val, sz, al);
 }
 
 static const char *get_reg_var_name (c2m_ctx_t c2m_ctx, MIR_type_t promoted_type,
@@ -1891,7 +1889,7 @@ static void MIR_UNUSED simple_add_ret_ops (c2m_ctx_t c2m_ctx, struct type *ret_t
   } else {
     ret_addr_reg = MIR_reg (ctx, RET_ADDR_NAME, curr_func->u.func);
     var = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_I8, 0, ret_addr_reg, 0, 1));
-    block_move (c2m_ctx, var, val, type_size (c2m_ctx, ret_type));
+    block_move_type (c2m_ctx, var, val, ret_type);
   }
 }
 
@@ -2391,7 +2389,8 @@ static void move_item_forward (c2m_ctx_t c2m_ctx, MIR_item_t item) {
   DLIST_INSERT_BEFORE (MIR_item_t, curr_func->module->items, curr_func, item);
 }
 
-static void gen_memset (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, mir_size_t len) {
+static void gen_memset_aligned (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base,
+                                mir_size_t len, mir_size_t align) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   MIR_type_t ret_type;
@@ -2399,6 +2398,27 @@ static void gen_memset (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, mir_
   MIR_op_t treg_op, args[6];
   MIR_module_t module;
 
+  if (len == 0) return;
+  {
+    MIR_type_t chunk_t = MIR_T_UNDEF;
+    mir_size_t step = 0;
+    if (align >= 8 && len <= 64 && (len % 8) == 0 && (disp % 8) == 0) {
+      chunk_t = MIR_T_I64; step = 8;
+    } else if (align >= 4 && len <= 64 && (len % 4) == 0 && (disp % 4) == 0) {
+      chunk_t = MIR_T_I32; step = 4;
+    } else if (align >= 2 && len <= 16 && (len % 2) == 0 && (disp % 2) == 0) {
+      chunk_t = MIR_T_I16; step = 2;
+    } else if (len <= 8) {
+      chunk_t = MIR_T_I8; step = 1;
+    }
+    if (step > 0) {
+      for (mir_size_t off = 0; off < len; off += step)
+        emit2_noopt (c2m_ctx, MIR_MOV,
+                     MIR_new_mem_op (ctx, chunk_t, disp + (MIR_disp_t) off, base, 0, 1),
+                     zero_op.mir_op);
+      return;
+    }
+  }
   if (memset_item == NULL) {
     ret_type = get_int_mir_type (sizeof (mir_size_t));
     vars[0].name = "s";
@@ -2428,8 +2448,12 @@ static void gen_memset (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, mir_
   emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 6 /* args + proto + func + res */, args));
 }
 
-static void gen_memcpy (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t val,
-                        mir_size_t len) {
+static void gen_memset (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, mir_size_t len) {
+  gen_memset_aligned (c2m_ctx, disp, base, len, 1);
+}
+
+static void gen_memcpy_aligned (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t val,
+                                mir_size_t len, mir_size_t align) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   MIR_type_t ret_type;
@@ -2440,6 +2464,33 @@ static void gen_memcpy (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t
   if (val.mir_op.mode == MIR_OP_MEM && val.mir_op.u.mem.index == 0 && val.mir_op.u.mem.disp == disp
       && val.mir_op.u.mem.base == base)
     return;
+  if (len == 0) return;
+  if (val.mir_op.mode != MIR_OP_STR) {
+    MIR_type_t chunk_t = MIR_T_UNDEF, tmp_t = MIR_T_I32;
+    mir_size_t step = 0;
+    if (align >= 8 && len <= 64 && (len % 8) == 0 && (disp % 8) == 0) {
+      chunk_t = MIR_T_I64; tmp_t = MIR_T_I64; step = 8;
+    } else if (align >= 4 && len <= 64 && (len % 4) == 0 && (disp % 4) == 0) {
+      chunk_t = MIR_T_I32; tmp_t = MIR_T_I32; step = 4;
+    } else if (align >= 2 && len <= 16 && (len % 2) == 0 && (disp % 2) == 0) {
+      chunk_t = MIR_T_I16; tmp_t = MIR_T_I32; step = 2;
+    } else if (len <= 8) {
+      chunk_t = MIR_T_I8; tmp_t = MIR_T_I32; step = 1;
+    }
+    if (step > 0) {
+      op_t src_addr = mem_to_address (c2m_ctx, val, TRUE);
+      MIR_reg_t sreg = src_addr.mir_op.u.reg;
+      for (mir_size_t off = 0; off < len; off += step) {
+        op_t tmp = get_new_temp (c2m_ctx, tmp_t);
+        emit2_noopt (c2m_ctx, MIR_MOV, tmp.mir_op,
+                     MIR_new_mem_op (ctx, chunk_t, (MIR_disp_t) off, sreg, 0, 1));
+        emit2_noopt (c2m_ctx, MIR_MOV,
+                     MIR_new_mem_op (ctx, chunk_t, disp + (MIR_disp_t) off, base, 0, 1),
+                     tmp.mir_op);
+      }
+      return;
+    }
+  }
   if (memcpy_item == NULL) {
     ret_type = get_int_mir_type (sizeof (mir_size_t));
     vars[0].name = "dest";
@@ -2467,6 +2518,11 @@ static void gen_memcpy (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t
   args[4] = mem_to_address (c2m_ctx, val, FALSE).mir_op;
   args[5] = MIR_new_uint_op (ctx, len);
   emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 6 /* args + proto + func + res */, args));
+}
+
+static void gen_memcpy (c2m_ctx_t c2m_ctx, MIR_disp_t disp, MIR_reg_t base, op_t val,
+                        mir_size_t len) {
+  gen_memcpy_aligned (c2m_ctx, disp, base, val, len, 1);
 }
 
 /* Emit `memcmp(&a, &b, len)` for two aggregate (class/struct/union) operands and
@@ -4520,9 +4576,14 @@ static op_t gen_str_from_call (c2m_ctx_t c2m_ctx, MIR_item_t proto, MIR_item_t i
   return gen_rt_call (c2m_ctx, proto, item, 1, &val);
 }
 
+static op_t gen_class_tostring_operand (c2m_ctx_t c2m_ctx, node_t op, struct type *t);
+static op_t gen_nullable_tostring_operand (c2m_ctx_t c2m_ctx, node_t op, struct type *t);
+
 /* Generate a single operand of a String `+` concatenation as a char* (I64).
-   String-valued operands are produced directly; arithmetic (basic) operands are
-   auto-cast to their textual representation via the c2m_str_from_* runtime. */
+   String-valued operands are produced directly; class/class-pointer operands
+   with ToString() invoke it (returning "null" for a null pointer); nullable T?
+   operands format "null" or their inner value; arithmetic (basic) operands are
+   auto-cast via the c2m_str_from_* runtime. */
 static op_t gen_string_concat_operand (c2m_ctx_t c2m_ctx, node_t op) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   struct expr *e = op->attr;
@@ -4530,6 +4591,15 @@ static op_t gen_string_concat_operand (c2m_ctx_t c2m_ctx, node_t op) {
   op_t v;
 
   string_ensure_imports (c2m_ctx);
+  if (t != NULL && nullable_class_info (t, NULL)) {
+    return gen_nullable_tostring_operand (c2m_ctx, op, t);
+  }
+  if (t != NULL
+      && (t->mode == TM_CLASS
+          || (t->mode == TM_PTR && t->u.ptr_type != NULL && t->u.ptr_type->mode == TM_CLASS))
+      && class_has_tostring_p (c2m_ctx, t, NULL)) {
+    return gen_class_tostring_operand (c2m_ctx, op, t);
+  }
   if (str_concat_string_operand_p (t, op) || (t != NULL && t->mode == TM_PTR)
       || (t != NULL && t->mode == TM_ARR)) {
     /* Already a string/char* value.  val_gen yields the pointer value for a
@@ -5566,7 +5636,11 @@ static void gen_initializer (c2m_ctx_t c2m_ctx, size_t init_start, op_t var,
                        : init_el.init->code == N_STR16 ? init_el.init->u.s.len / 2
                        : init_el.init->code == N_STR32 ? init_el.init->u.s.len / 4
                                                        : type_size (c2m_ctx, init_el.el_type);
-        gen_memcpy (c2m_ctx, offset + rel_offset, base, val, s);
+        mir_size_t al = (init_el.init->code == N_STR || init_el.init->code == N_STR16
+                         || init_el.init->code == N_STR32)
+                          ? 1
+                          : (init_el.el_type->align >= 1 ? init_el.el_type->align : 1);
+        gen_memcpy_aligned (c2m_ctx, offset + rel_offset, base, val, s, al);
         rel_offset = init_el.offset + s;
       } else {
         MIR_op_t mem
@@ -6714,6 +6788,170 @@ static op_t gen_class_method_call (c2m_ctx_t c2m_ctx, node_t func_def, struct ty
   return gen_class_method_call_dest (c2m_ctx, func_def, this_type, this_op, args, n_args, NULL, 0);
 }
 
+/* Emit a call to `this_ptr->ToString()` (with virtual dispatch when VSLOT > 0
+   and not devirtualizable), returning a char* / String I64 register. */
+static op_t gen_class_tostring_call (c2m_ctx_t c2m_ctx, node_t cls_tag, struct type *cls_type,
+                                     node_t ts_def, int vslot, op_t this_ptr) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *ptr_type = create_ptr_type (c2m_ctx, cls_type);
+  if (vslot > 0) {
+    int k = vslot - 1;
+    node_t dv = vcall_devirt_target (c2m_ctx, cls_tag, k);
+    decl_t dvd = dv != NULL ? (decl_t) dv->attr : NULL;
+    long hdr_off, vt_off;
+    if (dvd != NULL && dvd->u.item != NULL) {
+      ts_def = dv;
+    } else if (vheader_offsets (c2m_ctx, cls_tag, "VTable", &hdr_off, &vt_off)) {
+      decl_t md = (decl_t) ts_def->attr;
+      struct func_type *ft = md->decl_spec.type->u.func_type;
+      MIR_item_t proto = gen_func_proto_item (c2m_ctx, ft);
+      op_t tp = get_new_temp (c2m_ctx, MIR_T_I64);
+      op_t vt = get_new_temp (c2m_ctx, MIR_T_I64);
+      op_t fn = get_new_temp (c2m_ctx, MIR_T_I64);
+      this_ptr = force_reg (c2m_ctx, this_ptr, MIR_T_I64);
+      emit2 (c2m_ctx, MIR_MOV, tp.mir_op,
+             MIR_new_mem_op (ctx, MIR_T_I64, hdr_off, this_ptr.mir_op.u.reg, 0, 1));
+      emit2 (c2m_ctx, MIR_MOV, vt.mir_op,
+             MIR_new_mem_op (ctx, MIR_T_I64, vt_off, tp.mir_op.u.reg, 0, 1));
+      emit2 (c2m_ctx, MIR_MOV, fn.mir_op,
+             MIR_new_mem_op (ctx, MIR_T_I64, 8 * k, vt.mir_op.u.reg, 0, 1));
+      return force_reg (c2m_ctx,
+                        gen_funcptr_call (c2m_ctx, proto, ft, fn.mir_op, &this_ptr, 1, NULL, FALSE),
+                        MIR_T_I64);
+    }
+  }
+  return force_reg (c2m_ctx,
+                    gen_class_method_call_flags (c2m_ctx, ts_def, ptr_type, this_ptr, NULL, 0,
+                                                 GEN_SAFE_SKIP_NULL),
+                    MIR_T_I64);
+}
+
+static MIR_op_t gen_null_str_literal (c2m_ctx_t c2m_ctx) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_module_t module = curr_func->module;
+  char buff[50];
+  MIR_item_t item;
+  _MIR_get_temp_item_name (ctx, module, buff, sizeof (buff));
+  item = MIR_new_string_data (ctx, buff, (MIR_str_t){5, "null"});
+  move_item_to_module_start (module, item);
+  return MIR_new_ref_op (ctx, item);
+}
+
+static op_t gen_class_tostring_operand (c2m_ctx_t c2m_ctx, node_t op, struct type *t) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *cls_type = (t->mode == TM_PTR) ? t->u.ptr_type : t;
+  node_t cls_tag = cls_type->u.tag_type;
+  int vslot = 0;
+  node_t ts_def = find_class_tostring_method (c2m_ctx, cls_tag, &vslot);
+  assert (ts_def != NULL);
+
+  if (t->mode == TM_CLASS) {
+    op_t obj = gen (c2m_ctx, op, NULL, NULL, FALSE, NULL, NULL);
+    op_t addr = mem_to_address (c2m_ctx, obj, TRUE);
+    return gen_class_tostring_call (c2m_ctx, cls_tag, cls_type, ts_def, 0, addr);
+  }
+  /* Pointer receiver: evaluate once; if NULL produce "null", else call ToString(). */
+  op_t ptr = force_reg (c2m_ctx, val_gen (c2m_ctx, op), MIR_T_I64);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_label_t null_lbl = MIR_new_label (ctx);
+  MIR_label_t end_lbl = MIR_new_label (ctx);
+  emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, null_lbl), ptr.mir_op);
+  op_t s = gen_class_tostring_call (c2m_ctx, cls_tag, cls_type, ts_def, vslot, ptr);
+  emit2_noopt (c2m_ctx, MIR_MOV, res.mir_op, s.mir_op);
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_lbl));
+  emit_label_insn_opt (c2m_ctx, null_lbl);
+  emit2_noopt (c2m_ctx, MIR_MOV, res.mir_op, gen_null_str_literal (c2m_ctx));
+  emit_label_insn_opt (c2m_ctx, end_lbl);
+  return res;
+}
+
+/* --- Nullable value type (T? / __Nullable_<key>) MIR codegen helpers --- */
+
+static void nullable_layout (struct type *t, mir_size_t *hv_off_out, mir_size_t *val_off_out,
+                             struct type **inner_out) {
+  node_t mlist = TAG_MEMBER_LIST (t->u.tag_type);
+  *hv_off_out = 0;
+  *val_off_out = 0;
+  if (inner_out != NULL) *inner_out = NULL;
+  for (node_t m = NL_HEAD (mlist->u.ops); m != NULL; m = NL_NEXT (m)) {
+    decl_t md;
+    node_t declr, mid;
+    if (m->code != N_MEMBER || (md = m->attr) == NULL) continue;
+    declr = NL_EL (m->u.ops, 1);
+    mid = declr != NULL && declr->code == N_DECL ? NL_HEAD (declr->u.ops) : NULL;
+    if (mid == NULL || mid->code != N_ID || mid->u.s.s == NULL) continue;
+    if (strcmp (mid->u.s.s, "HasValue") == 0) *hv_off_out = md->offset;
+    else if (strcmp (mid->u.s.s, "_value") == 0) {
+      *val_off_out = md->offset;
+      if (inner_out != NULL) *inner_out = md->decl_spec.type;
+    }
+  }
+}
+
+static op_t nullable_load_hv (c2m_ctx_t c2m_ctx, MIR_reg_t addr_reg, mir_size_t hv_off) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t hv = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit2_noopt (c2m_ctx, MIR_MOV, hv.mir_op,
+               MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, addr_reg, 0, 1));
+  return hv;
+}
+
+static op_t gen_nullable_tostring_operand (c2m_ctx_t c2m_ctx, node_t op, struct type *t) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  mir_size_t hv_off = 0, val_off = 0;
+  struct type *inner_t = NULL;
+  nullable_layout (t, &hv_off, &val_off, &inner_t);
+  op_t obj = gen (c2m_ctx, op, NULL, NULL, FALSE, NULL, NULL);
+  op_t addr = mem_to_address (c2m_ctx, obj, TRUE);
+  op_t hv = nullable_load_hv (c2m_ctx, addr.mir_op.u.reg, hv_off);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_label_t null_lbl = MIR_new_label (ctx);
+  MIR_label_t end_lbl = MIR_new_label (ctx);
+  emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, null_lbl), hv.mir_op);
+  op_t s = zero_op;
+  if (builtin_string_type_p (inner_t)) {
+    s = get_new_temp (c2m_ctx, MIR_T_I64);
+    emit2_noopt (c2m_ctx, MIR_MOV, s.mir_op,
+                 MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) val_off, addr.mir_op.u.reg, 0, 1));
+  } else if (class_has_tostring_p (c2m_ctx, inner_t, NULL)) {
+    op_t vaddr = get_new_temp (c2m_ctx, MIR_T_I64);
+    emit3 (c2m_ctx, MIR_ADD, vaddr.mir_op, addr.mir_op, MIR_new_int_op (ctx, (long) val_off));
+    node_t cls_tag = inner_t->u.tag_type;
+    node_t ts_def = find_class_tostring_method (c2m_ctx, cls_tag, NULL);
+    s = gen_class_tostring_call (c2m_ctx, cls_tag, inner_t, ts_def, 0, vaddr);
+  } else {
+    MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
+    MIR_type_t pt = promote_mir_int_type (mt);
+    op_t lv = get_new_temp (c2m_ctx, pt);
+    emit2_noopt (c2m_ctx, tp_mov (mt), lv.mir_op,
+                 MIR_new_mem_op (ctx, mt, (MIR_disp_t) val_off, addr.mir_op.u.reg, 0, 1));
+    if (floating_type_p (inner_t)) {
+      lv = promote (c2m_ctx, lv, MIR_T_D, FALSE);
+      s = gen_str_from_call (c2m_ctx, str_from_double_proto, str_from_double_item, lv.mir_op);
+    } else if (inner_t->mode == TM_BASIC && inner_t->u.basic_type == TP_BOOL) {
+      lv = promote (c2m_ctx, lv, MIR_T_I64, FALSE);
+      s = gen_str_from_call (c2m_ctx, str_from_i64_proto, str_from_bool_item, lv.mir_op);
+    } else if (char_type_p (inner_t)) {
+      lv = promote (c2m_ctx, lv, MIR_T_I64, FALSE);
+      s = gen_str_from_call (c2m_ctx, str_from_i64_proto, str_from_char_item, lv.mir_op);
+    } else if (integer_type_p (inner_t) && !signed_integer_type_p (inner_t)) {
+      lv = promote (c2m_ctx, lv, MIR_T_I64, FALSE);
+      s = gen_str_from_call (c2m_ctx, str_from_i64_proto, str_from_uint_item, lv.mir_op);
+    } else {
+      lv = promote (c2m_ctx, lv, MIR_T_I64, FALSE);
+      s = gen_str_from_call (c2m_ctx, str_from_i64_proto, str_from_int_item, lv.mir_op);
+    }
+  }
+  emit2_noopt (c2m_ctx, MIR_MOV, res.mir_op, s.mir_op);
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_lbl));
+  emit_label_insn_opt (c2m_ctx, null_lbl);
+  emit2_noopt (c2m_ctx, MIR_MOV, res.mir_op, gen_null_str_literal (c2m_ctx));
+  emit_label_insn_opt (c2m_ctx, end_lbl);
+  return res;
+}
+
 /* ---- Sequence lambda methods: MIR lowering ----
 
    filter:  cap = len(recv); out = alloca(HDR + cap*elsz); k = 0;
@@ -7064,6 +7302,978 @@ static void gen_class_temp_dtor (c2m_ctx_t c2m_ctx, struct type *class_type, op_
   VARR_TRUNC (MIR_op_t, call_ops, dops);
 }
 
+/* --- Built-in vec<T, N> MIR codegen helpers --- */
+
+static MIR_insn_code_t vec_lane_arith_code (MIR_type_t pt, node_code_t code) {
+  switch (code) {
+  case N_ADD:
+  case N_ADD_ASSIGN:
+    return (pt == MIR_T_F                       ? MIR_FADD
+            : pt == MIR_T_D                     ? MIR_DADD
+            : pt == MIR_T_LD                    ? MIR_LDADD
+            : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_ADD
+                                                : MIR_ADDS);
+  case N_SUB:
+  case N_SUB_ASSIGN:
+    return (pt == MIR_T_F                       ? MIR_FSUB
+            : pt == MIR_T_D                     ? MIR_DSUB
+            : pt == MIR_T_LD                    ? MIR_LDSUB
+            : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_SUB
+                                                : MIR_SUBS);
+  case N_MUL:
+  case N_MUL_ASSIGN:
+    return (pt == MIR_T_F                       ? MIR_FMUL
+            : pt == MIR_T_D                     ? MIR_DMUL
+            : pt == MIR_T_LD                    ? MIR_LDMUL
+            : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_MUL
+                                                : MIR_MULS);
+  case N_DIV:
+  case N_DIV_ASSIGN:
+    return (pt == MIR_T_F     ? MIR_FDIV
+            : pt == MIR_T_D   ? MIR_DDIV
+            : pt == MIR_T_LD  ? MIR_LDDIV
+            : pt == MIR_T_I64 ? MIR_DIV
+            : pt == MIR_T_U64 ? MIR_UDIV
+            : pt == MIR_T_I32 ? MIR_DIVS
+                              : MIR_UDIVS);
+  default: assert (FALSE); return MIR_INSN_BOUND;
+  }
+}
+
+static op_t vec_load_lane (c2m_ctx_t c2m_ctx, MIR_reg_t base_reg, MIR_type_t mt, MIR_type_t pt,
+                           int lane, mir_size_t el_sz) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t dst = get_new_temp (c2m_ctx, pt);
+  emit2 (c2m_ctx, tp_mov (mt), dst.mir_op,
+         MIR_new_mem_op (ctx, mt, (mir_llong) ((mir_size_t) lane * el_sz), base_reg, 0, 1));
+  return dst;
+}
+
+static void vec_store_lane (c2m_ctx_t c2m_ctx, MIR_reg_t base_reg, MIR_type_t mt, MIR_type_t pt,
+                            int lane, mir_size_t el_sz, op_t val) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  val = force_reg (c2m_ctx, val, pt);
+  emit2_noopt (c2m_ctx, tp_mov (mt),
+               MIR_new_mem_op (ctx, mt, (mir_llong) ((mir_size_t) lane * el_sz), base_reg, 0, 1),
+               val.mir_op);
+}
+
+static op_t vec_eval_scalar (c2m_ctx_t c2m_ctx, node_t sc_node, struct type *sc_type,
+                             MIR_type_t dst_mt, MIR_type_t dst_pt) {
+  MIR_type_t sc_mt = scalar_type_p (sc_type) ? get_mir_type (c2m_ctx, sc_type) : MIR_T_I64;
+  op_t sc = val_gen (c2m_ctx, sc_node);
+  sc = force_reg (c2m_ctx, sc, promote_mir_int_type (sc_mt));
+  sc = cast (c2m_ctx, sc, dst_mt, FALSE);
+  return force_reg (c2m_ctx, sc, dst_pt);
+}
+
+static void vec_div_guard (c2m_ctx_t c2m_ctx, struct type *el_type, mir_size_t el_sz,
+                           op_t dvd, op_t div, long line) {
+  if (!c2m_options->exceptions_p || !integer_type_p (el_type)) return;
+  op_t d64 = force_reg (c2m_ctx, cast (c2m_ctx, div, MIR_T_I64, FALSE), MIR_T_I64);
+  gen_div_zero_check (c2m_ctx, d64, line);
+  if (signed_integer_type_p (el_type) && el_sz >= 4) {
+    long long minv = el_sz >= 8 ? (-9223372036854775807LL - 1) : (long long) (-2147483647 - 1);
+    op_t a64 = force_reg (c2m_ctx, cast (c2m_ctx, dvd, MIR_T_I64, FALSE), MIR_T_I64);
+    gen_div_overflow_check (c2m_ctx, a64, d64, minv, line);
+  }
+}
+
+static op_t vec_dest_addr (c2m_ctx_t c2m_ctx, mir_size_t size, op_t *desirable_dest,
+                           int *use_dest_out) {
+  if (desirable_dest != NULL && desirable_dest->mir_op.mode == MIR_OP_MEM) {
+    *use_dest_out = TRUE;
+    return mem_to_address (c2m_ctx, *desirable_dest, TRUE);
+  }
+  *use_dest_out = FALSE;
+  op_t dst_addr = get_new_temp (c2m_ctx, MIR_T_I64);
+  gen_frame_temp (c2m_ctx, dst_addr, size);
+  return dst_addr;
+}
+
+static op_t vec_const_lane (c2m_ctx_t c2m_ctx, MIR_type_t pt, int val) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t r = get_new_temp (c2m_ctx, pt);
+  if (pt == MIR_T_F)
+    emit2 (c2m_ctx, MIR_FMOV, r.mir_op, MIR_new_float_op (ctx, (float) val));
+  else if (pt == MIR_T_D)
+    emit2 (c2m_ctx, MIR_DMOV, r.mir_op, MIR_new_double_op (ctx, (double) val));
+  else if (pt == MIR_T_LD)
+    emit2 (c2m_ctx, MIR_LDMOV, r.mir_op, MIR_new_ldouble_op (ctx, (long double) val));
+  else
+    emit2 (c2m_ctx, MIR_MOV, r.mir_op, MIR_new_int_op (ctx, val));
+  return r;
+}
+
+static op_t gen_vec_unary (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *res_t = ((struct expr *) r->attr)->type;
+  struct type *el_t = NULL;
+  int len = 0, use_dest = FALSE;
+  vec_class_info (res_t, &el_t, &len);
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  op_t src = gen (c2m_ctx, NL_HEAD (r->u.ops), NULL, NULL, FALSE, NULL, NULL);
+  op_t src_addr = mem_to_address (c2m_ctx, src, TRUE);
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, res_t), desirable_dest, &use_dest);
+  MIR_insn_code_t neg_ic = (pt == MIR_T_F     ? MIR_FNEG
+                            : pt == MIR_T_D   ? MIR_DNEG
+                            : pt == MIR_T_LD  ? MIR_LDNEG
+                            : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_NEG
+                                              : MIR_NEGS);
+  for (int i = 0; i < len; i++) {
+    op_t v = vec_load_lane (c2m_ctx, src_addr.mir_op.u.reg, mt, pt, i, el_sz);
+    if (r->code == N_SUB) {
+      op_t out = get_new_temp (c2m_ctx, pt);
+      emit2 (c2m_ctx, neg_ic, out.mir_op, v.mir_op);
+      v = out;
+    }
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, i, el_sz, v);
+  }
+  return use_dest ? *desirable_dest
+                  : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+}
+
+static op_t gen_vec_bin (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *res_t = ((struct expr *) r->attr)->type;
+  struct type *el_t = NULL;
+  int len = 0, use_dest = FALSE;
+  vec_class_info (res_t, &el_t, &len);
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  MIR_insn_code_t ic = vec_lane_arith_code (pt, r->code);
+  node_t ln = NL_HEAD (r->u.ops), rn = NL_EL (r->u.ops, 1);
+  struct type *lt = ((struct expr *) ln->attr)->type;
+  struct type *rt = ((struct expr *) rn->attr)->type;
+  int l_vec = vec_class_info (lt, NULL, NULL);
+  int r_vec = vec_class_info (rt, NULL, NULL);
+  op_t l_addr = zero_op, r_addr = zero_op, l_sc = zero_op, r_sc = zero_op;
+  if (l_vec) {
+    op_t lop = gen (c2m_ctx, ln, NULL, NULL, FALSE, NULL, NULL);
+    l_addr = mem_to_address (c2m_ctx, lop, TRUE);
+  } else {
+    l_sc = vec_eval_scalar (c2m_ctx, ln, lt, mt, pt);
+  }
+  if (r_vec) {
+    op_t rop = gen (c2m_ctx, rn, NULL, NULL, FALSE, NULL, NULL);
+    r_addr = mem_to_address (c2m_ctx, rop, TRUE);
+  } else {
+    r_sc = vec_eval_scalar (c2m_ctx, rn, rt, mt, pt);
+  }
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, res_t), desirable_dest, &use_dest);
+  for (int i = 0; i < len; i++) {
+    op_t lv = l_vec ? vec_load_lane (c2m_ctx, l_addr.mir_op.u.reg, mt, pt, i, el_sz) : l_sc;
+    op_t rv = r_vec ? vec_load_lane (c2m_ctx, r_addr.mir_op.u.reg, mt, pt, i, el_sz) : r_sc;
+    if (r->code == N_DIV) vec_div_guard (c2m_ctx, el_t, el_sz, lv, rv, (long) POS (r).lno);
+    op_t out = get_new_temp (c2m_ctx, pt);
+    emit3 (c2m_ctx, ic, out.mir_op, lv.mir_op, rv.mir_op);
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, i, el_sz, out);
+  }
+  return use_dest ? *desirable_dest
+                  : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+}
+
+static op_t gen_vec_compound (c2m_ctx_t c2m_ctx, node_t r) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  node_t ln = NL_HEAD (r->u.ops), rn = NL_EL (r->u.ops, 1);
+  struct type *lt = ((struct expr *) ln->attr)->type;
+  struct type *rt = ((struct expr *) rn->attr)->type;
+  struct type *el_t = NULL;
+  int len = 0;
+  vec_class_info (lt, &el_t, &len);
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  MIR_insn_code_t ic = vec_lane_arith_code (pt, r->code);
+  op_t lhs_op = gen (c2m_ctx, ln, NULL, NULL, FALSE, NULL, NULL);
+  op_t lhs_addr = mem_to_address (c2m_ctx, lhs_op, TRUE);
+  int r_vec = vec_class_info (rt, NULL, NULL);
+  op_t r_addr = zero_op, r_sc = zero_op;
+  if (r_vec) {
+    op_t rop = gen (c2m_ctx, rn, NULL, NULL, FALSE, NULL, NULL);
+    r_addr = mem_to_address (c2m_ctx, rop, TRUE);
+  } else {
+    r_sc = vec_eval_scalar (c2m_ctx, rn, rt, mt, pt);
+  }
+  for (int i = 0; i < len; i++) {
+    op_t lv = vec_load_lane (c2m_ctx, lhs_addr.mir_op.u.reg, mt, pt, i, el_sz);
+    op_t rv = r_vec ? vec_load_lane (c2m_ctx, r_addr.mir_op.u.reg, mt, pt, i, el_sz) : r_sc;
+    if (r->code == N_DIV_ASSIGN) vec_div_guard (c2m_ctx, el_t, el_sz, lv, rv, (long) POS (r).lno);
+    op_t out = get_new_temp (c2m_ctx, pt);
+    emit3 (c2m_ctx, ic, out.mir_op, lv.mir_op, rv.mir_op);
+    vec_store_lane (c2m_ctx, lhs_addr.mir_op.u.reg, mt, pt, i, el_sz, out);
+  }
+  return new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, lhs_addr.mir_op.u.reg, 0, 1));
+}
+
+static op_t gen_vec_eq (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label,
+                        MIR_label_t false_label) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  node_t ln = NL_HEAD (r->u.ops), rn = NL_EL (r->u.ops, 1);
+  struct type *lt = ((struct expr *) ln->attr)->type;
+  struct type *el_t = NULL;
+  int len = 0;
+  vec_class_info (lt, &el_t, &len);
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  MIR_insn_code_t bne_ic = (pt == MIR_T_F                       ? MIR_FBNE
+                            : pt == MIR_T_D                     ? MIR_DBNE
+                            : pt == MIR_T_LD                    ? MIR_LDBNE
+                            : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_BNE
+                                                                : MIR_BNES);
+  op_t a = gen (c2m_ctx, ln, NULL, NULL, FALSE, NULL, NULL);
+  op_t b = gen (c2m_ctx, rn, NULL, NULL, FALSE, NULL, NULL);
+  op_t a_addr = mem_to_address (c2m_ctx, a, TRUE);
+  op_t b_addr = mem_to_address (c2m_ctx, b, TRUE);
+  if (true_label != NULL) {
+    MIR_label_t diff_target = (r->code == N_EQ ? false_label : true_label);
+    MIR_label_t eq_target = (r->code == N_EQ ? true_label : false_label);
+    for (int i = 0; i < len; i++) {
+      op_t va = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, i, el_sz);
+      op_t vb = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, i, el_sz);
+      emit3 (c2m_ctx, bne_ic, MIR_new_label_op (ctx, diff_target), va.mir_op, vb.mir_op);
+    }
+    emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, eq_target));
+    return zero_op;
+  }
+  MIR_label_t diff_label = MIR_new_label (ctx);
+  MIR_label_t end_label = MIR_new_label (ctx);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  for (int i = 0; i < len; i++) {
+    op_t va = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, i, el_sz);
+    op_t vb = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, i, el_sz);
+    emit3 (c2m_ctx, bne_ic, MIR_new_label_op (ctx, diff_label), va.mir_op, vb.mir_op);
+  }
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, r->code == N_EQ ? 1 : 0));
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_label));
+  emit_label_insn_opt (c2m_ctx, diff_label);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, r->code == N_EQ ? 0 : 1));
+  emit_label_insn_opt (c2m_ctx, end_label);
+  return res;
+}
+
+static op_t gen_vec_cast (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *dst_t = ((struct expr *) r->attr)->type;
+  struct type *dst_el = NULL, *src_el = NULL;
+  int dst_len = 0, src_len = 0, use_dest = FALSE;
+  vec_class_info (dst_t, &dst_el, &dst_len);
+  MIR_type_t dst_mt = get_mir_type (c2m_ctx, dst_el);
+  MIR_type_t dst_pt = promote_mir_int_type (dst_mt);
+  mir_size_t dst_el_sz = type_size (c2m_ctx, dst_el);
+  node_t src_n = NL_EL (r->u.ops, 1);
+  struct type *src_t = ((struct expr *) src_n->attr)->type;
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, dst_t), desirable_dest, &use_dest);
+  if (vec_class_info (src_t, &src_el, &src_len)) {
+    MIR_type_t src_mt = get_mir_type (c2m_ctx, src_el);
+    MIR_type_t src_pt = promote_mir_int_type (src_mt);
+    mir_size_t src_el_sz = type_size (c2m_ctx, src_el);
+    op_t src_op = gen (c2m_ctx, src_n, NULL, NULL, FALSE, NULL, NULL);
+    op_t src_addr = mem_to_address (c2m_ctx, src_op, TRUE);
+    for (int i = 0; i < dst_len; i++) {
+      op_t sv = vec_load_lane (c2m_ctx, src_addr.mir_op.u.reg, src_mt, src_pt, i, src_el_sz);
+      op_t cv = cast (c2m_ctx, sv, dst_mt, FALSE);
+      vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, dst_mt, dst_pt, i, dst_el_sz, cv);
+    }
+  } else {
+    op_t cv = vec_eval_scalar (c2m_ctx, src_n, src_t, dst_mt, dst_pt);
+    for (int i = 0; i < dst_len; i++)
+      vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, dst_mt, dst_pt, i, dst_el_sz, cv);
+  }
+  return use_dest ? *desirable_dest
+                  : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+}
+
+static op_t gen_vec_swizzle (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct expr *e = (struct expr *) r->attr;
+  struct type *dst_t = e->type;
+  struct type *el_t = NULL;
+  int dst_len = 0, use_dest = FALSE;
+  vec_class_info (dst_t, &el_t, &dst_len);
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  node_t obj_node = NL_HEAD (r->u.ops);
+  op_t src_addr;
+  if (r->code == N_FIELD) {
+    op_t op1 = gen (c2m_ctx, obj_node, NULL, NULL, FALSE, NULL, NULL);
+    src_addr = mem_to_address (c2m_ctx, op1, TRUE);
+  } else {
+    op_t op1 = gen (c2m_ctx, obj_node, NULL, NULL, TRUE, NULL, NULL);
+    src_addr = force_reg (c2m_ctx, op1, MIR_T_I64);
+    int this_recv_p = (obj_node != NULL && obj_node->code == N_ID && obj_node->u.s.s != NULL
+                       && strcmp (obj_node->u.s.s, "this") == 0);
+    if (c2m_options->exceptions_p && e->own_deref_class != DEREF_GUARD_SAFE && !this_recv_p)
+      gen_null_check (c2m_ctx, src_addr, (long) POS (r).lno);
+    if (c2m_options->object_guards_p && e->own_deref_class == DEREF_GUARD_CHECK)
+      gen_obj_guard_check (c2m_ctx, src_addr, (long) POS (r).lno);
+  }
+  /* Buffer lanes in regs before storing so v = v.zyx into desirable_dest is alias-safe. */
+  op_t lanes[4];
+  int sw_len = (int) e->vec_swizzle_len;
+  for (int k = 0; k < sw_len; k++)
+    lanes[k] = vec_load_lane (c2m_ctx, src_addr.mir_op.u.reg, mt, pt, (int) e->vec_swizzle[k], el_sz);
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, dst_t), desirable_dest, &use_dest);
+  for (int k = 0; k < sw_len; k++)
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, k, el_sz, lanes[k]);
+  return use_dest ? *desirable_dest
+                  : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+}
+
+/* Inline VecNf(...) value construction (0-arg zero, 1-arg splat, N-arg lanes,
+   sub-vector ctors) straight into desirable_dest or a frame temp — no memset,
+   no ctor call, no memcpy. */
+static int try_gen_vec_ctor (c2m_ctx_t c2m_ctx, struct type *vtype, node_t args,
+                             op_t *desirable_dest, op_t *res_out) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *el_t = NULL;
+  int len = 0, use_dest = FALSE;
+  if (!vec_class_info (vtype, &el_t, &len) || len > 16) return FALSE;
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  int nargs = args != NULL ? (int) NL_LENGTH (args->u.ops) : 0;
+  op_t vals[16];
+  if (nargs == 0) {
+    op_t z = vec_const_lane (c2m_ctx, pt, 0);
+    for (int i = 0; i < len; i++) vals[i] = z;
+  } else if (nargs == 1) {
+    node_t a0 = NL_HEAD (args->u.ops);
+    struct type *a0_t = ((struct expr *) a0->attr)->type;
+    if (vec_class_info (a0_t, NULL, NULL)) return FALSE;
+    op_t sc = vec_eval_scalar (c2m_ctx, a0, a0_t, mt, pt);
+    for (int i = 0; i < len; i++) vals[i] = sc;
+  } else {
+    int k = 0;
+    for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a)) {
+      struct type *at = ((struct expr *) a->attr)->type;
+      struct type *sub_el = NULL;
+      int sub_len = 0;
+      if (vec_class_info (at, &sub_el, &sub_len)) {
+        if (k + sub_len > len) return FALSE;
+        MIR_type_t smt = get_mir_type (c2m_ctx, sub_el);
+        MIR_type_t spt = promote_mir_int_type (smt);
+        mir_size_t sel_sz = type_size (c2m_ctx, sub_el);
+        op_t sop = gen (c2m_ctx, a, NULL, NULL, FALSE, NULL, NULL);
+        op_t saddr = mem_to_address (c2m_ctx, sop, TRUE);
+        for (int j = 0; j < sub_len; j++) {
+          op_t sv = vec_load_lane (c2m_ctx, saddr.mir_op.u.reg, smt, spt, j, sel_sz);
+          if (smt != mt) sv = force_reg (c2m_ctx, cast (c2m_ctx, sv, mt, FALSE), pt);
+          vals[k++] = sv;
+        }
+      } else {
+        if (k >= len) return FALSE;
+        vals[k++] = vec_eval_scalar (c2m_ctx, a, at, mt, pt);
+      }
+    }
+    if (k != len) return FALSE;
+  }
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, vtype), desirable_dest, &use_dest);
+  for (int i = 0; i < len; i++)
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, i, el_sz, vals[i]);
+  *res_out = use_dest ? *desirable_dest
+                      : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+  return TRUE;
+}
+
+/* Open-code hot branchless vec<T, N> methods directly in MIR:
+   Zero, One, Count, Sum, LengthSq, SquaredNorm, Dot, Cross, Lerp. */
+static int try_gen_vec_method (c2m_ctx_t c2m_ctx, node_t r, node_t func, node_t args,
+                               op_t *desirable_dest, op_t *res_out) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  if (func->code != N_FIELD && func->code != N_DEREF_FIELD) return FALSE;
+  node_t mobj = NL_HEAD (func->u.ops);
+  node_t mid = mobj != NULL ? NL_NEXT (mobj) : NULL;
+  if (mobj == NULL || mid == NULL || mid->code != N_ID || mid->u.s.s == NULL) return FALSE;
+  struct expr *mobj_e = mobj->attr;
+  struct type *mobj_t = mobj_e != NULL ? mobj_e->type : NULL;
+  if (mobj_t == NULL) return FALSE;
+  const char *mname = mid->u.s.s;
+
+  /* Static Zero() / One() */
+  if (mobj->code == N_ID && mobj_e->def_node != NULL && mobj_e->def_node->code == N_CLASS) {
+    struct type *el_t = NULL;
+    int len = 0, use_dest = FALSE;
+    if (!vec_class_info (mobj_t, &el_t, &len)) return FALSE;
+    int is_zero = (strcmp (mname, "Zero") == 0);
+    int is_one = (strcmp (mname, "One") == 0);
+    if (!is_zero && !is_one) return FALSE;
+    if (args != NULL && NL_HEAD (args->u.ops) != NULL) return FALSE;
+    MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+    MIR_type_t pt = promote_mir_int_type (mt);
+    mir_size_t el_sz = type_size (c2m_ctx, el_t);
+    op_t c = vec_const_lane (c2m_ctx, pt, is_one ? 1 : 0);
+    op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, mobj_t), desirable_dest, &use_dest);
+    for (int i = 0; i < len; i++)
+      vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, i, el_sz, c);
+    *res_out = use_dest ? *desirable_dest
+                        : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    return TRUE;
+  }
+
+  /* Instance methods on vec<T, N> or vec<T, N> * */
+  struct type *vtype = (mobj_t->mode == TM_PTR) ? mobj_t->u.ptr_type : mobj_t;
+  struct type *el_t = NULL;
+  int len = 0;
+  if (!vec_class_info (vtype, &el_t, &len) || args == NULL) return FALSE;
+  int nargs = (int) NL_LENGTH (args->u.ops); /* includes prepended `this` */
+  if (nargs < 1) return FALSE;
+
+  int is_count = (strcmp (mname, "Count") == 0 && nargs == 1);
+  int is_sum = (strcmp (mname, "Sum") == 0 && nargs == 1);
+  int is_lensq = ((strcmp (mname, "LengthSq") == 0 || strcmp (mname, "SquaredNorm") == 0) && nargs == 1);
+  int is_dot = (strcmp (mname, "Dot") == 0 && nargs == 2);
+  int is_cross = (strcmp (mname, "Cross") == 0 && nargs == 2 && len == 3);
+  int is_lerp = (strcmp (mname, "Lerp") == 0 && nargs == 3);
+  if (!is_count && !is_sum && !is_lensq && !is_dot && !is_cross && !is_lerp) return FALSE;
+
+  MIR_type_t mt = get_mir_type (c2m_ctx, el_t);
+  MIR_type_t pt = promote_mir_int_type (mt);
+  mir_size_t el_sz = type_size (c2m_ctx, el_t);
+  MIR_insn_code_t add_ic = vec_lane_arith_code (pt, N_ADD);
+  MIR_insn_code_t sub_ic = vec_lane_arith_code (pt, N_SUB);
+  MIR_insn_code_t mul_ic = vec_lane_arith_code (pt, N_MUL);
+
+  node_t this_arg = NL_HEAD (args->u.ops);
+  op_t a_addr = force_reg (c2m_ctx, val_gen (c2m_ctx, this_arg), MIR_T_I64);
+  if (c2m_options->exceptions_p && this_arg->code != N_ADDR
+      && ((struct expr *) this_arg->attr)->own_deref_class != DEREF_GUARD_SAFE)
+    gen_null_check (c2m_ctx, a_addr, (long) POS (r).lno);
+
+  if (is_count) {
+    *res_out = new_op (NULL, MIR_new_int_op (ctx, len));
+    return TRUE;
+  }
+  if (is_sum) {
+    op_t acc = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, 0, el_sz);
+    for (int i = 1; i < len; i++) {
+      op_t v = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, i, el_sz);
+      op_t nxt = get_new_temp (c2m_ctx, pt);
+      emit3 (c2m_ctx, add_ic, nxt.mir_op, acc.mir_op, v.mir_op);
+      acc = nxt;
+    }
+    *res_out = acc;
+    return TRUE;
+  }
+  if (is_lensq) {
+    op_t acc = get_new_temp (c2m_ctx, pt);
+    op_t v0 = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, 0, el_sz);
+    emit3 (c2m_ctx, mul_ic, acc.mir_op, v0.mir_op, v0.mir_op);
+    for (int i = 1; i < len; i++) {
+      op_t vi = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, i, el_sz);
+      op_t sq = get_new_temp (c2m_ctx, pt);
+      op_t nxt = get_new_temp (c2m_ctx, pt);
+      emit3 (c2m_ctx, mul_ic, sq.mir_op, vi.mir_op, vi.mir_op);
+      emit3 (c2m_ctx, add_ic, nxt.mir_op, acc.mir_op, sq.mir_op);
+      acc = nxt;
+    }
+    *res_out = acc;
+    return TRUE;
+  }
+
+  /* 2-vector methods: Dot, Cross, Lerp */
+  node_t arg1 = NL_NEXT (this_arg);
+  op_t bop = gen (c2m_ctx, arg1, NULL, NULL, FALSE, NULL, NULL);
+  op_t b_addr = mem_to_address (c2m_ctx, bop, TRUE);
+
+  if (is_dot) {
+    op_t acc = get_new_temp (c2m_ctx, pt);
+    op_t a0 = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, 0, el_sz);
+    op_t b0 = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, 0, el_sz);
+    emit3 (c2m_ctx, mul_ic, acc.mir_op, a0.mir_op, b0.mir_op);
+    for (int i = 1; i < len; i++) {
+      op_t ai = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, i, el_sz);
+      op_t bi = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, i, el_sz);
+      op_t prod = get_new_temp (c2m_ctx, pt);
+      op_t nxt = get_new_temp (c2m_ctx, pt);
+      emit3 (c2m_ctx, mul_ic, prod.mir_op, ai.mir_op, bi.mir_op);
+      emit3 (c2m_ctx, add_ic, nxt.mir_op, acc.mir_op, prod.mir_op);
+      acc = nxt;
+    }
+    *res_out = acc;
+    return TRUE;
+  }
+  if (is_cross) {
+    op_t a0 = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, 0, el_sz);
+    op_t a1 = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, 1, el_sz);
+    op_t a2 = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, 2, el_sz);
+    op_t b0 = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, 0, el_sz);
+    op_t b1 = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, 1, el_sz);
+    op_t b2 = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, 2, el_sz);
+    op_t t1 = get_new_temp (c2m_ctx, pt), t2 = get_new_temp (c2m_ctx, pt);
+    op_t r0 = get_new_temp (c2m_ctx, pt), r1 = get_new_temp (c2m_ctx, pt), r2 = get_new_temp (c2m_ctx, pt);
+    emit3 (c2m_ctx, mul_ic, t1.mir_op, a1.mir_op, b2.mir_op);
+    emit3 (c2m_ctx, mul_ic, t2.mir_op, a2.mir_op, b1.mir_op);
+    emit3 (c2m_ctx, sub_ic, r0.mir_op, t1.mir_op, t2.mir_op);
+    emit3 (c2m_ctx, mul_ic, t1.mir_op, a2.mir_op, b0.mir_op);
+    emit3 (c2m_ctx, mul_ic, t2.mir_op, a0.mir_op, b2.mir_op);
+    emit3 (c2m_ctx, sub_ic, r1.mir_op, t1.mir_op, t2.mir_op);
+    emit3 (c2m_ctx, mul_ic, t1.mir_op, a0.mir_op, b1.mir_op);
+    emit3 (c2m_ctx, mul_ic, t2.mir_op, a1.mir_op, b0.mir_op);
+    emit3 (c2m_ctx, sub_ic, r2.mir_op, t1.mir_op, t2.mir_op);
+    int use_dest = FALSE;
+    op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, vtype), desirable_dest, &use_dest);
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, 0, el_sz, r0);
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, 1, el_sz, r1);
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, 2, el_sz, r2);
+    *res_out = use_dest ? *desirable_dest
+                        : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    return TRUE;
+  }
+  /* Lerp(b, t) */
+  node_t arg2 = NL_NEXT (arg1);
+  op_t t_sc = vec_eval_scalar (c2m_ctx, arg2, ((struct expr *) arg2->attr)->type, mt, pt);
+  int use_dest = FALSE;
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, vtype), desirable_dest, &use_dest);
+  for (int i = 0; i < len; i++) {
+    op_t ai = vec_load_lane (c2m_ctx, a_addr.mir_op.u.reg, mt, pt, i, el_sz);
+    op_t bi = vec_load_lane (c2m_ctx, b_addr.mir_op.u.reg, mt, pt, i, el_sz);
+    op_t diff = get_new_temp (c2m_ctx, pt);
+    op_t scaled = get_new_temp (c2m_ctx, pt);
+    op_t out = get_new_temp (c2m_ctx, pt);
+    emit3 (c2m_ctx, sub_ic, diff.mir_op, bi.mir_op, ai.mir_op);
+    emit3 (c2m_ctx, mul_ic, scaled.mir_op, diff.mir_op, t_sc.mir_op);
+    emit3 (c2m_ctx, add_ic, out.mir_op, ai.mir_op, scaled.mir_op);
+    vec_store_lane (c2m_ctx, dst_addr.mir_op.u.reg, mt, pt, i, el_sz, out);
+  }
+  *res_out = use_dest ? *desirable_dest
+                      : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+  return TRUE;
+}
+
+/* Inline __Nullable_<key>() / __Nullable_<key>(val) straight into desirable_dest
+   or a frame temp (no memset, no ctor call). */
+static int try_gen_nullable_ctor (c2m_ctx_t c2m_ctx, struct type *ntype, node_t args,
+                                  op_t *desirable_dest, op_t *res_out) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  mir_size_t hv_off = 0, val_off = 0;
+  struct type *inner_t = NULL;
+  int use_dest = FALSE;
+  if (!nullable_class_info (ntype, &inner_t) || inner_t == NULL) return FALSE;
+  int nargs = args != NULL ? (int) NL_LENGTH (args->u.ops) : 0;
+  if (nargs > 1) return FALSE;
+  nullable_layout (ntype, &hv_off, &val_off, &inner_t);
+  mir_size_t nsz = type_size (c2m_ctx, ntype);
+  if (nargs == 0) {
+    op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
+    gen_memset_aligned (c2m_ctx, 0, dst_addr.mir_op.u.reg, nsz,
+                        ntype->align >= 1 ? ntype->align : 1);
+    *res_out = use_dest ? *desirable_dest
+                        : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    return TRUE;
+  }
+  node_t a0 = NL_HEAD (args->u.ops);
+  struct type *a0_t = ((struct expr *) a0->attr)->type;
+  if (scalar_type_p (inner_t)) {
+    MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
+    MIR_type_t pt = promote_mir_int_type (mt);
+    op_t v = vec_eval_scalar (c2m_ctx, a0, a0_t, mt, pt);
+    op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
+    emit2_noopt (c2m_ctx, MIR_MOV,
+                 MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, dst_addr.mir_op.u.reg, 0, 1),
+                 one_op.mir_op);
+    emit2_noopt (c2m_ctx, tp_mov (mt),
+                 MIR_new_mem_op (ctx, mt, (MIR_disp_t) val_off, dst_addr.mir_op.u.reg, 0, 1),
+                 v.mir_op);
+    *res_out = use_dest ? *desirable_dest
+                        : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    return TRUE;
+  }
+  op_t src_op = gen (c2m_ctx, a0, NULL, NULL, FALSE, NULL, NULL);
+  op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
+  emit2_noopt (c2m_ctx, MIR_MOV,
+               MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, dst_addr.mir_op.u.reg, 0, 1),
+               one_op.mir_op);
+  gen_memcpy_aligned (c2m_ctx, (MIR_disp_t) val_off, dst_addr.mir_op.u.reg, src_op,
+                      type_size (c2m_ctx, inner_t), inner_t->align >= 1 ? inner_t->align : 1);
+  *res_out = use_dest ? *desirable_dest
+                      : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+  return TRUE;
+}
+
+static op_t gen_nullable_value (c2m_ctx_t c2m_ctx, node_t r) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct expr *e = (struct expr *) r->attr;
+  node_t obj_node = NL_HEAD (r->u.ops);
+  struct type *obj_t = ((struct expr *) obj_node->attr)->type;
+  struct type *ntype = (obj_t->mode == TM_PTR) ? obj_t->u.ptr_type : obj_t;
+  mir_size_t hv_off = 0, val_off = 0;
+  struct type *inner_t = NULL;
+  nullable_layout (ntype, &hv_off, &val_off, &inner_t);
+  op_t addr;
+  if (r->code == N_FIELD) {
+    op_t op1 = gen (c2m_ctx, obj_node, NULL, NULL, FALSE, NULL, NULL);
+    addr = mem_to_address (c2m_ctx, op1, TRUE);
+  } else {
+    op_t op1 = gen (c2m_ctx, obj_node, NULL, NULL, TRUE, NULL, NULL);
+    addr = force_reg (c2m_ctx, op1, MIR_T_I64);
+    if (c2m_options->exceptions_p && e->own_deref_class != DEREF_GUARD_SAFE)
+      gen_null_check (c2m_ctx, addr, (long) POS (r).lno);
+  }
+  op_t hv = nullable_load_hv (c2m_ctx, addr.mir_op.u.reg, hv_off);
+  if (c2m_options->exceptions_p)
+    gen_null_check (c2m_ctx, hv, (long) POS (r).lno);
+  MIR_type_t mt = scalar_type_p (inner_t) ? get_mir_type (c2m_ctx, inner_t) : MIR_T_UNDEF;
+  return new_op (NULL, MIR_new_mem_op (ctx, mt, (MIR_disp_t) val_off, addr.mir_op.u.reg, 0, 1));
+}
+
+static op_t gen_nullable_coalesce (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  node_t lhs = NL_HEAD (r->u.ops), rhs = NL_EL (r->u.ops, 1);
+  struct type *lhs_t = ((struct expr *) lhs->attr)->type;
+  struct type *res_t = ((struct expr *) r->attr)->type;
+  mir_size_t hv_off = 0, val_off = 0;
+  struct type *inner_t = NULL;
+  nullable_layout (lhs_t, &hv_off, &val_off, &inner_t);
+
+  op_t lop = gen (c2m_ctx, lhs, NULL, NULL, FALSE, NULL, NULL);
+  op_t laddr = mem_to_address (c2m_ctx, lop, TRUE);
+  op_t hv = nullable_load_hv (c2m_ctx, laddr.mir_op.u.reg, hv_off);
+  MIR_label_t use_rhs = MIR_new_label (ctx);
+  MIR_label_t end_lbl = MIR_new_label (ctx);
+
+  if (nullable_class_info (res_t, NULL)) {
+    int use_dest = FALSE;
+    op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, res_t), desirable_dest, &use_dest);
+    op_t dst_mem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    op_t lmem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, laddr.mir_op.u.reg, 0, 1));
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, use_rhs), hv.mir_op);
+    block_move_type (c2m_ctx, dst_mem, lmem, res_t);
+    emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_lbl));
+    emit_label_insn_opt (c2m_ctx, use_rhs);
+    op_t rop = gen (c2m_ctx, rhs, NULL, NULL, FALSE, &dst_mem, NULL);
+    block_move_type (c2m_ctx, dst_mem, rop, res_t);
+    emit_label_insn_opt (c2m_ctx, end_lbl);
+    return use_dest ? *desirable_dest : dst_mem;
+  }
+  if (scalar_type_p (res_t)) {
+    MIR_type_t mt = get_mir_type (c2m_ctx, res_t);
+    MIR_type_t pt = promote_mir_int_type (mt);
+    op_t res = get_new_temp (c2m_ctx, pt);
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, use_rhs), hv.mir_op);
+    emit2_noopt (c2m_ctx, tp_mov (mt), res.mir_op,
+                 MIR_new_mem_op (ctx, mt, (MIR_disp_t) val_off, laddr.mir_op.u.reg, 0, 1));
+    emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_lbl));
+    emit_label_insn_opt (c2m_ctx, use_rhs);
+    op_t rv = vec_eval_scalar (c2m_ctx, rhs, ((struct expr *) rhs->attr)->type, mt, pt);
+    emit2_noopt (c2m_ctx, tp_mov (mt), res.mir_op, rv.mir_op);
+    emit_label_insn_opt (c2m_ctx, end_lbl);
+    return res;
+  }
+  int use_dest = FALSE;
+  op_t dst_addr = vec_dest_addr (c2m_ctx, type_size (c2m_ctx, res_t), desirable_dest, &use_dest);
+  op_t dst_mem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+  op_t vmem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, (MIR_disp_t) val_off,
+                                            laddr.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, use_rhs), hv.mir_op);
+  block_move_type (c2m_ctx, dst_mem, vmem, res_t);
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_lbl));
+  emit_label_insn_opt (c2m_ctx, use_rhs);
+  op_t rop = gen (c2m_ctx, rhs, NULL, NULL, FALSE, &dst_mem, NULL);
+  block_move_type (c2m_ctx, dst_mem, rop, res_t);
+  emit_label_insn_opt (c2m_ctx, end_lbl);
+  return use_dest ? *desirable_dest : dst_mem;
+}
+
+/* Jump to NE_LABEL if inner value at A_ADDR+A_OFF != B (at B_ADDR+B_OFF if
+   B_IS_MEM, else scalar reg B_SC). */
+static void gen_nullable_inner_cmp_ne (c2m_ctx_t c2m_ctx, struct type *inner_t,
+                                       MIR_reg_t a_addr, mir_size_t a_off,
+                                       MIR_reg_t b_addr, mir_size_t b_off,
+                                       op_t b_sc, int b_is_mem, MIR_label_t ne_label) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  if (builtin_string_type_p (inner_t)) {
+    MIR_op_t cargs[2];
+    op_t sa = get_new_temp (c2m_ctx, MIR_T_I64);
+    emit2_noopt (c2m_ctx, MIR_MOV, sa.mir_op,
+                 MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) a_off, a_addr, 0, 1));
+    op_t sb;
+    if (b_is_mem) {
+      sb = get_new_temp (c2m_ctx, MIR_T_I64);
+      emit2_noopt (c2m_ctx, MIR_MOV, sb.mir_op,
+                   MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) b_off, b_addr, 0, 1));
+    } else {
+      sb = force_reg (c2m_ctx, b_sc, MIR_T_I64);
+    }
+    cargs[0] = sa.mir_op;
+    cargs[1] = sb.mir_op;
+    string_ensure_imports (c2m_ctx);
+    op_t eq = gen_rt_call (c2m_ctx, str_equals_proto, str_equals_item, 2, cargs);
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, ne_label), eq.mir_op);
+    return;
+  }
+  if (vec_class_info (inner_t, NULL, NULL)) {
+    struct type *vel = NULL;
+    int vlen = 0;
+    vec_class_info (inner_t, &vel, &vlen);
+    MIR_type_t mt = get_mir_type (c2m_ctx, vel);
+    MIR_type_t pt = promote_mir_int_type (mt);
+    mir_size_t el_sz = type_size (c2m_ctx, vel);
+    MIR_insn_code_t bne_ic = (pt == MIR_T_F                       ? MIR_FBNE
+                              : pt == MIR_T_D                     ? MIR_DBNE
+                              : pt == MIR_T_LD                    ? MIR_LDBNE
+                              : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_BNE
+                                                                  : MIR_BNES);
+    op_t va_base = get_new_temp (c2m_ctx, MIR_T_I64);
+    op_t vb_base = get_new_temp (c2m_ctx, MIR_T_I64);
+    emit3 (c2m_ctx, MIR_ADD, va_base.mir_op, MIR_new_reg_op (ctx, a_addr), MIR_new_int_op (ctx, (long) a_off));
+    emit3 (c2m_ctx, MIR_ADD, vb_base.mir_op, MIR_new_reg_op (ctx, b_addr), MIR_new_int_op (ctx, (long) b_off));
+    for (int i = 0; i < vlen; i++) {
+      op_t va = vec_load_lane (c2m_ctx, va_base.mir_op.u.reg, mt, pt, i, el_sz);
+      op_t vb = vec_load_lane (c2m_ctx, vb_base.mir_op.u.reg, mt, pt, i, el_sz);
+      emit3 (c2m_ctx, bne_ic, MIR_new_label_op (ctx, ne_label), va.mir_op, vb.mir_op);
+    }
+    return;
+  }
+  if (scalar_type_p (inner_t)) {
+    MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
+    MIR_type_t pt = promote_mir_int_type (mt);
+    MIR_insn_code_t bne_ic = (pt == MIR_T_F                       ? MIR_FBNE
+                              : pt == MIR_T_D                     ? MIR_DBNE
+                              : pt == MIR_T_LD                    ? MIR_LDBNE
+                              : pt == MIR_T_I64 || pt == MIR_T_U64 ? MIR_BNE
+                                                                  : MIR_BNES);
+    op_t va = get_new_temp (c2m_ctx, pt);
+    emit2_noopt (c2m_ctx, tp_mov (mt), va.mir_op,
+                 MIR_new_mem_op (ctx, mt, (MIR_disp_t) a_off, a_addr, 0, 1));
+    op_t vb;
+    if (b_is_mem) {
+      vb = get_new_temp (c2m_ctx, pt);
+      emit2_noopt (c2m_ctx, tp_mov (mt), vb.mir_op,
+                   MIR_new_mem_op (ctx, mt, (MIR_disp_t) b_off, b_addr, 0, 1));
+    } else {
+      vb = b_sc;
+    }
+    emit3 (c2m_ctx, bne_ic, MIR_new_label_op (ctx, ne_label), va.mir_op, vb.mir_op);
+    return;
+  }
+  op_t am = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, (MIR_disp_t) a_off, a_addr, 0, 1));
+  op_t bm = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, (MIR_disp_t) b_off, b_addr, 0, 1));
+  op_t cmp = gen_memcmp (c2m_ctx, am, bm, type_size (c2m_ctx, inner_t));
+  emit3 (c2m_ctx, MIR_BNES, MIR_new_label_op (ctx, ne_label), cmp.mir_op, MIR_new_int_op (ctx, 0));
+}
+
+static op_t gen_nullable_eq (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label,
+                             MIR_label_t false_label) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  node_t ln = NL_HEAD (r->u.ops), rn = NL_EL (r->u.ops, 1);
+  struct type *lt = ((struct expr *) ln->attr)->type;
+  struct type *rt = ((struct expr *) rn->attr)->type;
+  int n1 = nullable_class_info (lt, NULL);
+  int n2 = nullable_class_info (rt, NULL);
+  int is_eq = (r->code == N_EQ);
+
+  MIR_label_t eq_lbl = true_label != NULL ? (is_eq ? true_label : false_label) : MIR_new_label (ctx);
+  MIR_label_t ne_lbl = true_label != NULL ? (is_eq ? false_label : true_label) : MIR_new_label (ctx);
+  MIR_label_t end_lbl = true_label != NULL ? NULL : MIR_new_label (ctx);
+
+  if (n1 && n2) {
+    mir_size_t hv_off = 0, val_off = 0;
+    struct type *inner_t = NULL;
+    nullable_layout (lt, &hv_off, &val_off, &inner_t);
+    op_t a = gen (c2m_ctx, ln, NULL, NULL, FALSE, NULL, NULL);
+    op_t b = gen (c2m_ctx, rn, NULL, NULL, FALSE, NULL, NULL);
+    op_t aa = mem_to_address (c2m_ctx, a, TRUE);
+    op_t ba = mem_to_address (c2m_ctx, b, TRUE);
+    op_t hva = nullable_load_hv (c2m_ctx, aa.mir_op.u.reg, hv_off);
+    op_t hvb = nullable_load_hv (c2m_ctx, ba.mir_op.u.reg, hv_off);
+    emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ne_lbl), hva.mir_op, hvb.mir_op);
+    emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, eq_lbl), hva.mir_op); /* both null */
+    gen_nullable_inner_cmp_ne (c2m_ctx, inner_t, aa.mir_op.u.reg, val_off,
+                               ba.mir_op.u.reg, val_off, zero_op, TRUE, ne_lbl);
+    emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, eq_lbl));
+  } else {
+    node_t nnode = n1 ? ln : rn, onode = n1 ? rn : ln;
+    struct type *nt = n1 ? lt : rt, *ot = n1 ? rt : lt;
+    mir_size_t hv_off = 0, val_off = 0;
+    struct type *inner_t = NULL;
+    nullable_layout (nt, &hv_off, &val_off, &inner_t);
+    op_t nop = gen (c2m_ctx, nnode, NULL, NULL, FALSE, NULL, NULL);
+    op_t naddr = mem_to_address (c2m_ctx, nop, TRUE);
+    op_t hv = nullable_load_hv (c2m_ctx, naddr.mir_op.u.reg, hv_off);
+    if (nullable_null_node_p (onode)) {
+      emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, ne_lbl), hv.mir_op);
+      emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, eq_lbl));
+    } else if (scalar_type_p (inner_t)) {
+      MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
+      MIR_type_t pt = promote_mir_int_type (mt);
+      op_t bsc = vec_eval_scalar (c2m_ctx, onode, ot, mt, pt);
+      emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, ne_lbl), hv.mir_op);
+      gen_nullable_inner_cmp_ne (c2m_ctx, inner_t, naddr.mir_op.u.reg, val_off,
+                                 0, 0, bsc, FALSE, ne_lbl);
+      emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, eq_lbl));
+    } else {
+      op_t oop = gen (c2m_ctx, onode, NULL, NULL, FALSE, NULL, NULL);
+      op_t oaddr = mem_to_address (c2m_ctx, oop, TRUE);
+      emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, ne_lbl), hv.mir_op);
+      gen_nullable_inner_cmp_ne (c2m_ctx, inner_t, naddr.mir_op.u.reg, val_off,
+                                 oaddr.mir_op.u.reg, 0, zero_op, TRUE, ne_lbl);
+      emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, eq_lbl));
+    }
+  }
+  if (true_label != NULL) return zero_op;
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit_label_insn_opt (c2m_ctx, eq_lbl);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, is_eq ? 1 : 0));
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, end_lbl));
+  emit_label_insn_opt (c2m_ctx, ne_lbl);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, is_eq ? 0 : 1));
+  emit_label_insn_opt (c2m_ctx, end_lbl);
+  return res;
+}
+
+static op_t gen_nullable_cast (c2m_ctx_t c2m_ctx, node_t r, op_t *desirable_dest) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *dst_t = ((struct expr *) r->attr)->type;
+  node_t src_n = NL_EL (r->u.ops, 1);
+  struct type *src_t = ((struct expr *) src_n->attr)->type;
+
+  if (nullable_class_info (dst_t, NULL)) {
+    mir_size_t hv_off = 0, val_off = 0;
+    struct type *inner_t = NULL;
+    int use_dest = FALSE;
+    nullable_layout (dst_t, &hv_off, &val_off, &inner_t);
+    mir_size_t nsz = type_size (c2m_ctx, dst_t);
+    if (type_eq_p (src_t, dst_t))
+      return gen (c2m_ctx, src_n, NULL, NULL, FALSE, desirable_dest, NULL);
+    if (nullable_null_node_p (src_n)) {
+      op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
+      gen_memset_aligned (c2m_ctx, 0, dst_addr.mir_op.u.reg, nsz,
+                          dst_t->align >= 1 ? dst_t->align : 1);
+      return use_dest ? *desirable_dest
+                      : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    }
+    if (scalar_type_p (inner_t)) {
+      MIR_type_t mt = get_mir_type (c2m_ctx, inner_t);
+      MIR_type_t pt = promote_mir_int_type (mt);
+      op_t v = vec_eval_scalar (c2m_ctx, src_n, src_t, mt, pt);
+      op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
+      emit2_noopt (c2m_ctx, MIR_MOV,
+                   MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, dst_addr.mir_op.u.reg, 0, 1),
+                   one_op.mir_op);
+      emit2_noopt (c2m_ctx, tp_mov (mt),
+                   MIR_new_mem_op (ctx, mt, (MIR_disp_t) val_off, dst_addr.mir_op.u.reg, 0, 1),
+                   v.mir_op);
+      return use_dest ? *desirable_dest
+                      : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+    }
+    op_t sop = gen (c2m_ctx, src_n, NULL, NULL, FALSE, NULL, NULL);
+    op_t dst_addr = vec_dest_addr (c2m_ctx, nsz, desirable_dest, &use_dest);
+    emit2_noopt (c2m_ctx, MIR_MOV,
+                 MIR_new_mem_op (ctx, MIR_T_U8, (MIR_disp_t) hv_off, dst_addr.mir_op.u.reg, 0, 1),
+                 one_op.mir_op);
+    gen_memcpy_aligned (c2m_ctx, (MIR_disp_t) val_off, dst_addr.mir_op.u.reg, sop,
+                        type_size (c2m_ctx, inner_t), inner_t->align >= 1 ? inner_t->align : 1);
+    return use_dest ? *desirable_dest
+                    : new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+  }
+  /* Unwrap cast: (T) opt -> check HasValue (throw NullException if null), then convert _value. */
+  mir_size_t hv_off = 0, val_off = 0;
+  struct type *inner_t = NULL;
+  nullable_layout (src_t, &hv_off, &val_off, &inner_t);
+  op_t sop = gen (c2m_ctx, src_n, NULL, NULL, FALSE, NULL, NULL);
+  op_t saddr = mem_to_address (c2m_ctx, sop, TRUE);
+  op_t hv = nullable_load_hv (c2m_ctx, saddr.mir_op.u.reg, hv_off);
+  if (c2m_options->exceptions_p)
+    gen_null_check (c2m_ctx, hv, (long) POS (r).lno);
+  if (scalar_type_p (dst_t)) {
+    MIR_type_t smt = get_mir_type (c2m_ctx, inner_t);
+    MIR_type_t spt = promote_mir_int_type (smt);
+    MIR_type_t dmt = get_mir_type (c2m_ctx, dst_t);
+    op_t lv = get_new_temp (c2m_ctx, spt);
+    emit2_noopt (c2m_ctx, tp_mov (smt), lv.mir_op,
+                 MIR_new_mem_op (ctx, smt, (MIR_disp_t) val_off, saddr.mir_op.u.reg, 0, 1));
+    return cast (c2m_ctx, lv, dmt, FALSE);
+  }
+  return new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, (MIR_disp_t) val_off,
+                                       saddr.mir_op.u.reg, 0, 1));
+}
+
+/* Emit post-construction object-initializer stores / property setter calls
+   for `{ [.]Name = expr, ... }` on both `new T(...) { ... }` and value
+   `T(...) { ... }`.  Each N_FIELD_ID entry has el->attr == setter N_FUNC_DEF
+   for a property, or NULL for a data member (own or inherited). */
+static void gen_object_init_list (c2m_ctx_t c2m_ctx, struct type *class_type,
+                                  op_t obj_ptr, node_t init_list) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t base = force_reg (c2m_ctx, obj_ptr, MIR_T_I64);
+  struct type *ptr_type = NULL;
+
+  if (init_list == NULL || init_list->code != N_LIST) return;
+  for (node_t el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el)) {
+    node_t fname = (el->code == N_FIELD_ID) ? NL_HEAD (el->u.ops) : NULL;
+    node_t fval = (fname != NULL) ? NL_NEXT (fname) : NULL;
+    if (fname == NULL || fval == NULL) continue;
+    if (el->attr != NULL && ((node_t) el->attr)->code == N_FUNC_DEF) {
+      node_t setter = (node_t) el->attr;
+      struct expr *fe = fval->attr;
+      int agg_p = (fe != NULL && fe->type != NULL
+                   && (fe->type->mode == TM_STRUCT || fe->type->mode == TM_UNION
+                       || fe->type->mode == TM_CLASS));
+      op_t v = gen (c2m_ctx, fval, NULL, NULL, !agg_p, NULL, NULL);
+      if (ptr_type == NULL) {
+        ptr_type = create_type (c2m_ctx, NULL);
+        ptr_type->mode = TM_PTR;
+        ptr_type->u.ptr_type = class_type;
+        set_type_layout (c2m_ctx, ptr_type);
+      }
+      gen_class_method_call (c2m_ctx, setter, ptr_type, base, &v, 1);
+      continue;
+    }
+    node_t mem = find_class_field_member (c2m_ctx, class_type->u.tag_type, fname->u.s.s);
+    decl_t md = (mem != NULL) ? (decl_t) mem->attr : NULL;
+    struct type *mtype;
+    mir_size_t moff;
+    if (md == NULL) continue;
+    mtype = md->decl_spec.type;
+    moff = md->offset;
+    if (mtype->mode == TM_STRUCT || mtype->mode == TM_CLASS || mtype->mode == TM_UNION) {
+      op_t src = gen (c2m_ctx, fval, NULL, NULL, FALSE, NULL, NULL);
+      MIR_op_t dst_mem = MIR_new_mem_op (ctx, MIR_T_UNDEF, (MIR_disp_t) moff,
+                                         base.mir_op.u.reg, 0, 1);
+      block_move_type (c2m_ctx, new_op (NULL, dst_mem), src, mtype);
+    } else if (builtin_string_type_p (mtype)) {
+      /* Own a private copy and release any previous value set by the ctor. */
+      op_t v = val_gen (c2m_ctx, fval);
+      MIR_op_t own_arg, drop_arg;
+      op_t owned, oldv;
+      MIR_type_t mt = get_mir_type (c2m_ctx, mtype);
+      MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
+      MIR_op_t dst_mem = MIR_new_alias_mem_op (ctx, mt, (MIR_disp_t) moff, base.mir_op.u.reg,
+                                               0, 1, alias, 0);
+      string_ensure_imports (c2m_ctx);
+      own_arg = force_reg (c2m_ctx, v, MIR_T_I64).mir_op;
+      owned = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
+      owned = force_reg (c2m_ctx, owned, MIR_T_I64);
+      oldv = get_new_temp (c2m_ctx, MIR_T_I64);
+      emit2 (c2m_ctx, MIR_MOV, oldv.mir_op, dst_mem);
+      drop_arg = oldv.mir_op;
+      gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &drop_arg);
+      emit2 (c2m_ctx, tp_mov (mt), dst_mem, owned.mir_op);
+    } else {
+      op_t v = val_gen (c2m_ctx, fval);
+      MIR_type_t mt = get_mir_type (c2m_ctx, mtype);
+      MIR_op_t dst_mem = MIR_new_alias_mem_op (ctx, mt, (MIR_disp_t) moff, base.mir_op.u.reg,
+                                               0, 1, get_type_alias (c2m_ctx, mtype), 0);
+      v = cast (c2m_ctx, v, mt, FALSE);
+      emit_scalar_assign (c2m_ctx, new_op (md, dst_mem), &v, mt, FALSE);
+    }
+  }
+}
+
 static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_t false_label,
                  int val_p, op_t *desirable_dest, int *expect_res) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
@@ -7240,6 +8450,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   case N_ADD:
   case N_SUB:
     if (NL_NEXT (NL_HEAD (r->u.ops)) == NULL) { /* unary */
+      if (vec_class_info (((struct expr *) r->attr)->type, NULL, NULL)) {
+        res = gen_vec_unary (c2m_ctx, r, desirable_dest);
+        break;
+      }
       MIR_insn_code_t ic = get_mir_insn_code (c2m_ctx, r);
 
       gen_unary_op (c2m_ctx, r, &op1, &res);
@@ -7268,6 +8482,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   case N_MUL:
   case N_DIV:
   case N_MOD:
+    if ((r->code == N_ADD || r->code == N_SUB || r->code == N_MUL || r->code == N_DIV)
+        && vec_class_info (((struct expr *) r->attr)->type, NULL, NULL)) {
+      res = gen_vec_bin (c2m_ctx, r, desirable_dest);
+      break;
+    }
     gen_bin_op (c2m_ctx, r, &op1, &op2, &res);
     /* Integer division-by-zero guard — only for / and %, not &, |, <<, * etc. */
     if (c2m_options->exceptions_p && (r->code == N_DIV || r->code == N_MOD)
@@ -7344,6 +8563,20 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, false_label));
         true_label = false_label = NULL;
       }
+      break;
+    }
+    /* Built-in vec<T, N> lane-wise equality (IEEE -0.0 == +0.0, NaN != NaN). */
+    if ((r->code == N_EQ || r->code == N_NE)
+        && vec_class_info (type1, NULL, NULL) && vec_class_info (type2, NULL, NULL)) {
+      res = gen_vec_eq (c2m_ctx, r, true_label, false_label);
+      if (true_label != NULL) true_label = false_label = NULL;
+      break;
+    }
+    /* Nullable T? == / != with null, T?, or T. */
+    if ((r->code == N_EQ || r->code == N_NE)
+        && (nullable_class_info (type1, NULL) || nullable_class_info (type2, NULL))) {
+      res = gen_nullable_eq (c2m_ctx, r, true_label, false_label);
+      if (true_label != NULL) true_label = false_label = NULL;
       break;
     }
     /* By-value aggregate equality (`a == b` / `a != b` where a, b are
@@ -7469,6 +8702,12 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     /* Atomic RMW for += -= &= |= ^= on integer _Atomic lvalues. */
     node_t lhs_e = NL_HEAD (r->u.ops);
     struct type *lhs_t = ((struct expr *) lhs_e->attr)->type;
+    if ((r->code == N_ADD_ASSIGN || r->code == N_SUB_ASSIGN
+         || r->code == N_MUL_ASSIGN || r->code == N_DIV_ASSIGN)
+        && vec_class_info (lhs_t, NULL, NULL)) {
+      res = gen_vec_compound (c2m_ctx, r);
+      break;
+    }
     MIR_insn_code_t acode = MIR_INSN_BOUND;
     if (type_atomic_p (lhs_t) && integer_type_p (lhs_t) && lhs_t->mode != TM_PTR) {
       if (r->code == N_ADD_ASSIGN) acode = MIR_AADD;
@@ -7778,7 +9017,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
            owned value (a copy, a move, a call result); destroy the old one. */
         decl_t ld = gen_value_decl (NL_HEAD (r->u.ops));
         gen_value_destroy_flagged (c2m_ctx, ld, mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
-        block_move (c2m_ctx, var, val, size);
+        block_move_type (c2m_ctx, var, val, at);
         gen_drop_flag_set (c2m_ctx, ld, 1);
         break;
       } else if (class_is_move_only_collection_p (c2m_ctx, at)
@@ -7815,7 +9054,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           }
         }
       }
-      block_move (c2m_ctx, var, val, size);
+      block_move_type (c2m_ctx, var, val, at);
     }
     break;
   case N_ID: {
@@ -8253,6 +9492,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     MIR_alias_t alias;
 
     e = r->attr;
+    if (e != NULL && e->nullable_val_p) {
+      res = gen_nullable_value (c2m_ctx, r);
+      break;
+    }
+    if (e != NULL && e->vec_swizzle_p) {
+      res = gen_vec_swizzle (c2m_ctx, r, desirable_dest);
+      break;
+    }
     {
       node_t obj_node = NL_HEAD (r->u.ops);
       node_t key_node = NL_NEXT (obj_node);
@@ -8379,7 +9626,17 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       break;
     }
     if (!void_p) t = get_mir_type (c2m_ctx, cond_res_type);
-    gen (c2m_ctx, cond, cond_true_label, cond_false_label, FALSE, NULL, &cond_expect_res);
+    if (cond->attr != NULL && nullable_class_info (((struct expr *) cond->attr)->type, NULL)) {
+      mir_size_t hv_off = 0, val_off = 0;
+      op_t cop = gen (c2m_ctx, cond, NULL, NULL, FALSE, NULL, NULL);
+      op_t caddr = mem_to_address (c2m_ctx, cop, TRUE);
+      nullable_layout (((struct expr *) cond->attr)->type, &hv_off, &val_off, NULL);
+      op_t hv = nullable_load_hv (c2m_ctx, caddr.mir_op.u.reg, hv_off);
+      emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, cond_true_label), hv.mir_op);
+      emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, cond_false_label));
+    } else {
+      gen (c2m_ctx, cond, cond_true_label, cond_false_label, FALSE, NULL, &cond_expect_res);
+    }
     emit_label_insn_opt (c2m_ctx, cond_true_label);
     op1 = gen (c2m_ctx, true_expr, NULL, NULL, !void_p && t != MIR_T_UNDEF, NULL, NULL);
     if (!void_p) {
@@ -8418,6 +9675,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     node_t val_expr = NL_HEAD (r->u.ops);
     node_t def_expr = NL_EL (r->u.ops, 1);
     struct type *res_type = ((struct expr *) r->attr)->type;
+    if (val_expr->attr != NULL
+        && nullable_class_info (((struct expr *) val_expr->attr)->type, NULL)) {
+      res = gen_nullable_coalesce (c2m_ctx, r, desirable_dest);
+      break;
+    }
     MIR_label_t end_label = MIR_new_label (ctx);
     int coal_known = c11_cond_known (val_expr);
 
@@ -8490,6 +9752,16 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          (assignment / init / argument passing) handles the block move. */
       res = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0,
                                           dst_addr.mir_op.u.reg, 0, 1));
+      break;
+    }
+    if (vec_class_info (type, NULL, NULL)) {
+      res = gen_vec_cast (c2m_ctx, r, desirable_dest);
+      break;
+    }
+    if (nullable_class_info (type, NULL)
+        || (NL_EL (r->u.ops, 1) != NULL && NL_EL (r->u.ops, 1)->attr != NULL
+            && nullable_class_info (((struct expr *) NL_EL (r->u.ops, 1)->attr)->type, NULL))) {
+      res = gen_nullable_cast (c2m_ctx, r, desirable_dest);
       break;
     }
     op1 = gen (c2m_ctx, NL_EL (r->u.ops, 1), NULL, NULL, !void_type_p (type), NULL, NULL);
@@ -8722,52 +9994,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       node_t first_init = (init_list != NULL) ? NL_HEAD (init_list->u.ops) : NULL;
 
       if (first_init != NULL && first_init->code == N_FIELD_ID) {
-        op_t base = force_reg (c2m_ctx, obj, MIR_T_I64);
-        for (node_t el = NL_HEAD (init_list->u.ops); el != NULL; el = NL_NEXT (el)) {
-          node_t fname = NL_HEAD (el->u.ops);
-          node_t fval = (fname != NULL) ? NL_NEXT (fname) : NULL;
-          node_t mem = find_class_field_member (c2m_ctx, class_type->u.tag_type,
-                                                 fname->u.s.s);
-          decl_t md = (mem != NULL) ? (decl_t) mem->attr : NULL;
-          struct type *mtype;
-          mir_size_t moff;
-          if (md == NULL || fval == NULL) continue; /* validated during check */
-          mtype = md->decl_spec.type;
-          moff = md->offset;
-          if (mtype->mode == TM_STRUCT || mtype->mode == TM_CLASS
-              || mtype->mode == TM_UNION) {
-            /* By-value aggregate field: block-copy from the value's address. */
-            op_t src = gen (c2m_ctx, fval, NULL, NULL, FALSE, NULL, NULL);
-            MIR_op_t dst_mem = MIR_new_mem_op (ctx, MIR_T_I8, (MIR_disp_t) moff,
-                                               base.mir_op.u.reg, 0, 1);
-            block_move (c2m_ctx, new_op (NULL, dst_mem), src, type_size (c2m_ctx, mtype));
-          } else if (builtin_string_type_p (mtype)) {
-            /* Value-semantic String member: own a private heap copy (c2m_str_own)
-               so `delete obj` frees it, exactly like `obj->s = ...`. */
-            op_t v = val_gen (c2m_ctx, fval);
-            MIR_op_t own_arg;
-            op_t owned;
-            MIR_type_t mt = get_mir_type (c2m_ctx, mtype);
-            MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
-            string_ensure_imports (c2m_ctx);
-            own_arg = force_reg (c2m_ctx, v, MIR_T_I64).mir_op;
-            owned = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
-            owned = force_reg (c2m_ctx, owned, MIR_T_I64);
-            emit2 (c2m_ctx, tp_mov (mt),
-                   MIR_new_alias_mem_op (ctx, mt, (MIR_disp_t) moff, base.mir_op.u.reg,
-                                         0, 1, alias, 0),
-                   owned.mir_op);
-          } else {
-            /* Scalar / pointer / char* field: coerce to the member type and store. */
-            op_t v = val_gen (c2m_ctx, fval);
-            MIR_type_t mt = get_mir_type (c2m_ctx, mtype);
-            MIR_op_t dst_mem = MIR_new_alias_mem_op (ctx, mt, (MIR_disp_t) moff,
-                                                     base.mir_op.u.reg, 0, 1,
-                                                     get_type_alias (c2m_ctx, mtype), 0);
-            v = cast (c2m_ctx, v, mt, FALSE);
-            emit_scalar_assign (c2m_ctx, new_op (md, dst_mem), &v, mt, FALSE);
-          }
-        }
+        gen_object_init_list (c2m_ctx, class_type, obj, init_list);
       } else if (init_list != NULL && NL_HEAD (init_list->u.ops) != NULL) {
         node_t add_def
           = find_class_protocol_method (c2m_ctx, class_type->u.tag_type, "Add", 1, POS (r));
@@ -8918,6 +10145,13 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     /* ClassName(args) value temporary: construct into call-arg-area stack slot. */
     if (call_expr->builtin_call_p && call_expr->type != NULL
         && call_expr->type->mode == TM_CLASS && func->code == N_ID) {
+      node_t val_init_list = NL_NEXT (args);
+      if (val_init_list == NULL
+          && try_gen_vec_ctor (c2m_ctx, call_expr->type, args, desirable_dest, &res))
+        break;
+      if (val_init_list == NULL
+          && try_gen_nullable_ctor (c2m_ctx, call_expr->type, args, desirable_dest, &res))
+        break;
       node_t ctor_def = call_expr->def_node;
       mir_size_t csize = type_size (c2m_ctx, call_expr->type);
       mir_size_t arg_area_offset = curr_call_arg_area_offset + ns->size - ns->call_arg_area_size;
@@ -8929,7 +10163,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
              MIR_new_reg_op (ctx, MIR_reg (ctx, FP_NAME, curr_func->u.func)),
              MIR_new_int_op (ctx, arg_area_offset));
       update_call_arg_area_offset (c2m_ctx, call_expr->type, FALSE);
-      if (csize > 0) gen_memset (c2m_ctx, 0, base.mir_op.u.reg, csize);
+      if (csize > 0)
+        gen_memset_aligned (c2m_ctx, 0, base.mir_op.u.reg, csize,
+                            call_expr->type->align >= 1 ? call_expr->type->align : 1);
       this_ptr = base;
 
       if (ctor_def != NULL && ctor_def->code == N_FUNC_DEF) {
@@ -8984,6 +10220,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                                      VARR_ADDR (MIR_op_t, call_ops) + cops_start));
         VARR_TRUNC (MIR_op_t, call_ops, cops_start);
       }
+      if (val_init_list != NULL && val_init_list->code == N_LIST)
+        gen_object_init_list (c2m_ctx, call_expr->type, base, val_init_list);
       /* Yield the temporary as a memory aggregate (value-semantic class result). */
       res = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, base.mir_op.u.reg, 0, 1));
       break;
@@ -9300,7 +10538,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       struct expr *obj_e = mobj->attr;
       if (mid != NULL && mid->code == N_ID && obj_e != NULL
           && obj_e->type != NULL && obj_e->type->mode == TM_DICT
-          && (strcmp (mid->u.s.s, "length") == 0 || strcmp (mid->u.s.s, "count") == 0)
+          && (strcmp (mid->u.s.s, "Length") == 0 || strcmp (mid->u.s.s, "Count") == 0)
           && (args == NULL || NL_LENGTH (args->u.ops) == 0)) {
         op_t recv = val_gen (c2m_ctx, mobj);
         res = gen_dict_iter_count (c2m_ctx, recv.mir_op);
@@ -9308,18 +10546,18 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       if (mid != NULL && mid->code == N_ID && obj_e != NULL
           && obj_e->type != NULL && obj_e->type->mode == TM_DICT
-          && strcmp (mid->u.s.s, "type") == 0
+          && strcmp (mid->u.s.s, "Type") == 0
           && (args == NULL || NL_LENGTH (args->u.ops) == 0)) {
-        /* d.type() -> DictType tag at offset 0 (no payload unwrap). */
+        /* d.Type() -> DictType tag at offset 0 (no payload unwrap). */
         op_t recv = val_gen (c2m_ctx, mobj);
         res = gen_dict_type_tag (c2m_ctx, recv);
         goto finish;
       }
       if (mid != NULL && mid->code == N_ID && obj_e != NULL
           && obj_e->type != NULL && obj_e->type->mode == TM_DICT
-          && strcmp (mid->u.s.s, "json") == 0
+          && strcmp (mid->u.s.s, "Json") == 0
           && (args == NULL || NL_LENGTH (args->u.ops) == 0)) {
-        /* d.json() — serialize; result is arena-tracked String. */
+        /* d.Json() — serialize; result is arena-tracked String. */
         op_t recv = val_gen (c2m_ctx, mobj);
         res = gen_dict_serialize_to_tracked_string (c2m_ctx, recv.mir_op);
         goto finish;
@@ -9425,6 +10663,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         }
       }
     }
+    /* Open-coded hot vec<T, N> methods (Zero, One, Count, Sum, LengthSq, Dot, Cross, Lerp). */
+    if (try_gen_vec_method (c2m_ctx, r, func, args, desirable_dest, &res))
+      goto finish;
     /* Built-in String method call: lower s.method(...) to a UTF-8 runtime call. */
 	    if (func->code == N_FIELD || func->code == N_DEREF_FIELD) {
 	      node_t mobj = NL_HEAD (func->u.ops);
@@ -9651,6 +10892,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       func_type = func_type->u.ptr_type;
       proto_item = ((struct expr *) r->attr)->call_proto_item;
       if (proto_item == NULL) proto_item = func_type->u.func_type->proto_item;
+      if (proto_item == NULL) proto_item = gen_func_proto_item (c2m_ctx, func_type->u.func_type);
       VARR_PUSH (MIR_op_t, call_ops, MIR_new_ref_op (ctx, proto_item));
       op1 = val_gen (c2m_ctx, func);
       if (!jcall_p && op1.mir_op.mode == MIR_OP_REF && func->code == N_ID
@@ -10124,8 +11366,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                    garbage String pointer would otherwise crash at runtime when
                    dereferenced (printf %s, strlen, ...). */
                 if (var.mir_op.u.mem.index == 0 && total_size != 0)
-                  gen_memset (c2m_ctx, var.mir_op.u.mem.disp, var.mir_op.u.mem.base,
-                              total_size);
+                  gen_memset_aligned (c2m_ctx, var.mir_op.u.mem.disp, var.mir_op.u.mem.base,
+                                      total_size,
+                                      decl->decl_spec.type->align >= 1 ? decl->decl_spec.type->align : 1);
                 for (mir_size_t ei = 0; ei < n_elems; ei++) {
                   mir_size_t elem_off = ei * elem_size;
                   for (node_t m = NL_HEAD(member_list->u.ops); m != NULL; m = NL_NEXT(m)) {
@@ -10587,7 +11830,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           var
             = new_op (param_decl, MIR_new_mem_op (ctx, MIR_T_UNDEF, param_decl->offset,
                                                   MIR_reg (ctx, FP_NAME, curr_func->u.func), 0, 1));
-          block_move (c2m_ctx, var, val, type_size (c2m_ctx, param_type));
+          block_move_type (c2m_ctx, var, val, param_type);
         } else {
           param_mir_type = get_mir_type (c2m_ctx, param_type);
           emit2 (c2m_ctx, tp_mov (param_mir_type),
@@ -12668,10 +13911,10 @@ static void gen_mir_protos (c2m_ctx_t c2m_ctx) {
          and carry no user-level C prototype. */
       if (smethod != NULL && smethod->code == N_ID && sobj_e != NULL
           && sobj_e->type != NULL && sobj_e->type->mode == TM_DICT
-          && (strcmp (smethod->u.s.s, "length") == 0
-              || strcmp (smethod->u.s.s, "count") == 0
-              || strcmp (smethod->u.s.s, "type") == 0
-              || strcmp (smethod->u.s.s, "json") == 0))
+          && (strcmp (smethod->u.s.s, "Length") == 0
+              || strcmp (smethod->u.s.s, "Count") == 0
+              || strcmp (smethod->u.s.s, "Type") == 0
+              || strcmp (smethod->u.s.s, "Json") == 0))
         continue;
     }
     type = ((struct expr *) func->attr)->type;

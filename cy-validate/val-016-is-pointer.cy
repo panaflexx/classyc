@@ -28,7 +28,7 @@ int main() {
 
     /* Test 2: List<Item*>.owns() - T is Item*, is_pointer<Item*>() == 1, so the
      * owning destructor deletes each element (no manual loop). */
-    List<Item*>* items = new List<Item*>().owns();
+    List<Item*>* items = new List<Item*>().Owns();
     items->Add(new Item(1));
     items->Add(new Item(2));
     delete items;   /* owning: is_pointer<Item*>()==1 -> deletes each Item* */

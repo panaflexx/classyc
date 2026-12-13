@@ -25,23 +25,23 @@
 static String qparam(String qs, String key) {
     if (qs == NULL || key == NULL) return NULL;
     String needle = key + "=";
-    int p = (int) qs.find(needle);
+    int p = (int) qs.Find(needle);
     if (p < 0) return NULL;
-    String rest = qs.substr(p + (int)needle.length(),
-                            (int)qs.length() - p - (int)needle.length());
-    int amp = (int) rest.find("&");
-    if (amp >= 0) return rest.substr(0, amp);
+    String rest = qs.Substr(p + (int)needle.Length(),
+                            (int)qs.Length() - p - (int)needle.Length());
+    int amp = (int) rest.Find("&");
+    if (amp >= 0) return rest.Substr(0, amp);
     return rest;
 }
 
 /* path_after("/api/users/42", "/api/users") → "42" */
 static String path_after(String path, String prefix) {
-    if (!path.starts_with(prefix)) return NULL;
-    int plen = (int) prefix.length();
-    if (plen >= (int) path.length()) return "";
-    String rest = path.substr(plen, (int)path.length() - plen);
-    if (rest.starts_with("/"))
-        return rest.substr(1, (int)rest.length() - 1);
+    if (!path.StartsWith(prefix)) return NULL;
+    int plen = (int) prefix.Length();
+    if (plen >= (int) path.Length()) return "";
+    String rest = path.Substr(plen, (int)path.Length() - plen);
+    if (rest.StartsWith("/"))
+        return rest.Substr(1, (int)rest.Length() - 1);
     return rest;
 }
 
@@ -63,8 +63,8 @@ class Request {
     long  header_len;
 
     Request(String method, String path, String query, String bodyJson) {
-        this.method = method.trim().upper();
-        this.path   = path.trim();
+        this.method = method.Trim().Upper();
+        this.path   = path.Trim();
         if ((char*)query != NULL) this.query = query;
         else this.query = "";
         this.params = "";

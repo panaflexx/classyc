@@ -1347,7 +1347,7 @@ fail:
 #endif
 
 #else /* !DICT_CLASSYC_INTERNAL */
-#error "dict.h is ClassyC's internal runtime header, not for .cy user code; #include \"dict_types.h\" and use d.type() instead (see cy-validate/SHORTCOMINGS.md)"
+#error "dict.h is ClassyC's internal runtime header, not for .cy user code; #include \"dict_types.h\" and use d.Type() instead (see cy-validate/SHORTCOMINGS.md)"
 #endif /* DICT_CLASSYC_INTERNAL */
 
 #endif /* DICT_H */

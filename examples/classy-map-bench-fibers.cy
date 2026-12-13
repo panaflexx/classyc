@@ -76,7 +76,7 @@ void wint(long w) {
     } else {
         Chan<long> *in = g_in[w];
         long i = 0;
-        while (in->recv(&i)) {          /* parks; false once closed+drained */
+        while (in->Recv(&i)) {          /* parks; false once closed+drained */
             if (g_phase == PH_INSERT)      m->Set((int)i, (int)(i * 3 + 1));
             else if (g_phase == PH_GET)    acc += m->Get((int)i);
             else if (g_phase == PH_MISS)   { if (m->Contains((int)i)) acc++; }
@@ -85,7 +85,7 @@ void wint(long w) {
         if (g_phase == PH_INSERT || g_phase == PH_REMOVE) acc = m->Count();
     }
     g_results[w] = acc;                 /* single writer per slot — no lock */
-    g_done->send(w);
+    g_done->Send(w);
 }
 
 /* ── Worker: Map<String,int> shard owner ────────────────────────────────── */
@@ -98,7 +98,7 @@ void wstr(long w) {
     } else {
         Chan<long> *in = g_in[w];
         long i = 0;
-        while (in->recv(&i)) {
+        while (in->Recv(&i)) {
             String key = g_skeys[i];
             if (g_phase == PH_INSERT)      m->Set(key, (int)i);
             else if (g_phase == PH_GET)    acc += m->Get(key);
@@ -107,7 +107,7 @@ void wstr(long w) {
         if (g_phase == PH_INSERT || g_phase == PH_REMOVE) acc = m->Count();
     }
     g_results[w] = acc;
-    g_done->send(w);
+    g_done->Send(w);
 }
 
 /* ── Phase driver: spawn workers, start pool, feed, close, drain, barrier ── */
@@ -125,14 +125,14 @@ static double run_phase(int phase, int string_p, int feed, long feed_base) {
     cy_sched_init((int) g_workers);     /* start the worker pool (non-blocking) */
     if (feed) {
         for (long i = 0; i < g_n; i++)
-            g_in[i % g_workers]->send(feed_base + i);  /* route by index → shard */
-        for (long w = 0; w < g_workers; w++) g_in[w]->close();
+            g_in[i % g_workers]->Send(feed_base + i);  /* route by index → shard */
+        for (long w = 0; w < g_workers; w++) g_in[w]->Close();
     }
     cy_sched_run();                     /* block until every worker is done */
     double ms = now_ms() - t0;
 
     long tok = 0;
-    for (long w = 0; w < g_workers; w++) g_done->recv(&tok);  /* barrier */
+    for (long w = 0; w < g_workers; w++) g_done->Recv(&tok);  /* barrier */
     for (long w = 0; w < g_workers; w++) delete g_in[w];
     delete g_done;
     cy_sched_shutdown();
@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
        iteration arena — detach escapes it to the heap).  Keys ride channels
        as indexes only; the String pointers never cross fibers. */
     g_skeys = (String*) malloc(sizeof(String) * g_n);
-    for (long i = 0; i < g_n; i++) g_skeys[i] = (f"key_{i}").detach();
+    for (long i = 0; i < g_n; i++) g_skeys[i] = (f"key_{i}").Detach();
 
     for (long w = 0; w < g_workers; w++)
         g_smaps[w] = new Map<String, int>((int)(g_n / g_workers) + 64);

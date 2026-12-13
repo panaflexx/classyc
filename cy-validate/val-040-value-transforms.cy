@@ -147,7 +147,7 @@ int main() {
     {
         int before = box_dtors;
         auto src = List<Box*>();
-        src.owns();
+        src.Owns();
         src.Add(new Box(1));
         src.Add(new Box(2));
         src.Add(new Box(3));

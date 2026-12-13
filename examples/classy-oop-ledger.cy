@@ -66,7 +66,7 @@ typedef Account *AccountP;
 class Bank {
     List<AccountP> *Accounts;
     int Applied, Skipped, RolledBack;
-    Bank() { Accounts = new List<AccountP>(); Accounts.owns(); }
+    Bank() { Accounts = new List<AccountP>(); Accounts.Owns(); }
     Account *Find(String id) {
         for (AccountP a in Accounts) if (strcmp(a.Id, id) == 0) return a;
         throw new KeyException("no account '" + id + "'");
@@ -98,7 +98,7 @@ long parse_cents(String s) {
 }
 
 void apply_line(Bank *bank, int lineno, String line) {
-    List<String> *parts = line.split(" ");
+    List<String> *parts = line.Split(" ");
     defer delete parts;
     if (parts.Count() != 3) throw new ParseError(lineno, "expected 'from to amount'", 0);
     long cents = 0;

@@ -121,6 +121,29 @@ class SqliteError : Exception { SqliteError(String m) : base(m) { } };
 /* -------------------------------------------------------------------------
    Sqlite – connection wrapper
    ------------------------------------------------------------------------- */
+#define _CY_SQLITE_BIND_VA(STMT, FMT) do {                                   \
+    va_list _ap;                                                             \
+    va_start(_ap, FMT);                                                      \
+    for (int _i = 0; (FMT)[_i] != 0; _i++) {                                 \
+        int _idx = _i + 1;                                                   \
+        char _c = (FMT)[_i];                                                 \
+        if (_c == 'i') {                                                     \
+            sqlite3_bind_int((STMT), _idx, va_arg(_ap, int));                \
+        } else if (_c == 'l') {                                              \
+            sqlite3_bind_int64((STMT), _idx,                                 \
+                               (sqlite3_int64)va_arg(_ap, long));            \
+        } else if (_c == 'd' || _c == 'f') {                                 \
+            sqlite3_bind_double((STMT), _idx, va_arg(_ap, double));          \
+        } else if (_c == 's') {                                              \
+            sqlite3_bind_text((STMT), _idx, va_arg(_ap, char*), -1,          \
+                              (void(*)(void*))-1);                           \
+        } else if (_c == 'n') {                                              \
+            sqlite3_bind_null((STMT), _idx);                                 \
+        }                                                                    \
+    }                                                                        \
+    va_end(_ap);                                                             \
+} while (0)
+
 class Sqlite {
     sqlite3* db;
     int      last_err;
@@ -132,7 +155,7 @@ class Sqlite {
     /* Factory: returns a heap-allocated Sqlite on success, or NULL on
        failure.  Caller owns the returned pointer and should pair the call
        with `defer delete db;`. */
-    static Sqlite* open(const char* path) {
+    static Sqlite* Open(const char* path) {
         sqlite3* h = 0;
         int rc = sqlite3_open(path, &h);
         if (rc != SQLITE_OK) {
@@ -158,7 +181,7 @@ class Sqlite {
        for now (safe for trusted/literal SQL; rewrite once a real binder
        lands).
        --------------------------------------------------------------------- */
-    int execute(const char* sql) {
+    int Execute(const char* sql) {
         char* errmsg = 0;
         int rc = sqlite3_exec(this->db, sql, 0, 0, &errmsg);
         if (rc != SQLITE_OK) {
@@ -182,7 +205,7 @@ class Sqlite {
        values are dict_create_int64 / _number / _string / NULL based on the
        column's runtime type.
        --------------------------------------------------------------------- */
-    List<dict>* query(const char* sql) {
+    List<dict>* Query(const char* sql) {
         sqlite3_stmt* stmt = 0;
         int rc = sqlite3_prepare_v2(this->db, sql, -1, &stmt, 0);
         if (rc != SQLITE_OK) {
@@ -233,8 +256,8 @@ class Sqlite {
     }
 
     /* Convenience: first row only (or NULL on no match / error). */
-    dict query_one(const char* sql) {
-        List<dict>* rows = this->query(sql);
+    dict QueryOne(const char* sql) {
+        List<dict>* rows = this->Query(sql);
         if (!rows || rows->Count() == 0) {
             if (rows) delete rows;
             return 0;
@@ -249,7 +272,7 @@ class Sqlite {
     /* Prepared statement for hot paths.  Caller owns the returned
        Statement* and should `defer delete stmt;` it.  Throws SqliteError
        on a malformed statement. */
-    Statement* prepare(const char* sql) {
+    Statement* Prepare(const char* sql) {
         sqlite3_stmt* s = 0;
         int rc = sqlite3_prepare_v2(this->db, sql, -1, &s, 0);
         if (rc != SQLITE_OK) {
@@ -265,13 +288,13 @@ class Sqlite {
 
     /* sqlite3_last_insert_rowid — the auto-increment id of the most recent
        successful INSERT on this connection. */
-    long lastInsertRowId() {
+    long LastInsertRowId() {
         return (long)sqlite3_last_insert_rowid(this->db);
     }
 
     /* sqlite3_changes — number of rows modified by the most recent
        INSERT/UPDATE/DELETE on this connection. */
-    int changes() {
+    int Changes() {
         return sqlite3_changes(this->db);
     }
 
@@ -292,38 +315,8 @@ class Sqlite {
 
        Throws SqliteError on prepare/bind/step failure.
        --------------------------------------------------------------------- */
-    int execute(const char* sql, const char* fmt, ...) {
-        sqlite3_stmt* stmt = 0;
-        int rc = sqlite3_prepare_v2(this->db, sql, -1, &stmt, 0);
-        if (rc != SQLITE_OK) {
-            this->last_err = rc;
-            static char buf[512];
-            snprintf(buf, sizeof(buf), "execute/prepare: %s",
-                     sqlite3_errmsg(this->db));
-            if (stmt) sqlite3_finalize(stmt);
-            throw new SqliteError(buf);
-        }
-        va_list ap;
-        va_start(ap, fmt);
-        for (int i = 0; fmt[i] != 0; i++) {
-            int idx = i + 1;
-            char c = fmt[i];
-            if (c == 'i') {
-                sqlite3_bind_int(stmt, idx, va_arg(ap, int));
-            } else if (c == 'l') {
-                sqlite3_bind_int64(stmt, idx,
-                                   (sqlite3_int64)va_arg(ap, long));
-            } else if (c == 'd' || c == 'f') {
-                sqlite3_bind_double(stmt, idx, va_arg(ap, double));
-            } else if (c == 's') {
-                sqlite3_bind_text(stmt, idx, va_arg(ap, char*), -1,
-                                  (void(*)(void*))-1);
-            } else if (c == 'n') {
-                sqlite3_bind_null(stmt, idx);
-            }
-        }
-        va_end(ap);
-        rc = sqlite3_step(stmt);
+    int _finish_execute(sqlite3_stmt* stmt) {
+        int rc = sqlite3_step(stmt);
         int n = sqlite3_changes(this->db);
         sqlite3_finalize(stmt);
         if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
@@ -336,40 +329,10 @@ class Sqlite {
         return n;
     }
 
-    List<dict>* query(const char* sql, const char* fmt, ...) {
-        sqlite3_stmt* stmt = 0;
-        int rc = sqlite3_prepare_v2(this->db, sql, -1, &stmt, 0);
-        if (rc != SQLITE_OK) {
-            this->last_err = rc;
-            static char buf[512];
-            snprintf(buf, sizeof(buf), "query/prepare: %s",
-                     sqlite3_errmsg(this->db));
-            if (stmt) sqlite3_finalize(stmt);
-            throw new SqliteError(buf);
-        }
-        va_list ap;
-        va_start(ap, fmt);
-        for (int i = 0; fmt[i] != 0; i++) {
-            int idx = i + 1;
-            char c = fmt[i];
-            if (c == 'i') {
-                sqlite3_bind_int(stmt, idx, va_arg(ap, int));
-            } else if (c == 'l') {
-                sqlite3_bind_int64(stmt, idx,
-                                   (sqlite3_int64)va_arg(ap, long));
-            } else if (c == 'd' || c == 'f') {
-                sqlite3_bind_double(stmt, idx, va_arg(ap, double));
-            } else if (c == 's') {
-                sqlite3_bind_text(stmt, idx, va_arg(ap, char*), -1,
-                                  (void(*)(void*))-1);
-            } else if (c == 'n') {
-                sqlite3_bind_null(stmt, idx);
-            }
-        }
-        va_end(ap);
-
+    List<dict>* _finish_query(sqlite3_stmt* stmt) {
         List<dict>* rows = new List<dict>();
         int ncols = sqlite3_column_count(stmt);
+        int rc;
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             dict row = dict_create_object();
             for (int i = 0; i < ncols; i++) {
@@ -402,45 +365,10 @@ class Sqlite {
         return rows;
     }
 
-    /* Convenience: first row only, with one-shot bound params (or NULL on no
-       match).  The bound sibling of query_one(sql) — mirrors the
-       query(sql, fmt, ...) binding rules.  Builds just the first row, so it
-       does not leak the remainder of a result set. */
-    dict query_one(const char* sql, const char* fmt, ...) {
-        sqlite3_stmt* stmt = 0;
-        int rc = sqlite3_prepare_v2(this->db, sql, -1, &stmt, 0);
-        if (rc != SQLITE_OK) {
-            this->last_err = rc;
-            static char buf[512];
-            snprintf(buf, sizeof(buf), "query_one/prepare: %s",
-                     sqlite3_errmsg(this->db));
-            if (stmt) sqlite3_finalize(stmt);
-            throw new SqliteError(buf);
-        }
-        va_list ap;
-        va_start(ap, fmt);
-        for (int i = 0; fmt[i] != 0; i++) {
-            int idx = i + 1;
-            char c = fmt[i];
-            if (c == 'i') {
-                sqlite3_bind_int(stmt, idx, va_arg(ap, int));
-            } else if (c == 'l') {
-                sqlite3_bind_int64(stmt, idx,
-                                   (sqlite3_int64)va_arg(ap, long));
-            } else if (c == 'd' || c == 'f') {
-                sqlite3_bind_double(stmt, idx, va_arg(ap, double));
-            } else if (c == 's') {
-                sqlite3_bind_text(stmt, idx, va_arg(ap, char*), -1,
-                                  (void(*)(void*))-1);
-            } else if (c == 'n') {
-                sqlite3_bind_null(stmt, idx);
-            }
-        }
-        va_end(ap);
-
+    dict _finish_query_one(sqlite3_stmt* stmt) {
         int ncols = sqlite3_column_count(stmt);
         dict result = 0;
-        rc = sqlite3_step(stmt);
+        int rc = sqlite3_step(stmt);
         if (rc == SQLITE_ROW) {
             result = dict_create_object();
             for (int i = 0; i < ncols; i++) {
@@ -470,21 +398,52 @@ class Sqlite {
         return result;
     }
 
+    sqlite3_stmt* _prepare_or_throw(const char* sql, const char* tag) {
+        sqlite3_stmt* stmt = 0;
+        int rc = sqlite3_prepare_v2(this->db, sql, -1, &stmt, 0);
+        if (rc != SQLITE_OK) {
+            this->last_err = rc;
+            static char buf[512];
+            snprintf(buf, sizeof(buf), "%s: %s", tag, sqlite3_errmsg(this->db));
+            if (stmt) sqlite3_finalize(stmt);
+            throw new SqliteError(buf);
+        }
+        return stmt;
+    }
+
+    int Execute(const char* sql, const char* fmt, ...) {
+        sqlite3_stmt* stmt = this->_prepare_or_throw(sql, "execute/prepare");
+        _CY_SQLITE_BIND_VA(stmt, fmt);
+        return this->_finish_execute(stmt);
+    }
+
+    List<dict>* Query(const char* sql, const char* fmt, ...) {
+        sqlite3_stmt* stmt = this->_prepare_or_throw(sql, "query/prepare");
+        _CY_SQLITE_BIND_VA(stmt, fmt);
+        return this->_finish_query(stmt);
+    }
+
+    dict QueryOne(const char* sql, const char* fmt, ...) {
+        sqlite3_stmt* stmt = this->_prepare_or_throw(sql, "query_one/prepare");
+        _CY_SQLITE_BIND_VA(stmt, fmt);
+        return this->_finish_query_one(stmt);
+    }
+
     /* Begin a transaction.  Returns a heap Transaction* the caller owns.
 
        Idiomatic use:
 
-           Transaction* tx = db->begin();
-           defer delete tx;        // dtor rolls back if commit() never ran
+           Transaction* tx = db.Begin();
+           defer delete tx;        // dtor rolls back if Commit() never ran
            // ...do work...
-           tx->commit();
+           tx.Commit();
     */
-    Transaction* begin() {
+    Transaction* Begin() {
         return new Transaction(this);
     }
 
     /* Last error message from the underlying connection. */
-    const char* errmsg() {
+    const char* ErrMsg() {
         return sqlite3_errmsg(this->db);
     }
 };
@@ -520,27 +479,27 @@ class Statement {
         }
     }
 
-    /* ---- bind overloads (1-indexed) ---- */
+    /* ---- Bind overloads (1-indexed) ---- */
 
-    int bind(int idx, int val) {
+    int Bind(int idx, int val) {
         int rc = sqlite3_bind_int(this->stmt, idx, val);
         if (rc != SQLITE_OK) this->last_err = rc;
         return rc;
     }
 
-    int bind(int idx, long val) {
+    int Bind(int idx, long val) {
         int rc = sqlite3_bind_int64(this->stmt, idx, (sqlite3_int64)val);
         if (rc != SQLITE_OK) this->last_err = rc;
         return rc;
     }
 
-    int bind(int idx, double val) {
+    int Bind(int idx, double val) {
         int rc = sqlite3_bind_double(this->stmt, idx, val);
         if (rc != SQLITE_OK) this->last_err = rc;
         return rc;
     }
 
-    int bind(int idx, const char* val) {
+    int Bind(int idx, const char* val) {
         /* SQLITE_TRANSIENT = (sqlite3_destructor_type)-1: ask sqlite to copy. */
         int rc = sqlite3_bind_text(this->stmt, idx, val, -1,
                                    (void(*)(void*))-1);
@@ -548,14 +507,14 @@ class Statement {
         return rc;
     }
 
-    /* Bind a dict value, dispatching on its runtime type tag.  val.type() reads
+    /* Bind a dict value, dispatching on its runtime type tag.  val.Type() reads
        the tag without unwrapping; the scalar payload is then extracted with an
        ordinary cast ((long)/(double)/(char*)) which DOES unwrap.  Covers the
        cases that arise from JSON-parsed bodies and SQLite row dicts;
        DICT_ARRAY / DICT_OBJECT bind as NULL. */
-    int bind(int idx, dict val) {
+    int Bind(int idx, dict val) {
         int rc;
-        switch (val.type()) {
+        switch (val.Type()) {
         case DICT_INT64:  rc = sqlite3_bind_int64(this->stmt, idx,
                                                   (sqlite3_int64)(long)val);           break;
         case DICT_NUMBER: rc = sqlite3_bind_double(this->stmt, idx, (double)val);      break;
@@ -568,31 +527,31 @@ class Statement {
         return rc;
     }
 
-    int bindNull(int idx) {
+    int BindNull(int idx) {
         int rc = sqlite3_bind_null(this->stmt, idx);
         if (rc != SQLITE_OK) this->last_err = rc;
         return rc;
     }
 
     /* Reset the statement so it can be re-bound and re-run.  Does NOT clear
-       previously-bound values — use clearBindings() for that. */
-    int reset() {
+       previously-bound values — use ClearBindings() for that. */
+    int Reset() {
         return sqlite3_reset(this->stmt);
     }
 
-    int clearBindings() {
+    int ClearBindings() {
         return sqlite3_clear_bindings(this->stmt);
     }
 
     /* Raw step — returns SQLITE_ROW, SQLITE_DONE, or an error rc. */
-    int step() {
+    int Step() {
         return sqlite3_step(this->stmt);
     }
 
     /* Run once.  Returns number of rows affected (sqlite3_changes).
        Resets the statement on the way out so it's ready for the next set
        of binds.  Throws SqliteError on a step failure. */
-    int execute() {
+    int Execute() {
         sqlite3* h = sqlite3_db_handle(this->stmt);
         int rc = sqlite3_step(this->stmt);
         sqlite3_reset(this->stmt);
@@ -609,7 +568,7 @@ class Statement {
     /* Run-to-completion, materializing all rows into a List<dict>*.
        Resets the statement on the way out.  Throws SqliteError on a step
        failure (the in-progress list is freed first). */
-    List<dict>* query() {
+    List<dict>* Query() {
         List<dict>* rows = new List<dict>();
         int ncols = sqlite3_column_count(this->stmt);
         int rc;
@@ -652,8 +611,8 @@ class Statement {
 
     /* Convenience: first row only.  Returns NULL on no match / error.
        Resets the statement. */
-    dict query_one() {
-        List<dict>* rows = this->query();
+    dict QueryOne() {
+        List<dict>* rows = this->Query();
         if (!rows || rows->Count() == 0) {
             if (rows) delete rows;
             return 0;
@@ -681,26 +640,26 @@ class Transaction {
     Transaction(Sqlite* d) {
         this->db = d;
         this->active = 1;
-        d->execute("BEGIN");
+        d->Execute("BEGIN");
     }
 
     ~Transaction() {
         if (this->active) {
-            this->db->execute("ROLLBACK");
+            this->db->Execute("ROLLBACK");
             this->active = 0;
         }
     }
 
-    void commit() {
+    void Commit() {
         if (this->active) {
-            this->db->execute("COMMIT");
+            this->db->Execute("COMMIT");
             this->active = 0;
         }
     }
 
-    void rollback() {
+    void Rollback() {
         if (this->active) {
-            this->db->execute("ROLLBACK");
+            this->db->Execute("ROLLBACK");
             this->active = 0;
         }
     }
@@ -753,8 +712,8 @@ class Transaction {
    ------------------------------------------------------------------------- */
 class EntityOps<T> {
     /* Derivations from a "A,B,C" column list — so entities declare columns once. */
-    static String placeholdersFor(String columns) {
-        List<String>* cols = columns.split(",");
+    static String PlaceholdersFor(String columns) {
+        List<String>* cols = columns.Split(",");
         defer delete cols;
         String out = "";
         for (int i = 0; i < cols->Count(); i++) {
@@ -764,8 +723,8 @@ class EntityOps<T> {
         return out;
     }
 
-    static String updateSetFor(String columns) {
-        List<String>* cols = columns.split(",");
+    static String UpdateSetFor(String columns) {
+        List<String>* cols = columns.Split(",");
         defer delete cols;
         String out = "";
         for (int i = 0; i < cols->Count(); i++) {
@@ -775,45 +734,45 @@ class EntityOps<T> {
         return out;
     }
 
-    static int columnCountFor(String columns) {
-        List<String>* cols = columns.split(",");
+    static int ColumnCountFor(String columns) {
+        List<String>* cols = columns.Split(",");
         int n = cols->Count();
         delete cols;
         return n;
     }
 
-    static void save(T* e, Sqlite* db) {
+    static void Save(T* e, Sqlite* db) {
         String cols = e->insertColumns();
         String sql = "INSERT INTO " + e->tableName() + " (" + cols +
-                     ") VALUES (" + placeholdersFor(cols) + ")";
-        owned Statement* stmt = db->prepare(sql);
+                     ") VALUES (" + PlaceholdersFor(cols) + ")";
+        owned Statement* stmt = db->Prepare(sql);
         e->bindInsertValues(stmt);
-        stmt->execute();
+        stmt->Execute();
     }
 
-    static void update(T* e, Sqlite* db) {
+    static void Update(T* e, Sqlite* db) {
         String cols = e->insertColumns();
-        String sql = "UPDATE " + e->tableName() + " SET " + updateSetFor(cols) + " WHERE Id=?";
-        owned Statement* stmt = db->prepare(sql);
+        String sql = "UPDATE " + e->tableName() + " SET " + UpdateSetFor(cols) + " WHERE Id=?";
+        owned Statement* stmt = db->Prepare(sql);
         e->bindUpdateValues(stmt);
-        stmt->bind(columnCountFor(cols) + 1, e->getId());
-        stmt->execute();
+        stmt->Bind(ColumnCountFor(cols) + 1, e->getId());
+        stmt->Execute();
     }
 
-    static void delete(T* e, Sqlite* db) {
+    static void Delete(T* e, Sqlite* db) {
         String sql = "DELETE FROM " + e->tableName() + " WHERE Id=?";
-        owned Statement* stmt = db->prepare(sql);
-        stmt->bind(1, e->getId());
-        stmt->execute();
+        owned Statement* stmt = db->Prepare(sql);
+        stmt->Bind(1, e->getId());
+        stmt->Execute();
     }
 
-    /* Inverse of save: materialise a fresh heap T from a SELECT-row dict.
+    /* Inverse of Save: materialise a fresh heap T from a SELECT-row dict.
        T must provide bindRow(dict) mapping its SQL columns to fields — the
        single place that mapping is written.  Because String fields bind with
        value semantics, the returned object owns private copies of its strings
        and is safe to keep after the source row dict is freed.  Caller owns the
        result (`delete` / `move`). */
-    static T* fromRow(dict r) {
+    static T* FromRow(dict r) {
         T* e = new T();
         e->bindRow(r);
         return e;
@@ -959,8 +918,8 @@ class QueryBuilder<T> {
        write-side (save/update/delete) metadata contract. */
     List<T*>* ToList() {
         String sql = this->BuildSelectSql();
-        List<dict>* rows = this->db->query(sql);
-        List<T*>* result = new List<T*>().owns();
+        List<dict>* rows = this->db->Query(sql);
+        List<T*>* result = new List<T*>().Owns();
         if (!rows) return result;
         defer delete rows;
         for (int i = 0; i < rows->Count(); i++) {
@@ -976,7 +935,7 @@ class QueryBuilder<T> {
     T* FirstOrDefault() {
         this->Take(1);
         String sql = this->BuildSelectSql();
-        List<dict>* rows = this->db->query(sql);
+        List<dict>* rows = this->db->Query(sql);
         if (!rows) return NULL;
         defer delete rows;
         if (rows->Count() == 0) return NULL;
@@ -991,7 +950,7 @@ class QueryBuilder<T> {
         if (this->hasWhere) {
             sql = sql + " WHERE " + this->whereClause;
         }
-        dict row = this->db->query_one(sql);
+        dict row = this->db->QueryOne(sql);
         if (!row) return 0;
         return (int)(long)row["COUNT(*)"];
     }

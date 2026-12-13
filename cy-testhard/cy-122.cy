@@ -44,7 +44,7 @@ int main() {
     strStack->push("b");
     strStack->push("c");
     printf("string stack: %s, %s, %s\n", strStack->pop(), strStack->pop(), strStack->pop());
-    printf("joined: %s\n", strStack->join(","));
+    printf("joined: %s\n", strStack->Join(","));
 
     // Stack of pointers
     Stack<int*>* ptrStack = new Stack<int*>();

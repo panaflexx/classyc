@@ -5,8 +5,8 @@
 
 int main() {
     String s = "  Schöne Grüße  ";
-    String t = s.trim().upper();
-    printf("[%s] length %zu code points, %zu bytes\n", t, t.length(), strlen(t));
+    String t = s.Trim().Upper();
+    printf("[%s] length %zu code points, %zu bytes\n", t, t.Length(), strlen(t));
 
     /* + concatenates when one side is a String; numbers are converted */
     String name = "rows";
@@ -20,22 +20,22 @@ int main() {
     /* search */
     String h = "hello world";
     printf("find: %zu, missing: %d, contains: %d\n",
-           h.find("world"), h.find("xyz") == (size_t) -1, h.contains("lo w"));
-    printf("starts/ends: %d %d\n", h.starts_with("hell"), h.ends_with("world"));
+           h.Find("world"), h.Find("xyz") == (size_t) -1, h.Contains("lo w"));
+    printf("starts/ends: %d %d\n", h.StartsWith("hell"), h.EndsWith("world"));
 
     /* replace: all occurrences, or positional (pos, len, text) */
-    printf("%s | %s\n", "a.b.c".replace(".", "/"), h.replace(0, 5, "HELLO"));
-    printf("substr: %s, lower: %s\n", h.substr(6, 5), "MiXeD".lower());
+    printf("%s | %s\n", "a.b.c".Replace(".", "/"), h.Replace(0, 5, "HELLO"));
+    printf("substr: %s, lower: %s\n", h.Substr(6, 5), "MiXeD".Lower());
 
     /* split / join */
-    List<String> *parts = "a,b,c".split(",");
+    List<String> *parts = "a,b,c".Split(",");
     defer delete parts;
-    printf("%d parts, joined: %s\n", parts.Count(), parts.join(" | "));
+    printf("%d parts, joined: %s\n", parts.Count(), parts.Join(" | "));
 
-    /* == / != compare text, the same rule as equals() */
+    /* == / != compare text, the same rule as Equals() */
     String x = "abc";
     String y = (String) "ab" + "c";
-    printf("equals %d, == %d, != %d, strcmp %d\n", x.equals(y), x == y, x != y, strcmp(x, y));
+    printf("equals %d, == %d, != %d, strcmp %d\n", x.Equals(y), x == y, x != y, strcmp(x, y));
 
     int sw = 0;
     switch (y) {

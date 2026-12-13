@@ -9,19 +9,19 @@ static Chan<long> *out;
 static atomic_long total;
 
 void produce(long n) {
-    for (long i = 1; i <= n; i++) in->send(i);    /* parks the fiber when full */
-    in->close();
+    for (long i = 1; i <= n; i++) in.Send(i);      /* parks the fiber when full */
+    in.Close();
 }
 
 void square(void) {
     long v = 0;
-    while (in->recv(&v)) { out->send(v * v); await; }   /* await: yield */
-    out->close();
+    while (in.Recv(&v)) { out.Send(v * v); await; }     /* await: yield */
+    out.Close();
 }
 
 void sink(void) {
     long v = 0;
-    while (out->recv(&v)) atomic_fetch_add(&total, v);
+    while (out.Recv(&v)) atomic_fetch_add(&total, v);
 }
 
 int main(void) {
@@ -37,8 +37,8 @@ int main(void) {
     cy_sched_shutdown();
 
     auto ch = new Chan<int>(1);
-    ch->close();
-    try { ch->send(1); } catch (RuntimeException e) { printf("send after close: %s\n", e.Message); }
+    ch.Close();
+    try { ch.Send(1); } catch (RuntimeException e) { printf("send after close: %s\n", e.Message); }
     delete ch;
     return 0;
 }

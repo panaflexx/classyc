@@ -14,7 +14,7 @@ static void *worker(void *arg) {
     for (int i = 0; i < 1000; i++) {
         String n = shared.Name;            /* refcounts are atomic: safe to share */
         calls++;
-        atomic_fetch_add(&total, n.length());
+        atomic_fetch_add(&total, n.Length());
     }
     return (void *) (intptr_t) calls;
 }

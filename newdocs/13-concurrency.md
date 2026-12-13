@@ -8,8 +8,8 @@ Snippets: [`fibers.cy`](snippets/fibers.cy),
 ```c
 #include "chan.h"
 
-void produce(long n) { for (long i = 1; i <= n; i++) in->send(i); in->close(); }
-void square(void)    { long v; while (in->recv(&v)) { out->send(v * v); await; } out->close(); }
+void produce(long n) { for (long i = 1; i <= n; i++) in.Send(i); in.Close(); }
+void square(void)    { long v; while (in.Recv(&v)) { out.Send(v * v); await; } out.Close(); }
 
 in = new Chan<long>(8);       // buffered; Chan<T>() is unbuffered (rendezvous)
 go produce(10);               // spawn a fiber: a direct call of a plain function
@@ -21,11 +21,10 @@ cy_sched_shutdown();
 - `go f(args)` takes a plain function call (wrap methods in a function),
   up to 8 arguments.
 - `await;` yields. Channel operations park the fiber, not the thread.
-- `recv(&v)` returns 0 once the channel is closed and drained.
-- `send` on a closed channel throws `RuntimeException("send on closed
+- `Recv(&v)` returns 0 once the channel is closed and drained.
+- `Send` on a closed channel throws `RuntimeException("send on closed
   channel")`; closing twice throws.
 - Without `-ffibers`, `go` / `await` are errors ("use -ffibers to enable").
-- The `Chan` methods are lowercase (`send`, `recv`, `close`).
 
 The snippet ran 20 times without a difference.
 

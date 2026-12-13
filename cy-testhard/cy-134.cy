@@ -10,44 +10,44 @@ int main() {
     String emoji = "🎉🎊🎈";
     String mixed = "Hello 世界 😊 café";
 
-    printf("ascii: len=%zu '%s'\n", ascii.length(), ascii);
-    printf("latin1: len=%zu '%s'\n", latin1.length(), latin1);
-    printf("cyrillic: len=%zu '%s'\n", cyrillic.length(), cyrillic);
-    printf("cjk: len=%zu '%s'\n", cjk.length(), cjk);
-    printf("emoji: len=%zu '%s'\n", emoji.length(), emoji);
-    printf("mixed: len=%zu '%s'\n", mixed.length(), mixed);
+    printf("ascii: len=%zu '%s'\n", ascii.Length(), ascii);
+    printf("latin1: len=%zu '%s'\n", latin1.Length(), latin1);
+    printf("cyrillic: len=%zu '%s'\n", cyrillic.Length(), cyrillic);
+    printf("cjk: len=%zu '%s'\n", cjk.Length(), cjk);
+    printf("emoji: len=%zu '%s'\n", emoji.Length(), emoji);
+    printf("mixed: len=%zu '%s'\n", mixed.Length(), mixed);
 
     // Find with Unicode
-    printf("find 世: %zu\n", mixed.find("世"));
-    printf("find 😊: %zu\n", mixed.find("😊"));
-    printf("find xyz: %zu\n", mixed.find("xyz"));
+    printf("find 世: %zu\n", mixed.Find("世"));
+    printf("find 😊: %zu\n", mixed.Find("😊"));
+    printf("find xyz: %zu\n", mixed.Find("xyz"));
 
     // Replace with Unicode
-    String replaced = mixed.replace("世界", "World").replace("😊", ":)");
+    String replaced = mixed.Replace("世界", "World").Replace("😊", ":)");
     printf("replaced: '%s'\n", replaced);
 
     // Substr with Unicode (byte-based)
-    String sub = mixed.substr(0, 10);
+    String sub = mixed.Substr(0, 10);
     printf("substr(0,10): '%s'\n", sub);
 
     // Split/Join with Unicode
     String csv = "a,b,c,世界,😊";
-    auto parts = csv.split(",");
+    auto parts = csv.Split(",");
     printf("split parts: %d\n", parts->Count());
     for (auto p in parts) printf("  '%s'\n", p);
-    String joined = parts->join("|");
+    String joined = parts->Join("|");
     printf("joined: '%s'\n", joined);
 
     // Upper/Lower with Unicode
-    String upper = mixed.upper();
-    String lower = mixed.lower();
+    String upper = mixed.Upper();
+    String lower = mixed.Lower();
     printf("upper: '%s'\n", upper);
     printf("lower: '%s'\n", lower);
 
     // Trim with Unicode whitespace
     String with_spaces = "  \t\n  hello  \n\t  ";
-    String trimmed = with_spaces.trim();
-    printf("trimmed: '%s' (len=%zu)\n", trimmed, trimmed.length());
+    String trimmed = with_spaces.Trim();
+    printf("trimmed: '%s' (len=%zu)\n", trimmed, trimmed.Length());
 
     return 0;
 }

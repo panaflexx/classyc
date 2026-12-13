@@ -556,21 +556,48 @@ static void midopt_collect_uses (c2m_ctx_t c2m_ctx, node_t n, node_t class_tag) 
     if (ce->type != NULL && ce->bind_p) midopt_keep_bind_type (c2m_ctx, ce->type, POS (n), 0);
   }
 
-  /* new T{e1,e2,...} → gen emits ctor + Add(ei) per element (no N_CALL for Add). */
-  if (n->code == N_NEW && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
-    struct expr *ne = (struct expr *) n->attr;
-    node_t type_id = NL_HEAD (n->u.ops);
-    node_t arg_list = type_id != NULL ? NL_NEXT (type_id) : NULL;
-    node_t init_list = arg_list != NULL ? NL_NEXT (arg_list) : NULL;
-    struct type *cls = NULL;
+  /* f"{obj}" / String + obj (N_CONCAT): gen calls obj.ToString() directly. */
+  if (n->code == N_CONCAT) {
+    for (node_t ch = NL_HEAD (n->u.ops); ch != NULL; ch = NL_NEXT (ch)) {
+      struct expr *ce = (ch->attr != NULL && ch->attr != (void *) ((intptr_t) -1)) ? ch->attr : NULL;
+      struct type *ct = ce != NULL ? ce->type : NULL;
+      struct type *nin = NULL;
+      node_t cls = NULL;
+      if (nullable_class_info (ct, &nin)) ct = nin;
+      if (ct != NULL && ct->mode == TM_CLASS) cls = ct->u.tag_type;
+      else if (ct != NULL && ct->mode == TM_PTR && ct->u.ptr_type != NULL
+               && ct->u.ptr_type->mode == TM_CLASS)
+        cls = ct->u.ptr_type->u.tag_type;
+      if (cls != NULL) {
+        node_t m = find_class_tostring_method (c2m_ctx, cls, NULL);
+        if (m != NULL) midopt_mark_keep (m);
+      }
+    }
+  }
 
-    if (ne->type != NULL && ne->type->mode == TM_PTR && ne->type->u.ptr_type != NULL
-        && ne->type->u.ptr_type->mode == TM_CLASS)
-      cls = ne->type->u.ptr_type;
-    if (cls != NULL && cls->u.tag_type != NULL && init_list != NULL
-        && init_list->code == N_LIST) {
-      node_t m = find_class_protocol_method (c2m_ctx, cls->u.tag_type, "Add", 1, POS (n));
-      if (m) midopt_mark_keep (m);
+  /* new T{e1,e2,...} / new T(...) { .P = v } / value T(...) { .P = v }:
+     keep Add(ei) and any property setters referenced by object initializers. */
+  if ((n->code == N_NEW || n->code == N_CALL)
+      && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
+    struct expr *ne = (struct expr *) n->attr;
+    node_t first = NL_HEAD (n->u.ops);
+    node_t arg_list = first != NULL ? NL_NEXT (first) : NULL;
+    node_t init_list = arg_list != NULL ? NL_NEXT (arg_list) : NULL;
+
+    if (init_list != NULL && init_list->code == N_LIST) {
+      node_t first_init = NL_HEAD (init_list->u.ops);
+      if (first_init != NULL && first_init->code == N_FIELD_ID) {
+        for (node_t el = first_init; el != NULL; el = NL_NEXT (el))
+          if (el->attr != NULL && el->attr != (void *) ((intptr_t) -1)
+              && ((node_t) el->attr)->code == N_FUNC_DEF)
+            midopt_mark_keep ((node_t) el->attr);
+      } else if (n->code == N_NEW && ne->type != NULL && ne->type->mode == TM_PTR
+                 && ne->type->u.ptr_type != NULL && ne->type->u.ptr_type->mode == TM_CLASS
+                 && ne->type->u.ptr_type->u.tag_type != NULL) {
+        node_t m = find_class_protocol_method (c2m_ctx, ne->type->u.ptr_type->u.tag_type,
+                                               "Add", 1, POS (n));
+        if (m) midopt_mark_keep (m);
+      }
     }
   }
 
@@ -2192,12 +2219,12 @@ static const char *const midopt_safe_methods[] = {
   "LastMut", "GetOr", "TryGet", "FirstOr", "LastOr", "IndexOf", "LastIndexOf",
   "Contains", "FindIndex", "Find", "FindOr", "Any", "All", "CountWhere",
   "ForEach", "View", "ToArray", "CopyTo", "Equals", "ToJson", "ToString",
-  "to_string", "ToJsonArray", "StringsToJsonArray", "IntsToJsonArray",
+  "ToJsonArray", "StringsToJsonArray", "IntsToJsonArray",
   "ToArrayDict", "ToDict", "ToJsonArrayBy", "ToDictBy", "Add", "Insert",
   "Concat", "AddRange", "InsertRange", "EnsureCapacity", "Set", "Sort",
   "Reverse", "TrimExcess", "Copy", "Slice", "Plus", "Distinct", "Filter",
   "Where", "Map", "Select", "SelectString", "Take", "Skip", "Repeat", "Range",
-  "FromJson", "FromView", "owns",
+  "FromJson", "FromView", "Owns",
   /* Set */
   "Union", "Intersect", "Difference", "IsSubsetOf",
   /* Map */
@@ -2205,7 +2232,7 @@ static const char *const midopt_safe_methods[] = {
   "WhereValues", "SelectValues", "SelectKeys", "GroupBy", "Keys", "Values",
   "ContainsValue", "insert_new_at", "find_slot", "find_index", "ensure_table",
   "grow_table", "init_storage", "destroy_key_at", "destroy_val_at",
-  "ownsValues", "ownsKeys", "KeyAt", "ValAt", "ValMut", NULL
+  "OwnsValues", "OwnsKeys", "KeyAt", "ValAt", "ValMut", NULL
 };
 
 static int midopt_method_safe_p (const char *nm) {
@@ -3074,7 +3101,7 @@ static const char *const midopt_pure_coll_methods[] = {
   "Get", "Count", "IsEmpty", "Capacity", "First", "Last", "FirstOr", "LastOr",
   "GetOr", "TryGet", "IndexOf", "LastIndexOf", "Contains", "FindIndex", "Find",
   "FindOr", "Any", "All", "CountWhere", "ForEach", "Equals", "View", "ToArray",
-  "CopyTo", "ToJson", "ToString", "to_string", "ToJsonArray",
+  "CopyTo", "ToJson", "ToString", "ToJsonArray",
   "StringsToJsonArray", "IntsToJsonArray", "ToArrayDict", "ToDict",
   "ToJsonArrayBy", "ToDictBy", "Copy", "Slice", "Plus", "Distinct", "Filter",
   "Where", "Map", "Select", "SelectString", "Take", "Skip", "FromJson",
