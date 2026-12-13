@@ -1881,6 +1881,14 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
 
   if (callee != NULL && callee->code == N_ID) callee_name = callee->u.s.s;
 
+  /* Compiler ownership/channel intrinsics don't escape managed pointer bindings. */
+  if (callee_name != NULL
+      && (strcmp (callee_name, "__take") == 0 || strcmp (callee_name, "__share") == 0
+          || strcmp (callee_name, "__adopt") == 0 || strcmp (callee_name, "__destroy") == 0
+          || strcmp (callee_name, "__copy") == 0 || strcmp (callee_name, "__chan_hold") == 0
+          || strcmp (callee_name, "__chan_take") == 0))
+    return;
+
   if (arg_list == NULL || arg_list->code != N_LIST) return;
 
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);

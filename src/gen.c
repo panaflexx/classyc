@@ -59,6 +59,15 @@ DEF_VARR (MIR_op_t);
 DEF_VARR (case_t);
 DEF_HTAB (MIR_item_t);
 
+typedef struct cold_trap {
+  MIR_label_t label;
+  long reason;
+  MIR_op_t file_op;
+  long line;
+} cold_trap_t;
+
+DEF_VARR (cold_trap_t);
+
 struct gen_ctx {
   op_t zero_op, one_op, minus_one_op;
   MIR_item_t curr_func;
@@ -256,6 +265,8 @@ struct gen_ctx {
   int hoist_n;
   VARR (MIR_op_t) * call_ops, *ret_ops, *switch_ops;
   VARR (case_t) * switch_cases;
+  VARR (cold_trap_t) * cold_traps;
+  size_t cold_trap_base;
   int curr_mir_proto_num;
   HTAB (MIR_item_t) * proto_tab;
   VARR (node_t) * node_stack;
@@ -503,6 +514,8 @@ struct gen_ctx {
 #define ret_ops gen_ctx->ret_ops
 #define switch_ops gen_ctx->switch_ops
 #define switch_cases gen_ctx->switch_cases
+#define cold_traps gen_ctx->cold_traps
+#define cold_trap_base gen_ctx->cold_trap_base
 #define curr_mir_proto_num gen_ctx->curr_mir_proto_num
 #define proto_tab gen_ctx->proto_tab
 #define node_stack gen_ctx->node_stack
@@ -3281,40 +3294,70 @@ static MIR_op_t guard_file_op (c2m_ctx_t c2m_ctx) {
   return MIR_new_ref_op (ctx, guard_fname_item);
 }
 
-/* Guard: if ptr_op == 0 (NULL), call _safety_trap(2, 0, line).
+/* Return a deferred cold-trap label for _safety_trap(reason, file_op, line),
+   deduplicating identical traps within the current function.  Moving trap calls
+   out of line to function exit keeps hot loops free of calls (preserving
+   caller-saved registers and LICM in MIR) and removes inline merge diamonds. */
+static MIR_label_t get_cold_trap_label (c2m_ctx_t c2m_ctx, long reason, MIR_op_t file_op,
+                                        long line) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  size_t n = VARR_LENGTH (cold_trap_t, cold_traps);
+  for (size_t i = cold_trap_base; i < n; i++) {
+    cold_trap_t *ct = &VARR_ADDR (cold_trap_t, cold_traps)[i];
+    if (ct->reason == reason && ct->line == line && ct->file_op.mode == file_op.mode
+        && (file_op.mode != MIR_OP_REF || ct->file_op.u.ref == file_op.u.ref))
+      return ct->label;
+  }
+  cold_trap_t ct;
+  ct.label = MIR_new_label (ctx);
+  ct.reason = reason;
+  ct.file_op = file_op;
+  ct.line = line;
+  VARR_PUSH (cold_trap_t, cold_traps, ct);
+  return ct.label;
+}
+
+static void flush_cold_traps (c2m_ctx_t c2m_ctx, int use_jret_p) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  size_t n = VARR_LENGTH (cold_trap_t, cold_traps);
+  (void) use_jret_p;
+  if (n <= cold_trap_base) return;
+  safety_ensure_imports (c2m_ctx);
+  /* Emit cold traps AFTER the function's MIR_RET without a trailing MIR_RET:
+     - MIR's build_func_cfg recognizes _safety_trap as noreturn (no fall-through
+       edge; routes straight to exit_bb).
+     - MIR's process_inlines automatically sinks everything after MIR_RET into
+       the caller's cold_insns tail, so inlined traps never land in hot loops. */
+  for (size_t i = cold_trap_base; i < n; i++) {
+    cold_trap_t ct = VARR_GET (cold_trap_t, cold_traps, i);
+    MIR_op_t trap_args[3];
+    emit_label_insn_opt (c2m_ctx, ct.label);
+    trap_args[0] = MIR_new_int_op (ctx, ct.reason);
+    trap_args[1] = ct.file_op;
+    trap_args[2] = MIR_new_int_op (ctx, ct.line);
+    gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
+  }
+  VARR_TRUNC (cold_trap_t, cold_traps, cold_trap_base);
+}
+
+/* Guard: if ptr_op == 0 (NULL), branch to cold _safety_trap(2, file, line).
    ptr_op must already be an I64 register (use force_reg before calling). */
 static void gen_null_check (c2m_ctx_t c2m_ctx, op_t ptr_op, long line) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
-  MIR_label_t ok_label = MIR_new_label (ctx);
-  MIR_op_t trap_args[3];
-  safety_ensure_imports (c2m_ctx);
-  /* BNE ok_label, ptr, 0 -- skip trap if ptr != NULL */
-  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
-         ptr_op.mir_op, zero_op.mir_op);
-  trap_args[0] = MIR_new_int_op (ctx, 2); /* reason: null-ptr */
-  trap_args[1] = guard_file_op (c2m_ctx);
-  trap_args[2] = MIR_new_int_op (ctx, line);
-  gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
-  emit_label_insn_opt (c2m_ctx, ok_label);
+  MIR_label_t trap_label = get_cold_trap_label (c2m_ctx, 2, guard_file_op (c2m_ctx), line);
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, trap_label), ptr_op.mir_op, zero_op.mir_op);
 }
 
-/* Guard: if divisor_op == 0, call _safety_trap(3, 0, line) (div-by-zero).
+/* Guard: if divisor_op == 0, branch to cold _safety_trap(3, file, line) (div-by-zero).
    divisor_op must be an I64 register.  Integer types only. */
 static void gen_div_zero_check (c2m_ctx_t c2m_ctx, op_t divisor_op, long line) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
-  MIR_label_t ok_label = MIR_new_label (ctx);
-  MIR_op_t trap_args[3];
-  safety_ensure_imports (c2m_ctx);
-  /* BNE ok_label, divisor, 0 -- skip trap if divisor != 0 */
-  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
-         divisor_op.mir_op, zero_op.mir_op);
-  trap_args[0] = MIR_new_int_op (ctx, 3); /* reason: arithmetic */
-  trap_args[1] = guard_file_op (c2m_ctx);
-  trap_args[2] = MIR_new_int_op (ctx, line);
-  gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
-  emit_label_insn_opt (c2m_ctx, ok_label);
+  MIR_label_t trap_label = get_cold_trap_label (c2m_ctx, 3, guard_file_op (c2m_ctx), line);
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, trap_label), divisor_op.mir_op, zero_op.mir_op);
 }
 
 /* Guard: signed INT_MIN / -1 (and % ) overflow, which raises SIGFPE on x86.
@@ -3323,41 +3366,25 @@ static void gen_div_zero_check (c2m_ctx_t c2m_ctx, op_t divisor_op, long line) {
    INT32_MIN case is represented correctly as a negative I64). */
 static void gen_div_overflow_check (c2m_ctx_t c2m_ctx, op_t dividend_op, op_t divisor_op,
                                     long long min_val, long line) {
-  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   MIR_label_t ok_label = MIR_new_label (ctx);
-  MIR_op_t trap_args[3];
-  safety_ensure_imports (c2m_ctx);
+  MIR_label_t trap_label = get_cold_trap_label (c2m_ctx, 3, guard_file_op (c2m_ctx), line);
   /* if divisor != -1 -> safe */
   emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
          divisor_op.mir_op, MIR_new_int_op (ctx, -1));
-  /* divisor == -1: if dividend != min_val -> safe */
-  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, ok_label),
+  /* divisor == -1: if dividend == min_val -> trap */
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, trap_label),
          dividend_op.mir_op, MIR_new_int_op (ctx, min_val));
-  trap_args[0] = MIR_new_int_op (ctx, 3); /* reason: arithmetic */
-  trap_args[1] = guard_file_op (c2m_ctx);
-  trap_args[2] = MIR_new_int_op (ctx, line);
-  gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
   emit_label_insn_opt (c2m_ctx, ok_label);
 }
 
-/* Guard: if (uint64_t)idx_op >= len_op, call _safety_trap(1, 0, line).
+/* Guard: if (uint64_t)idx_op >= len_op, branch to cold _safety_trap(1, file, line).
    Callers that want negative-signed-index protection must emit
    a BGE guard before calling this helper. */
 static void gen_oob_check (c2m_ctx_t c2m_ctx, op_t idx_op, MIR_op_t len_op, long line) {
-  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
-  MIR_label_t ok_label = MIR_new_label (c2m_ctx->ctx);
-  MIR_op_t trap_args[3];
-  safety_ensure_imports (c2m_ctx);
-  /* UBLT ok_label, idx, len -- if (unsigned)idx < len skip trap (safe) */
-  emit3 (c2m_ctx, MIR_UBLT, MIR_new_label_op (c2m_ctx->ctx, ok_label),
-         idx_op.mir_op, len_op);
-  trap_args[0] = MIR_new_int_op (c2m_ctx->ctx, 1); /* reason: out-of-bounds */
-  trap_args[1] = guard_file_op (c2m_ctx);
-  trap_args[2] = MIR_new_int_op (c2m_ctx->ctx, line);
-  gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
-  emit_label_insn_opt (c2m_ctx, ok_label);
+  MIR_label_t trap_label = get_cold_trap_label (c2m_ctx, 1, guard_file_op (c2m_ctx), line);
+  emit3 (c2m_ctx, MIR_UBGE, MIR_new_label_op (ctx, trap_label), idx_op.mir_op, len_op);
 }
 
 /* Set by N_ADDR when its operand is N_IND: `&a[n]` is a valid one-past-end
@@ -3514,52 +3541,27 @@ static void gen_c_array_oob (c2m_ctx_t c2m_ctx, node_t r, node_t arr, struct typ
 }
 
 /* Guard: shift count must be in [0, width_bits).  C11 §6.5.7/3 — negative or
-   >= width is UB.  Emits _safety_trap(5, …) (shift out of range).
+   >= width is UB.  Emits cold _safety_trap(5, …) (shift out of range).
    count_op must be an I64 register.  width_bits is 8/16/32/64. */
 static void gen_shift_range_check (c2m_ctx_t c2m_ctx, op_t count_op, int width_bits, long line) {
-  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
-  MIR_label_t ok_label = MIR_new_label (ctx);
-  MIR_label_t trap_label = MIR_new_label (ctx);
-  MIR_op_t trap_args[3];
   op_t cnt = force_reg (c2m_ctx, count_op, MIR_T_I64);
-  safety_ensure_imports (c2m_ctx);
-  /* if count < 0 → trap */
-  emit3 (c2m_ctx, MIR_BLT, MIR_new_label_op (ctx, trap_label), cnt.mir_op, zero_op.mir_op);
-  /* if count >= width → trap; else ok */
-  emit3 (c2m_ctx, MIR_BGE, MIR_new_label_op (ctx, trap_label), cnt.mir_op,
+  MIR_label_t trap_label = get_cold_trap_label (c2m_ctx, 5, guard_file_op (c2m_ctx), line);
+  /* Single unsigned compare: (uint64_t)cnt >= width_bits catches both < 0 and >= width. */
+  emit3 (c2m_ctx, MIR_UBGE, MIR_new_label_op (ctx, trap_label), cnt.mir_op,
          MIR_new_int_op (ctx, width_bits));
-  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, ok_label));
-  emit_label_insn_opt (c2m_ctx, trap_label);
-  trap_args[0] = MIR_new_int_op (ctx, 5); /* reason: shift out of range */
-  trap_args[1] = guard_file_op (c2m_ctx);
-  trap_args[2] = MIR_new_int_op (ctx, line);
-  gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
-  emit_label_insn_opt (c2m_ctx, ok_label);
 }
 
-/* Guard: if size_op <= 0, call _safety_trap(3, 0, line) (arithmetic).
+/* Guard: if size_op <= 0, branch to cold _safety_trap(3, file, line) (arithmetic).
    Prevents negative/zero VLA sizes from reaching alloca (UB per C99/C11).
    size_op must be an I64 register.  Emitted only under -fexceptions. */
 static void gen_vla_size_check (c2m_ctx_t c2m_ctx, op_t size_op, long line) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
-  MIR_label_t ok_label = MIR_new_label (ctx);
-  MIR_op_t trap_args[3];
-  /* Always force to a fresh I64 reg so the subsequent BGT uses signed comparison
-     semantics even if the alloca size came from a size_t (U64) multiply.  Negative
-     VLA dim produces negative bits that we must detect as <=0. */
   op_t sz = get_new_temp (c2m_ctx, MIR_T_I64);
   emit2 (c2m_ctx, MIR_MOV, sz.mir_op, size_op.mir_op);
-  safety_ensure_imports (c2m_ctx);
-  /* BGT ok_label, size, 0  -- skip trap if size > 0 */
-  emit3 (c2m_ctx, MIR_BGT, MIR_new_label_op (ctx, ok_label),
-         sz.mir_op, zero_op.mir_op);
-  trap_args[0] = MIR_new_int_op (ctx, 3); /* reason: arithmetic */
-  trap_args[1] = guard_file_op (c2m_ctx);
-  trap_args[2] = MIR_new_int_op (ctx, line);
-  gen_rt_call_void (c2m_ctx, safety_trap_proto, safety_trap_item, 3, trap_args);
-  emit_label_insn_opt (c2m_ctx, ok_label);
+  MIR_label_t trap_label = get_cold_trap_label (c2m_ctx, 3, guard_file_op (c2m_ctx), line);
+  emit3 (c2m_ctx, MIR_BLE, MIR_new_label_op (ctx, trap_label), sz.mir_op, zero_op.mir_op);
 }
 
 /* Guard: if obj_op == 0 after a `new` allocation, throw RuntimeException("out of memory").
@@ -4454,6 +4456,8 @@ static MIR_item_t ensure_class_static_dict (c2m_ctx_t c2m_ctx, node_t class_node
   {
     MIR_item_t saved_func = curr_func;
     int saved_reg_free_mark = reg_free_mark;
+    size_t saved_trap_base = cold_trap_base;
+    cold_trap_base = VARR_LENGTH (cold_trap_t, cold_traps);
     char init_name[300];
     snprintf (init_name, sizeof init_name, "__dict_init_class_%s_%s", cls, member_name);
     reg_free_mark = 0;
@@ -4469,7 +4473,9 @@ static MIR_item_t ensure_class_static_dict (c2m_ctx_t c2m_ctx, node_t class_node
              MIR_new_mem_op (ctx, MIR_T_I64, 0, addr_temp.mir_op.u.reg, 0, 1), obj.mir_op);
     }
     emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
+    flush_cold_traps (c2m_ctx, FALSE);
     MIR_finish_func (ctx);
+    cold_trap_base = saved_trap_base;
     HTAB_CLEAR (reg_var_t, reg_var_tab);
     curr_func = saved_func;
     reg_free_mark = saved_reg_free_mark;
@@ -10656,13 +10662,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       break;
     }
-    /* Inline fabs/fabsf as a sign-bit clear through an 8/4-byte frame slot.
-       A libm call costs ~20 insns through the PLT and, worse, clobbers all
-       caller-saved regs, forcing RA spill/restore around every call site in
-       hot loops (oggenc bark_noise_hybridmp).  The pun is ~6 insns and looks
-       like plain memory traffic to the RA.  Only when the name resolves to an
-       extern function *declaration*: a user-defined fabs (N_FUNC_DEF), a
-       shadowing variable, or a function pointer keeps the call. */
+    /* Lower fabs/fabsf directly to MIR_DABS/MIR_FABS (1-cycle hardware `fabs`
+       on aarch64, `andpd`/`andps` on x86_64) — avoids both libm PLT calls and
+       stack bit-pun store-to-load forwarding stalls.  Only when the name
+       resolves to an extern function declaration (not user-defined/shadowed). */
     if (func->code == N_ID && !call_expr->builtin_call_p && type != NULL
         && (strcmp (func->u.s.s, "fabs") == 0 || strcmp (func->u.s.s, "fabsf") == 0)) {
       struct expr *fexpr = func->attr;
@@ -10677,9 +10680,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           && type->mode == TM_BASIC && type->u.basic_type == want_bt && arg != NULL
           && NL_NEXT (arg) == NULL && at != NULL && scalar_type_p (at)) {
         MIR_type_t ft = dbl_p ? MIR_T_D : MIR_T_F;
-        mir_size_t disp = gen_frame_scratch8 (c2m_ctx);
-        op_t v, addr, i;
-        MIR_op_t fmem, imem;
+        op_t v;
 
         v = gen (c2m_ctx, arg, NULL, NULL, TRUE, NULL, NULL);
         v = promote (c2m_ctx, v, ft, FALSE);
@@ -10688,24 +10689,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           emit2 (c2m_ctx, dbl_p ? MIR_DMOV : MIR_FMOV, vr.mir_op, v.mir_op);
           v = vr;
         }
-        addr = get_new_temp (c2m_ctx, MIR_T_I64);
-        emit3 (c2m_ctx, MIR_ADD, addr.mir_op,
-               MIR_new_reg_op (ctx, MIR_reg (ctx, FP_NAME, curr_func->u.func)),
-               MIR_new_int_op (ctx, (long long) disp));
-        fmem = MIR_new_mem_op (ctx, ft, 0, addr.mir_op.u.reg, 0, 1);
-        imem = MIR_new_mem_op (ctx, dbl_p ? MIR_T_I64 : MIR_T_I32, 0, addr.mir_op.u.reg, 0, 1);
-        emit2 (c2m_ctx, dbl_p ? MIR_DMOV : MIR_FMOV, fmem, v.mir_op);
-        i = get_new_temp (c2m_ctx, MIR_T_I64);
-        emit2 (c2m_ctx, MIR_MOV, i.mir_op, imem);
-        if (dbl_p) { /* 0x7fff… does not fit an imm32: shift the sign bit out */
-          emit3 (c2m_ctx, MIR_LSH, i.mir_op, i.mir_op, MIR_new_int_op (ctx, 1));
-          emit3 (c2m_ctx, MIR_URSH, i.mir_op, i.mir_op, MIR_new_int_op (ctx, 1));
-        } else {
-          emit3 (c2m_ctx, MIR_ANDS, i.mir_op, i.mir_op, MIR_new_int_op (ctx, 0x7fffffff));
-        }
-        emit2 (c2m_ctx, MIR_MOV, imem, i.mir_op);
         res = get_new_temp (c2m_ctx, ft);
-        emit2 (c2m_ctx, dbl_p ? MIR_DMOV : MIR_FMOV, res.mir_op, fmem);
+        emit2 (c2m_ctx, dbl_p ? MIR_DABS : MIR_FABS, res.mir_op, v.mir_op);
         break;
       }
     }
@@ -11861,6 +11846,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             /* Save current function context and register state */
             MIR_item_t saved_func = curr_func;
             int saved_reg_free_mark = reg_free_mark;
+            size_t saved_trap_base = cold_trap_base;
+            cold_trap_base = VARR_LENGTH (cold_trap_t, cold_traps);
             char init_name[256];
             snprintf (init_name, sizeof init_name, "__dict_init_%s", name);
             reg_free_mark = 0;
@@ -11881,7 +11868,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                      obj.mir_op);
             }
             emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
+            flush_cold_traps (c2m_ctx, FALSE);
             MIR_finish_func (ctx);
+            cold_trap_base = saved_trap_base;
             /* Restore gen state: clear reg vars from init func */
             HTAB_CLEAR (reg_var_t, reg_var_tab);
             curr_func = saved_func;
@@ -12338,6 +12327,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       DLIST_REMOVE (MIR_insn_t, slow_code_part, insn);
       DLIST_APPEND (MIR_insn_t, curr_func->u.func->insns, insn);
     }
+    flush_cold_traps (c2m_ctx, jump_ret_p);
     // RSD Ensure all function references in instructions are valid
     for (MIR_insn_t insn = DLIST_HEAD(MIR_insn_t, curr_func->u.func->insns);
          insn != NULL; insn = DLIST_NEXT(MIR_insn_t, insn)) {
@@ -14346,6 +14336,7 @@ static void gen_finish (c2m_ctx_t c2m_ctx) {
   if (ret_ops != NULL) VARR_DESTROY (MIR_op_t, ret_ops);
   if (switch_ops != NULL) VARR_DESTROY (MIR_op_t, switch_ops);
   if (switch_cases != NULL) VARR_DESTROY (case_t, switch_cases);
+  if (cold_traps != NULL) VARR_DESTROY (cold_trap_t, cold_traps);
   if (init_els != NULL) VARR_DESTROY (init_el_t, init_els);
   if (node_stack != NULL) VARR_DESTROY (node_t, node_stack);
   if (defer_stmts != NULL) VARR_DESTROY (node_t, defer_stmts);
@@ -14869,6 +14860,8 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (MIR_op_t, ret_ops, alloc, 8);
   VARR_CREATE (MIR_op_t, switch_ops, alloc, 128);
   VARR_CREATE (case_t, switch_cases, alloc, 64);
+  VARR_CREATE (cold_trap_t, cold_traps, alloc, 32);
+  cold_trap_base = 0;
   VARR_CREATE (init_el_t, init_els, alloc, 128);
   VARR_CREATE (node_t, node_stack, alloc, 8);
   VARR_CREATE (node_t, defer_stmts, alloc, 16);

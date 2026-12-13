@@ -983,6 +983,8 @@ static int midopt_expr_is_nonnull_const (node_t n) {
   return e->c.u_val != 0;
 }
 
+static const char *midopt_call_name (node_t n);
+
 /* Classify an rvalue expression's nullness without env (structural). */
 static enum midopt_null midopt_expr_nullness_struct (node_t n) {
   if (n == NULL) return MN_TOP;
@@ -990,6 +992,11 @@ static enum midopt_null midopt_expr_nullness_struct (node_t n) {
   /* N_NEW is *not* treated as NONNULL here: ownership/object-guards track
      MaybeOwned after conditional free; over-stamping SAFE would hide UAF. */
   if (n->code == N_STR || n->code == N_STR16 || n->code == N_STR32) return MN_NONNULL;
+  if (n->code == N_CALL) {
+    const char *cnm = midopt_call_name (n);
+    if (cnm != NULL && (strcmp (cnm, "alloca") == 0 || strcmp (cnm, "__builtin_alloca") == 0))
+      return MN_NONNULL;
+  }
   if (midopt_expr_is_null_const (n)) return MN_NULL;
   if (n->code == N_CAST) {
     node_t inner = NL_EL (n->u.ops, 1);
@@ -1696,6 +1703,19 @@ static void midopt_check_deref (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
       e->own_deref_class = DEREF_GUARD_SAFE;
       midopt_safety_n_elide++;
     }
+  } else if (nn == MN_TOP) {
+    /* Post-deref narrowing: if execution continues past a null-guarded deref,
+       recv is non-null on this path until reassigned.  midopt_set_null uses
+       midopt_env_get, which ignores globals/statics/volatiles/addr-taken. */
+    int checked_ptr = (n->code == N_DEREF || n->code == N_DEREF_FIELD);
+    if (!checked_ptr && n->code == N_IND && recv->attr != NULL) {
+      struct type *rt = ((struct expr *) recv->attr)->type;
+      checked_ptr = (rt != NULL && rt->mode == TM_PTR && rt->arr_type == NULL);
+    }
+    if (checked_ptr) {
+      node_t rdecl = midopt_id_decl (recv);
+      if (rdecl != NULL) midopt_set_null (env, rdecl, MN_NONNULL);
+    }
   }
 }
 
@@ -2067,11 +2087,11 @@ static void midopt_safety_expr (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *
             struct midopt_fact *f = midopt_env_find (env, decl);
             midopt_kill_sym_for (env, decl);
             if (f != NULL) {
-              f->nullness = MN_TOP;
+              /* Passing a pointer local by value cannot mutate the caller's
+                 pointer value (so nullness is preserved); only aliasing,
+                 ownership-uniqueness, and pointee length may change. */
               f->uniq_ptr_p = 0;
               f->heap_len_p = 0;
-              /* pointer *value* in the caller is unchanged; ival of a
-                 pointer local is unused.  Keep ival of integers: skip. */
             }
           }
         }
