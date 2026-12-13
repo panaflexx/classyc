@@ -24,6 +24,7 @@ String e = f"{ratio:.2f} {n:04d}";    // with a printf spec (02-language.md)
 `+` concatenates when **one operand is a String** (a `String` variable or
 a `(String)` cast); the other may be a String, a literal, a `char *`, a
 number, a class value/pointer with `ToString()`, or a nullable `T?`.
+`s += x` is `s = s + x`, on a variable, field, property or element.
 
 ### Automatic `.ToString()` in f-strings and `+`
 
@@ -112,10 +113,13 @@ default:
 }
 ```
 
+`<` `<=` `>` `>=` on a `String` order the **text** by bytes, which for
+UTF-8 is code point order (`"Z" < "a"`, `"z" < "é"`); a null String is
+`""`, and no locale rules apply.
+
 `s == 0`, `s == NULL`, and `s == (String) 0` are still null tests, not
 comparisons with `""`. `char *` compared with `char *`, and a `String`
-compared with a `char *` variable, still compare addresses. `<` `<=` `>`
-`>=` on Strings also still compare addresses.
+compared with a `char *` variable, still compare addresses.
 
 `List` / `Set` / `Map` compare String elements by content (`Contains`,
 `IndexOf`, keys), same as `==`.

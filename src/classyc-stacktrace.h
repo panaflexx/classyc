@@ -691,11 +691,67 @@ void classyc_stacktrace(void) {
     cstktr_writes("\033[1;31m=== End Stack Trace ===\033[0m\n\n");
 }
 
+/* The stack at the most recent original throw (cyexc.h capture hook): raw
+   return addresses up the frame-pointer chain, filtered when printed.  An
+   exception that passes through a cleanup frame (a destructor runs, then
+   it is rethrown) is reported from a shallower stack whose line is the
+   cleanup's; this keeps the throw's (bugs/032).  Capture is a few loads a
+   frame, so a program that throws and catches often pays little. */
+#define CSTKTR_EXC_MAX 256
+static _Thread_local uintptr_t cstktr_exc_pcs[CSTKTR_EXC_MAX];
+static _Thread_local int cstktr_exc_npcs;
+
+static void classyc_exc_capture(void) {
+    uintptr_t fp;
+#if defined(__GNUC__) || defined(__clang__)
+    fp = (uintptr_t)__builtin_frame_address(0);
+#else
+    extern void *cstktr_caller_frame_address(void);
+    fp = (uintptr_t)cstktr_caller_frame_address();
+#endif
+    int n = 0;
+    while (n < CSTKTR_EXC_MAX && fp >= 0x1000 && (fp & (sizeof(void *) - 1)) == 0) {
+        uintptr_t *frame = (uintptr_t *)fp;
+        if (frame[1] == 0) break;
+        cstktr_exc_pcs[n++] = frame[1];
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+    cstktr_exc_npcs = n;
+}
+
 /* Frames of an uncaught exception, printed under its "Unhandled ..." line
    (installed as the cyexc.h trace hook).  The exception runtime's own
-   frames are skipped, so the first line is the throw. */
+   frames are skipped, so the first line is the throw.  From the capture
+   when it reached JIT code, else from the stack as it is now. */
 static void classyc_exc_stacktrace(void) {
-    cstktr_walk_frames(0, 0, NULL, 1);
+    int n = cstktr_exc_npcs, seen_jit = 0, nframes = 0;
+    cstktr_exc_npcs = 0;
+    for (int i = 0; i < n && !seen_jit; i++) seen_jit = cstktr_is_jit_addr(cstktr_exc_pcs[i]);
+    if (!seen_jit) {
+        cstktr_walk_frames(0, 0, NULL, 1);
+        return;
+    }
+    cstktr_run_len = 0;
+    cstktr_printed = 0;
+    seen_jit = 0;
+    for (int i = 0; i < n; i++) {
+        uintptr_t pc = cstktr_exc_pcs[i];
+        if (cstktr_printed >= CSTKTR_MAX_FRAMES) {
+            cstktr_flush_run();
+            cstktr_writes("  ... (more frames not shown)\n");
+            break;
+        }
+        if (cstktr_is_jit_addr(pc)) {
+            seen_jit = 1;
+            cstktr_emit(pc, 1);
+            nframes++;
+        } else if (seen_jit) {
+            break; /* back in the driver */
+        }
+    }
+    cstktr_flush_run();
+    if (nframes == 0) cstktr_writes("  <no frames recovered>\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -765,6 +821,7 @@ static void classyc_install_crash_handlers(void) {
 static void classyc_register_jit_funcs(void *ctx) { (void)ctx; }
 static void classyc_install_crash_handlers(void) {}
 static void classyc_exc_stacktrace(void) {}
+static void classyc_exc_capture(void) {}
 __attribute__((used))
 void classyc_stacktrace(void) {}
 

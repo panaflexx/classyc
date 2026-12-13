@@ -40,8 +40,16 @@
  *     before delete) — there is no GC.
  *   - Parking never blocks the OS worker thread (try + yield internally),
  *     so unbuffered channels between fibers on one worker are safe.
- *   - Sending a String copies the pointer: detach / heap-copy before handoff
- *     if the sending fiber may release its arena.
+ *   - Ownership in flight (__chan_hold / __chan_take / __destroy):
+ *     · String / Func: in-flight values hold their own reference / cloned env,
+ *       and the receiver's scope takes it over on receive.
+ *     · Copyable class values (e.g. owning Strings, Funcs, or nested classes):
+ *       Send packs an owned deep copy; Recv destroys *out's previous value
+ *       before writing the new one (and leaves *out untouched on close/timeout).
+ *     · Move-only class values (destructors, List/Map/Set): Send takes over
+ *       the moved-in value directly; Recv destroys *out's old value first.
+ *     · Values still buffered when the channel is deleted (or rejected on a
+ *       failed send) are destroyed.
  *   - Throwing from send/close inside a fiber is supported in single-worker
  *     mode; the exception runtime is single-threaded (see cyfiber.h).
  */
@@ -64,28 +72,62 @@ class Chan<T> {
     }
 
     ~Chan() {
-        if (this->raw) cy_chan_dispose(this->raw);
+        if (this->raw) {
+            _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+            while (cy_chan_try_recv(this->raw, buf) == 1)
+                __destroy(*(T *)buf); /* undelivered */
+            cy_chan_dispose(this->raw);
+        }
     }
 
     /* Park until the value is sent.  Throws RuntimeException on send to a
        closed channel (Go panics). */
     void Send(T v) {
-        if (!cy_chan_send_park(this->raw, &v))
+        _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+        __chan_hold((T *)buf, v);
+        if (!cy_chan_send_park(this->raw, buf)) {
+            __destroy(*(T *)buf);
             throw new RuntimeException("send on closed channel");
+        }
     }
 
     /* Park until a value arrives; false once closed AND drained. */
     bool Recv(T *out) {
-        return cy_chan_recv_park(this->raw, out) != 0;
+        _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+        if (cy_chan_recv_park(this->raw, buf) == 0) return false;
+        __chan_take(out, (T *)buf);
+        return true;
     }
 
     /* Non-blocking: 1 transferred, 0 would-block, -1 closed. */
-    int TrySend(T v)    { return cy_chan_try_send(this->raw, &v); }
-    int TryRecv(T *out) { return cy_chan_try_recv(this->raw, out); }
+    int TrySend(T v) {
+        _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+        __chan_hold((T *)buf, v);
+        int r = cy_chan_try_send(this->raw, buf);
+        if (r != 1) __destroy(*(T *)buf);
+        return r;
+    }
+    int TryRecv(T *out) {
+        _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+        int r = cy_chan_try_recv(this->raw, buf);
+        if (r == 1) __chan_take(out, (T *)buf);
+        return r;
+    }
 
     /* Budgeted: 1 transferred, 0 timed out, -1 closed. */
-    int SendTimeout(T v, int ms)    { return cy_chan_send_timeout(this->raw, &v, ms); }
-    int RecvTimeout(T *out, int ms) { return cy_chan_recv_timeout(this->raw, out, ms); }
+    int SendTimeout(T v, int ms) {
+        _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+        __chan_hold((T *)buf, v);
+        int r = cy_chan_send_timeout(this->raw, buf, ms);
+        if (r != 1) __destroy(*(T *)buf);
+        return r;
+    }
+    int RecvTimeout(T *out, int ms) {
+        _Alignas(T) unsigned char buf[sizeof(T) > 0 ? sizeof(T) : 1];
+        int r = cy_chan_recv_timeout(this->raw, buf, ms);
+        if (r == 1) __chan_take(out, (T *)buf);
+        return r;
+    }
 
     /* Close the channel; receivers drain then see false.  Throws on
        double close (Go panics). */

@@ -34,10 +34,10 @@
  *     (_Thread_local), so try/catch works independently on every worker.
  *     A throw still unwinds only the CURRENT thread's stack: always catch
  *     inside the same fiber (or the same worker) that throws.
- *   - The String/object arenas are per-thread, and all fibers on one worker
- *     share that worker's arena.  String values sent through channels are raw
- *     pointers: `detach` (or heap-copy) a String before handing it to another
- *     fiber if the sender may release its arena, and `attach` on the receiver.
+ *   - Each fiber has its own String/object arenas (the arena hook below,
+ *     installed by cyfiber-arena.h where the String runtime lives), swapped
+ *     in while it runs.  Chan<String> holds a reference for a String in
+ *     flight (chan.h); a raw cy_chan_* user moves bare pointers.
  */
 #ifndef CLASSYC_CYFIBER_H
 #define CLASSYC_CYFIBER_H
@@ -66,6 +66,14 @@ void      cy_yield(void);               /* `await` target; safe to call outside 
 cy_fiber *cy_self(void);
 long      cy_fiber_outstanding(void);   /* number of live fibers */
 void      cy_sleep_ms(int ms);          /* fiber-friendly sleep (yields) */
+
+/* Per-fiber arenas.  The String and object arenas are per-thread stacks
+   released to a mark at scope exit, so fibers sharing a worker would free
+   each other's Strings.  The arena owner (cyfiber-arena.h) installs a hook
+   that swaps a fiber's own arena state in while it runs: op 0 when it is
+   resumed, 1 when it yields, 2 when it has finished (sweep and free). */
+typedef void (*cy_fiber_arena_fn)(void **state, int op);
+void      cy_fiber_set_arena_hook(cy_fiber_arena_fn fn);
 
 /* ── Channels (thin typed-by-size wrapper over cchan) ─────────────────────
    capacity 0 = unbuffered rendezvous (Go: make(chan T)), >0 = buffered.
@@ -111,6 +119,7 @@ void      cy_chan_dispose(cy_chan c);
 struct cy_fiber {
     mco_coro *co;
     int       worker;   /* pinned worker index (worker mode) */
+    void     *arena;    /* its String/object arena state (arena hook) */
 };
 
 struct cy_chan_impl {
@@ -142,6 +151,17 @@ static volatile int    g_cy_stop = 0;        /* workers may exit when drained */
 static volatile long   g_cy_next_worker = 0; /* round-robin spawn assignment */
 static int             g_cy_cursor = 0;      /* single-mode round-robin cursor */
 static int             g_cy_started = 0;     /* any fiber resumed (pins mode 1) */
+
+static cy_fiber_arena_fn g_cy_arena_hook = NULL;
+void cy_fiber_set_arena_hook (cy_fiber_arena_fn fn) { g_cy_arena_hook = fn; }
+
+/* Resume F with its own arenas installed (see cy_fiber_set_arena_hook). */
+static void cy_fiber_run (cy_fiber *f) {
+    if (g_cy_arena_hook != NULL) g_cy_arena_hook (&f->arena, 0);
+    mco_resume (f->co);
+    if (g_cy_arena_hook != NULL)
+        g_cy_arena_hook (&f->arena, mco_status (f->co) == MCO_DEAD ? 2 : 1);
+}
 
 /* ── Fiber entry ────────────────────────────────────────────────────────── */
 typedef struct {
@@ -177,7 +197,7 @@ static void *cy_worker_main (void *arg) {
     long w = (long) arg;
     int cursor = 0;
     for (;;) {
-        mco_coro *co = NULL;
+        cy_fiber *rf = NULL;
         int stop, none_mine;
         pthread_mutex_lock (&g_cy_lock);
         int n = g_cy_nfibers;
@@ -188,7 +208,7 @@ static void *cy_worker_main (void *arg) {
                 cy_fiber *f = g_cy_fibers[i];
                 if (f->worker != w) continue;
                 if (mco_status (f->co) == MCO_SUSPENDED) {
-                    co = f->co;
+                    rf = f;
                     cursor = i + 1;
                     break;
                 }
@@ -205,8 +225,8 @@ static void *cy_worker_main (void *arg) {
         none_mine = stop && !cy_worker_has_fibers_locked (w);
         pthread_mutex_unlock (&g_cy_lock);
         if (none_mine) break;
-        if (co != NULL) {
-            mco_resume (co);        /* fiber may spawn/yield — no lock held */
+        if (rf != NULL) {
+            cy_fiber_run (rf);      /* fiber may spawn/yield — no lock held */
             continue;
         }
         usleep (200);
@@ -216,7 +236,7 @@ static void *cy_worker_main (void *arg) {
 
 /* ── Single-thread scheduler step: reap dead, resume one (round-robin) ──── */
 static int cy_sched_step (void) {
-    mco_coro *co = NULL;
+    cy_fiber *rf = NULL;
     pthread_mutex_lock (&g_cy_lock);
     int n = g_cy_nfibers;
     if (n > 0) {
@@ -225,7 +245,7 @@ static int cy_sched_step (void) {
             int i = (g_cy_cursor + k) % n;
             cy_fiber *f = g_cy_fibers[i];
             if (mco_status (f->co) == MCO_SUSPENDED) {
-                co = f->co;
+                rf = f;
                 g_cy_cursor = i + 1;
                 break;
             }
@@ -238,9 +258,9 @@ static int cy_sched_step (void) {
         }
     }
     pthread_mutex_unlock (&g_cy_lock);
-    if (co != NULL) {
+    if (rf != NULL) {
         g_cy_started = 1;
-        mco_resume (co);
+        cy_fiber_run (rf);
         return 1;
     }
     return 0;

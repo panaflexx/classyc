@@ -9,9 +9,8 @@ exits 0 once fixed (`sh bugs/run-bugs.sh`).
 
 Open in [`bugs/`](../bugs/):
 
-- **025** — `String? o = s;` from a `String` *variable* fails in MIR
-  generation ("undeclared reg N of func main"). From a call (`String? o =
-  f();`) and for other types (`int? y = x;`) it works.
+- **034** — `#define` macros (both object-like and function-like) are not
+  expanded inside `f"..."` interpolation braces.
 
 Known gaps:
 

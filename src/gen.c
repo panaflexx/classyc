@@ -140,6 +140,7 @@ struct gen_ctx {
   MIR_item_t str_split_proto, str_split_item;
   MIR_item_t str_join_proto, str_join_item;
   MIR_item_t str_equals_proto, str_equals_item;
+  MIR_item_t str_compare_proto, str_compare_item;
   MIR_item_t str_detach_proto, str_detach_item;
   MIR_item_t str_attach_proto, str_attach_item;
   MIR_item_t str_own_proto, str_own_item;     /* c2m_str_own  — object-owned copy */
@@ -147,6 +148,7 @@ struct gen_ctx {
   /* String references: collection elements, and a char * made a String */
   MIR_item_t str_coll_adopt_proto, str_coll_adopt_item;
   MIR_item_t str_coll_drop_proto, str_coll_drop_item;
+  MIR_item_t str_coll_take_proto, str_coll_take_item;
   MIR_item_t str_coll_share_proto, str_coll_share_item;
   MIR_item_t str_from_proto, str_from_item; /* c2m_str_from — tracked copy */
   MIR_item_t str_dup_proto, str_dup_item;   /* c2m_str_dup  — untracked copy */
@@ -375,12 +377,16 @@ struct gen_ctx {
 #define str_join_item gen_ctx->str_join_item
 #define str_equals_proto gen_ctx->str_equals_proto
 #define str_equals_item gen_ctx->str_equals_item
+#define str_compare_proto gen_ctx->str_compare_proto
+#define str_compare_item gen_ctx->str_compare_item
 #define str_detach_proto gen_ctx->str_detach_proto
 #define str_detach_item gen_ctx->str_detach_item
 #define str_coll_adopt_proto gen_ctx->str_coll_adopt_proto
 #define str_coll_adopt_item gen_ctx->str_coll_adopt_item
 #define str_coll_drop_proto gen_ctx->str_coll_drop_proto
 #define str_coll_drop_item gen_ctx->str_coll_drop_item
+#define str_coll_take_proto gen_ctx->str_coll_take_proto
+#define str_coll_take_item gen_ctx->str_coll_take_item
 #define str_coll_share_proto gen_ctx->str_coll_share_proto
 #define str_coll_share_item gen_ctx->str_coll_share_item
 #define str_from_proto gen_ctx->str_from_proto
@@ -4557,6 +4563,7 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   rt_import (c2m_ctx, "c2m_str_split", NULL, &str_split_proto, &str_split_item, 1, "s delim");
   rt_import (c2m_ctx, "c2m_str_join", NULL, &str_join_proto, &str_join_item, 1, "list delim");
   rt_import (c2m_ctx, "c2m_str_equals", NULL, &str_equals_proto, &str_equals_item, 1, "s other");
+  rt_import (c2m_ctx, "c2m_str_compare", NULL, &str_compare_proto, &str_compare_item, 1, "s other");
   rt_import (c2m_ctx, "c2m_str_detach", NULL, &str_detach_proto, &str_detach_item, 1, "s");
   /* c2m_str_own: fresh untracked owned heap copy */
   rt_import (c2m_ctx, "c2m_str_own", NULL, &str_own_proto, &str_own_item, 1, "s");
@@ -4565,6 +4572,7 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   rt_import (c2m_ctx, "c2m_str_attach", NULL, &str_attach_proto, &str_attach_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_coll_adopt", NULL, &str_coll_adopt_proto, &str_coll_adopt_item, 0, "s");
   rt_import (c2m_ctx, "c2m_str_coll_drop", NULL, &str_coll_drop_proto, &str_coll_drop_item, 0, "s");
+  rt_import (c2m_ctx, "c2m_str_coll_take", NULL, &str_coll_take_proto, &str_coll_take_item, 0, "s");
   rt_import (c2m_ctx, "c2m_str_coll_share", NULL, &str_coll_share_proto, &str_coll_share_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_from", NULL, &str_from_proto, &str_from_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_dup", NULL, &str_dup_proto, &str_dup_item, 1, "s");
@@ -8594,24 +8602,32 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     struct type *type2 = ((struct expr *) NL_EL (r->u.ops, 1)->attr)->type;
     struct type type_s, ptr_type_s = get_ptr_int_type (FALSE);
     /* String == String and String == "literal": character equality, the same
-       rule as equals() (a null String counts as "").  Null tests and char *
-       comparisons are not this case; they fall through to pointer identity.
-       < <= > >= on Strings stay pointer compares. */
-    if ((r->code == N_EQ || r->code == N_NE)
-        && string_content_cmp_p (NL_HEAD (r->u.ops), NL_EL (r->u.ops, 1), type1, type2)) {
+       rule as equals() (a null String counts as "").  < <= > >= order the
+       text (c2m_str_compare: by code point).  Null tests and char *
+       comparisons are not this case; they fall through to pointer identity. */
+    if (string_content_cmp_p (NL_HEAD (r->u.ops), NL_EL (r->u.ops, 1), type1, type2)) {
       MIR_op_t args[2];
       op_t eq;
+      int eq_p = r->code == N_EQ || r->code == N_NE;
 
       op1 = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_HEAD (r->u.ops)), MIR_T_I64);
       op2 = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_EL (r->u.ops, 1)), MIR_T_I64);
       args[0] = op1.mir_op;
       args[1] = op2.mir_op;
       string_ensure_imports (c2m_ctx);
-      eq = gen_rt_call (c2m_ctx, str_equals_proto, str_equals_item, 2, args);
+      eq = eq_p ? gen_rt_call (c2m_ctx, str_equals_proto, str_equals_item, 2, args)
+                : gen_rt_call (c2m_ctx, str_compare_proto, str_compare_item, 2, args);
       res = get_new_temp (c2m_ctx, MIR_T_I64);
-      /* c2m_str_equals returns 1 or 0.  != is that result compared with 0. */
-      emit3 (c2m_ctx, r->code == N_EQ ? MIR_NE : MIR_EQ, res.mir_op, eq.mir_op,
-             MIR_new_int_op (ctx, 0));
+      /* c2m_str_equals returns 1 or 0: != is that result compared with 0.
+         c2m_str_compare returns -1, 0 or 1, compared with 0 by the operator. */
+      emit3 (c2m_ctx,
+             r->code == N_EQ   ? MIR_NE
+             : r->code == N_NE ? MIR_EQ
+             : r->code == N_LT ? MIR_LT
+             : r->code == N_LE ? MIR_LE
+             : r->code == N_GT ? MIR_GT
+                               : MIR_GE,
+             res.mir_op, eq.mir_op, MIR_new_int_op (ctx, 0));
       if (true_label != NULL) {
         emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, true_label), res.mir_op);
         emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, false_label));
@@ -10140,6 +10156,80 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       else
         res = gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &av);
       res = force_reg (c2m_ctx, res, MIR_T_I64);
+      break;
+    }
+    if (func->code == N_ID && call_expr->builtin_call_p
+        && (strcmp (func->u.s.s, "__chan_hold") == 0 || strcmp (func->u.s.s, "__chan_take") == 0)) {
+      node_t a1 = NL_HEAD (args->u.ops), a2 = NL_NEXT (a1);
+      if (func->u.s.s[7] == 'h') {
+        /* __chan_hold (dst_ptr, val): store an owned channel copy of val into *dst_ptr. */
+        struct type *vt = a2 != NULL && a2->attr != NULL ? ((struct expr *) a2->attr)->type : NULL;
+        op_t dst_addr = force_reg (c2m_ctx, val_gen (c2m_ctx, a1), MIR_T_I64);
+        if (vt != NULL && scalar_type_p (vt)) {
+          MIR_type_t mt = get_mir_type (c2m_ctx, vt);
+          MIR_type_t pt = promote_mir_int_type (mt);
+          op_t sv = promote (c2m_ctx, val_gen (c2m_ctx, a2), pt, TRUE);
+          op_t dst_mem = new_op (NULL, MIR_new_mem_op (ctx, mt, 0, dst_addr.mir_op.u.reg, 0, 1));
+          sv = cast (c2m_ctx, sv, mt, FALSE);
+          emit_scalar_assign (c2m_ctx, dst_mem, &sv, pt, FALSE);
+          if (builtin_string_type_p (vt)) {
+            MIR_op_t sarg = force_reg (c2m_ctx, sv, MIR_T_I64).mir_op;
+            string_ensure_imports (c2m_ctx);
+            gen_rt_call_void (c2m_ctx, str_coll_adopt_proto, str_coll_adopt_item, 1, &sarg);
+          }
+        } else if (vt != NULL) {
+          check_ctx_t check_ctx = c2m_ctx->check_ctx;
+          op_t src = gen (c2m_ctx, a2, NULL, NULL, FALSE, NULL, NULL);
+          op_t dst_mem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, dst_addr.mir_op.u.reg, 0, 1));
+          block_move_type (c2m_ctx, dst_mem, src, vt);
+          if (func_class_type_p (vt)) {
+            node_t adopt = find_def (c2m_ctx, S_REGULARS,
+                                     build_id (c2m_ctx, "__func_adopt", no_pos), top_scope, NULL);
+            gen_call_dtor (c2m_ctx, adopt, dst_addr.mir_op);
+          } else if (class_value_type_p (vt) && class_value_owns_p (c2m_ctx, vt, 0)
+                     && class_move_only_reason (c2m_ctx, vt, (char[256]){0}, 256, 0) == NULL) {
+            gen_value_copy_fields (c2m_ctx, dst_addr.mir_op, vt);
+          }
+        }
+      } else {
+        /* __chan_take (out_ptr, src_ptr): move received value at *src_ptr into *out_ptr. */
+        struct type *ot = a1 != NULL && a1->attr != NULL ? ((struct expr *) a1->attr)->type : NULL;
+        struct type *vt = (ot != NULL && ot->mode == TM_PTR) ? ot->u.ptr_type : NULL;
+        op_t out_addr = force_reg (c2m_ctx, val_gen (c2m_ctx, a1), MIR_T_I64);
+        op_t src_addr = force_reg (c2m_ctx, val_gen (c2m_ctx, a2), MIR_T_I64);
+        if (c2m_options->exceptions_p)
+          gen_null_check (c2m_ctx, out_addr, (long) POS (r).lno);
+        if (vt != NULL && builtin_string_type_p (vt)) {
+          op_t sv = get_new_temp (c2m_ctx, MIR_T_I64);
+          MIR_op_t sarg;
+          emit2_noopt (c2m_ctx, MIR_MOV, sv.mir_op,
+                       MIR_new_mem_op (ctx, MIR_T_I64, 0, src_addr.mir_op.u.reg, 0, 1));
+          emit2_noopt (c2m_ctx, MIR_MOV,
+                       MIR_new_mem_op (ctx, MIR_T_I64, 0, out_addr.mir_op.u.reg, 0, 1), sv.mir_op);
+          string_ensure_imports (c2m_ctx);
+          sarg = sv.mir_op;
+          gen_rt_call_void (c2m_ctx, str_coll_take_proto, str_coll_take_item, 1, &sarg);
+        } else if (vt != NULL) {
+          op_t out_mem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, out_addr.mir_op.u.reg, 0, 1));
+          op_t src_mem = new_op (NULL, MIR_new_mem_op (ctx, MIR_T_UNDEF, 0, src_addr.mir_op.u.reg, 0, 1));
+          if (class_value_destroy_p (c2m_ctx, vt, 0))
+            gen_value_destroy (c2m_ctx, out_addr.mir_op, vt);
+          block_move_type (c2m_ctx, out_mem, src_mem, vt);
+          if (func_class_type_p (vt)) {
+            node_t em = find_class_field_member (c2m_ctx, vt->u.tag_type, "__env");
+            if (em != NULL && em->attr != NULL) {
+              op_t env = get_new_temp (c2m_ctx, MIR_T_I64);
+              MIR_op_t earg;
+              emit2 (c2m_ctx, MIR_MOV, env.mir_op,
+                     MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
+                                     out_addr.mir_op.u.reg, 0, 1));
+              string_ensure_imports (c2m_ctx);
+              earg = env.mir_op;
+              gen_rt_call_void (c2m_ctx, str_coll_take_proto, str_coll_take_item, 1, &earg);
+            }
+          }
+        }
+      }
       break;
     }
     if (func->code == N_ID && call_expr->builtin_call_p

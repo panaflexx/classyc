@@ -170,6 +170,8 @@ typeof<Ship *>()                // "Ship*" — typeof<T>() is a *string*
 nameof(s)                       // "s"
 ```
 
+Each is a `String`, so `f.nameof() == "drift"` compares the text.
+
 ## f-strings
 
 `f"..."` interpolates any expression in braces and is a `String`; `{{` and

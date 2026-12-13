@@ -5,7 +5,8 @@
 #   sh bugs/run-bugs.sh
 #   sh bugs/run-bugs.sh ./bin/classyc
 #
-# Each bugs/*.cy is built with -g -I include and JIT-run with -eg.
+# Each bugs/*.cy is built with -g -I include and JIT-run with -eg.  A file
+# whose first lines hold "CY-FLAGS: <flags>" gets those flags as well.
 # Exit status 0 = process exit 0; non-zero = failure; >=132 = crash/signal.
 
 CLASSYC="${1:-./bin/classyc}"
@@ -24,7 +25,8 @@ for f in "$DIR"/*.cy; do
     [ -f "$f" ] || continue
     name=$(basename "$f")
     banner "$name"
-    $CLASSYC -g $INCLUDE "$f" -eg
+    flags=$(head -5 "$f" | sed -n 's/.*CY-FLAGS: *\([^*]*\).*/\1/p')
+    $CLASSYC -g $INCLUDE $flags "$f" -eg
     status=$?
     if [ $status -eq 0 ]; then
         PASS=$((PASS + 1))

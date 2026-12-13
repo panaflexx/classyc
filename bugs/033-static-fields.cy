@@ -6,10 +6,14 @@
  *   - `return Made;` in a static method reports "incompatible return-expr
  *     type in function returning an arithmetic value";
  *   - `int m = Made;` reports "incompatible types in assignment".
- * Static fields are not documented.  Either support them (one global per
- * field) or reject `static` on a field with a clear error.
  *
- * Expected output: every line PASS, exit 0.   Found 2026-12-12.  OPEN.
+ * Expected output: every line PASS, exit 0.   Found 2026-12-12.
+ * Fixed 2026-12-12 (src/check.c, hoist_static_fields: each static field is
+ * the global __sf_<Class>_<Field>, declared before the class's item; C.F,
+ * Box<int>.F, obj.F and a bare F in the class's methods and lambdas name
+ * it, and a base class's statics are found from a derived class).  A
+ * static field can't hold a value of its own class (the class is
+ * incomplete there): that is an error asking for a pointer.
  */
 #include <stdio.h>
 

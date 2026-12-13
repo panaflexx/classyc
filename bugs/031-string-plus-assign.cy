@@ -4,7 +4,10 @@
  * and "incompatible types in assignment"), though s = s + "x" works and +=
  * on a String property works (it is rewritten to a set of get + value).
  *
- * Expected output: every line PASS, exit 0.   Found 2026-12-12.  OPEN.
+ * Expected output: every line PASS, exit 0.   Found 2026-12-12.
+ * Fixed 2026-12-12 (src/check.c: `s += x` on a String is rewritten to
+ * `s = s + x`; a target with side effects, which would be evaluated twice,
+ * is an error asking for a local).
  */
 #include <stdio.h>
 

@@ -6,7 +6,10 @@
  * operand types of +".  The setter rewrite yields void.  C# gives the old
  * value for postfix and the new value for prefix and assignment.
  *
- * Expected output: every line PASS, exit 0.   Found 2026-12-12.  OPEN.
+ * Expected output: every line PASS, exit 0.   Found 2026-12-12.
+ * Fixed 2026-12-12 (src/check.c, try_property_store: when the value is
+ * used, the setter call is wrapped in ({ auto t = value; set (t); t; }),
+ * with t the old value for postfix).
  */
 #include <stdio.h>
 

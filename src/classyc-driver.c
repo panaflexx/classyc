@@ -24,6 +24,7 @@
 /* Include cyfiber.h for the fiber/channel runtime (go/await/Chan; -ffibers).
    The implementation is compiled from src/cyfiber.c into this binary. */
 #include "cyfiber.h"
+#include "cyfiber-arena.h" /* per-fiber String/object arenas */
 
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -824,6 +825,8 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "c2m_str_contains") == 0) return (void *) c2m_str_contains;
     if (strcmp (name, "c2m_str_trim") == 0) return (void *) c2m_str_trim;
     if (strcmp (name, "c2m_str_equals") == 0) return (void *) c2m_str_equals;
+    if (strcmp (name, "c2m_str_compare") == 0) return (void *) c2m_str_compare;
+    if (strcmp (name, "c2m_str_coll_take") == 0) return (void *) c2m_str_coll_take;
     if (strcmp (name, "c2m_str_split") == 0) return (void *) c2m_str_split;
     if (strcmp (name, "c2m_str_join") == 0) return (void *) c2m_str_join;
     if (strcmp (name, "c2m_str_detach") == 0) return (void *) c2m_str_detach;
@@ -1599,6 +1602,7 @@ int main (int argc, char *argv[], char *env[]) {
         cstktr_mir_ctx = main_ctx; /* enable lazy lookup for -el/-eb */
         classyc_install_crash_handlers ();
         cy__exc_trace_hook = classyc_exc_stacktrace;
+        cy__exc_capture_hook = classyc_exc_capture;
         if (options.verbose_p)
           fprintf (stderr, "stack-trace handlers installed (%zu funcs registered)\n",
                    cstktr_count);

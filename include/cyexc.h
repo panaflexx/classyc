@@ -299,6 +299,10 @@ C2M_EXC_API int cy_exc_active (void) {
    "Unhandled" line.  The JIT driver installs one (classyc-stacktrace.h);
    NULL in AOT programs and under the interpreter. */
 static void (*cy__exc_trace_hook) (void) = NULL;
+/* Records the stack at an original throw (not a rethrow), for the trace
+   hook: by the time an exception is reported uncaught, cleanup frames may
+   have caught and rethrown it from shallower code. */
+static void (*cy__exc_capture_hook) (void) = NULL;
 
 static void cy__exc_report_uncaught (const char *name, const char *msg, const char *file,
                                      int line) {
@@ -355,6 +359,7 @@ C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) 
                                    const char *file, int line) {
   const cy_typeinfo_t *t = (const cy_typeinfo_t *) type;
   const char *msg = NULL;
+  if (cy__exc_capture_hook != NULL) cy__exc_capture_hook ();
   /* Offsets of Message / File / Line / Inner (-1: absent), found by name
      once per type: the last type thrown is cached, since a program usually
      throws the same few types over and over. */
@@ -414,6 +419,7 @@ C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) 
 }
 
 C2M_EXC_API void cy_exc_throw (unsigned int id, const char *msg, const char *file, int line) {
+  if (cy__exc_capture_hook != NULL) cy__exc_capture_hook ();
   /* Inside a try: raise an object of the built-in class for ID. */
   if (cy__exc_depth > 0 && cy__exc_factory != NULL) {
     void *obj = cy__exc_factory (id, msg, file, line);

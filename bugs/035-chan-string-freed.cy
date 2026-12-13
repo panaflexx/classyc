@@ -1,7 +1,5 @@
-/* bugs/035-chan-string-freed.cy        (needs -ffibers; run-bugs.sh doesn't
- *                                       pass it: run by hand)
- *
- *   ./bin/classyc -I include -ffibers bugs/035-chan-string-freed.cy -eg
+/* bugs/035-chan-string-freed.cy
+ * CY-FLAGS: -ffibers
  *
  * A String sent on a Chan<String> is freed before the receiver reads it.
  * Chan<T>.Send copies the String pointer without taking a reference, and
@@ -10,14 +8,14 @@
  * chan.h's header comment says to detach a String before sending, and that
  * works (the receiver then never releases it), but newdocs says nothing.
  *
- * Collections solve this with __adopt (the slot takes a reference) and
- * __share (a read takes a tracked reference).  For a channel, Send can
- * adopt, but Recv(T *out) writes through an out-parameter, and a String
- * tracked inside Recv is released when Recv returns: handing the channel's
- * reference to the caller's variable needs a decision on how out-parameter
- * Strings are owned (or a `T Recv()` / `bool TryRecv(out T)` shape).
- *
- * Expected output: every line PASS, exit 0.   Found 2026-12-12.  OPEN.
+ * Expected output: every line PASS, exit 0.   Found 2026-12-12.
+ * Fixed 2026-12-12, two causes:
+ *   - fibers on one worker shared its String/object arenas, so a fiber's
+ *     scope exit freed Strings other fibers had made (bugs/036);
+ *   - Chan<T> carried a String's bytes with no reference.  Send now holds
+ *     one (__str_hold) and Recv hands it to the receiving scope
+ *     (__str_take): new intrinsics, no-ops for other types.  Recv has no
+ *     String scope of its own, so the reference lands in the caller's.
  */
 #include <stdio.h>
 #include <stdatomic.h>

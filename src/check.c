@@ -1708,6 +1708,44 @@ static int cmp_null_operand_p (node_t n) {
              || builtin_string_type_p (e->type));
 }
 
+/* OP names a method without calling it (l.Count, c.N): a method value is
+   only a Func (Func<int()> f = c.N), never a number or a condition, so as
+   an operand it is a forgotten () that would read the code address. */
+static node_t class_member_owner (c2m_ctx_t c2m_ctx, node_t tag, node_t id);
+static int uncalled_method_operand_p (c2m_ctx_t c2m_ctx, node_t op) {
+  struct expr *e = op != NULL ? op->attr : NULL;
+  struct type *t = e != NULL ? e->type : NULL;
+  node_t m;
+  if (t == NULL || (op->code != N_FIELD && op->code != N_DEREF_FIELD && op->code != N_ID))
+    return FALSE;
+  m = op->code == N_ID ? op : NL_NEXT (NL_HEAD (op->u.ops));
+  if (m == NULL || m->code != N_ID || strncmp (m->u.s.s, "__", 2) == 0) return FALSE;
+  /* obj.M of a generic or built-in method is a void placeholder until the
+     call rewrites it; a void member access is only ever that. */
+  if (t->mode == TM_BASIC && t->u.basic_type == TP_VOID && op->code != N_ID) {
+  } else if (t->mode == TM_PTR && (t = t->u.ptr_type) == NULL) {
+    return FALSE;
+  } else if (t == NULL || t->mode != TM_FUNC || t->u.func_type->class_scope == NULL) {
+    return FALSE;
+  } else if (op->code == N_ID) { /* M in its class's method */
+    if (e->def_node == NULL || e->def_node->code != N_FUNC_DEF) return FALSE;
+  } else { /* a method, not a function-pointer field */
+    struct expr *re = NL_HEAD (op->u.ops)->attr;
+    struct type *rt = re != NULL ? re->type : NULL;
+    symbol_t sym;
+    node_t owner;
+    if (rt != NULL && rt->mode == TM_PTR) rt = rt->u.ptr_type;
+    if (rt == NULL || rt->mode != TM_CLASS || rt->u.tag_type == NULL) return FALSE;
+    owner = class_member_owner (c2m_ctx, rt->u.tag_type, m);
+    if (!symbol_find (c2m_ctx, S_REGULARS, m, owner, &sym) || sym.def_node == NULL
+        || sym.def_node->code != N_FUNC_DEF)
+      return FALSE;
+  }
+  error (c2m_ctx, POS (op), "%s is a method: call it as %s ()",
+         m != NULL && m->code == N_ID ? m->u.s.s : "this", m != NULL && m->code == N_ID ? m->u.s.s : "it");
+  return TRUE;
+}
+
 /* Text c2m_str_equals can read: a String, or a string literal (still an
    array, or decayed to char *).  A general char * is not one. */
 static int string_text_operand_p (const struct type *type, node_t op) {
@@ -2230,6 +2268,9 @@ static const char *basic_type_reflection_name (enum basic_type bt) {
   }
 }
 
+static void hoist_static_fields (c2m_ctx_t c2m_ctx, node_t cls, const char *cname,
+                                 node_t decl_list);
+
 static const char *type_reflection_name (c2m_ctx_t c2m_ctx, const struct type *t,
                                          int keep_ptr_p) {
   int ptr_depth = 0;
@@ -2332,12 +2373,33 @@ static node_t build_enum_nameof_expr (c2m_ctx_t c2m_ctx, node_t val_expr,
   return result;
 }
 
+/* nameof / typeof give a String, so == and < compare the text (they gave
+   a char *, and `e.nameof() == "red"` compared addresses).  N is a checked
+   literal, or a ?: chain of them (an enum value known only at run time):
+   each literal becomes a headed String constant. */
+static void reflection_name_to_string (node_t n) {
+  struct expr *e = n->attr;
+  if (e == NULL) return;
+  if (n->code == N_COND) {
+    reflection_name_to_string (NL_EL (n->u.ops, 1));
+    reflection_name_to_string (NL_EL (n->u.ops, 2));
+  } else if (n->code == N_STR) {
+    e->str_headed_p = TRUE;
+  } else {
+    return;
+  }
+  e->type->mode = TM_BASIC;
+  e->type->u.basic_type = TP_STRING;
+  e->type->pos_node = NULL;
+}
+
 static void rewrite_node_to_str (c2m_ctx_t c2m_ctx, node_t r, const char *nm) {
   node_t str_node;
   DLIST_LINK (node_t) saved_link;
   if (nm == NULL) nm = "?";
   str_node = new_str_node (c2m_ctx, N_STR, uniq_cstr (c2m_ctx, nm), POS (r));
   check (c2m_ctx, str_node, NULL);
+  reflection_name_to_string (str_node);
   saved_link = r->op_link;
   *r = *str_node;
   r->op_link = saved_link;
@@ -2706,6 +2768,8 @@ static struct decl_spec check_decl_spec (c2m_ctx_t c2m_ctx, node_t r, node_t dec
                                    class_node_for_symbol ? class_node_for_symbol->uid : 0);
                         }
 
+                if (decl_list->code != N_IGNORE && id->code == N_ID)
+                    hoist_static_fields (c2m_ctx, res_tag_type, id->u.s.s, decl_list);
                 if (decl_list->code != N_IGNORE) {
                     if (new_scope_p) create_node_scope(c2m_ctx, res_tag_type);
                     node_t prev_class = curr_class;
@@ -3357,6 +3421,107 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       return tag;
     }
 
+    /* Static fields (bugs/033).  `static T F [= init];` in class C is the
+       global __sf_C_F, declared just before the item being checked (see
+       N_CLASS); the class keeps no storage for it.  C.F, a bare F in C's
+       methods and obj.F all name the global.  Bases are searched too. */
+    typedef struct { node_t cls; const char *name, *gname; } static_field_t;
+    DEF_VARR (static_field_t);
+    static VARR (static_field_t) * static_fields;
+
+    static const char *static_field_global (c2m_ctx_t c2m_ctx, node_t tag, const char *name) {
+      if (static_fields == NULL || name == NULL) return NULL;
+      for (node_t c = tag; c != NULL; c = class_base_of (c2m_ctx, c))
+        for (size_t i = 0; i < VARR_LENGTH (static_field_t, static_fields); i++) {
+          static_field_t *f = &VARR_ADDR (static_field_t, static_fields)[i];
+          if (f->cls == c && strcmp (f->name, name) == 0) return f->gname;
+        }
+      return NULL;
+    }
+
+    /* Rewrite R (any expression node) in place into the N_ID GNAME and check it. */
+    static void static_field_rewrite (c2m_ctx_t c2m_ctx, node_t r, const char *gname,
+                                      node_t context) {
+      DLIST_LINK (node_t) saved_link = r->op_link;
+      node_t id = new_str_node (c2m_ctx, N_ID, uniq_cstr (c2m_ctx, gname), POS (r));
+      *r = *id;
+      r->op_link = saved_link;
+      check (c2m_ctx, r, context);
+    }
+
+    static int member_static_p (node_t m) {
+      node_t specs;
+      if (m->code != N_MEMBER) return FALSE;
+      specs = NL_HEAD (m->u.ops);
+      if (specs != NULL && specs->code == N_SHARE) specs = NL_HEAD (specs->u.ops);
+      if (specs == NULL || specs->code != N_LIST) return FALSE;
+      for (node_t sp = NL_HEAD (specs->u.ops); sp != NULL; sp = NL_NEXT (sp))
+        if (sp->code == N_STATIC) return TRUE;
+      return FALSE;
+    }
+
+    static node_t parse_copy_expr (c2m_ctx_t c2m_ctx, node_t n);
+    static void hoist_static_fields (c2m_ctx_t c2m_ctx, node_t cls, const char *cname,
+                                     node_t decl_list) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      node_t next;
+      for (node_t m = NL_HEAD (decl_list->u.ops); m != NULL; m = next) {
+        node_t specs, mdecl, init, gdecl, gid, saved_scope, saved_class;
+        static_field_t f;
+        char nm[320];
+        next = NL_NEXT (m);
+        if (!member_static_p (m)) continue;
+        NL_REMOVE (decl_list->u.ops, m);
+        specs = NL_HEAD (m->u.ops);
+        if (specs->code == N_SHARE) specs = NL_HEAD (specs->u.ops);
+        mdecl = MEMBER_DECL (m);
+        init = MEMBER_INIT (m);
+        gid = mdecl != NULL && mdecl->code == N_DECL ? NL_HEAD (mdecl->u.ops) : NULL;
+        if (gid == NULL || gid->code != N_ID) {
+          error (c2m_ctx, POS (m), "a static member needs a name");
+          continue;
+        }
+        if (module_item_list == NULL || curr_module_item == NULL) {
+          error (c2m_ctx, POS (m), "static field %s: not supported in this class", gid->u.s.s);
+          continue;
+        }
+        snprintf (nm, sizeof (nm), "__sf_%s_%s", cname, gid->u.s.s);
+        f.cls = cls;
+        f.name = gid->u.s.s;
+        f.gname = uniq_cstr (c2m_ctx, nm).s;
+        if (static_fields == NULL) VARR_CREATE (static_field_t, static_fields, c2m_alloc (c2m_ctx), 8);
+        VARR_PUSH (static_field_t, static_fields, f);
+        mdecl = parse_copy_expr (c2m_ctx, mdecl);
+        NL_HEAD (mdecl->u.ops)->u.s = uniq_cstr (c2m_ctx, nm);
+        gdecl = new_pos_node5 (c2m_ctx, N_SPEC_DECL, POS (m), parse_copy_expr (c2m_ctx, specs),
+                               mdecl, new_node (c2m_ctx, N_IGNORE), new_node (c2m_ctx, N_IGNORE),
+                               init != NULL ? parse_copy_expr (c2m_ctx, init)
+                                            : new_node (c2m_ctx, N_IGNORE));
+        gdecl = new_pos_node1 (c2m_ctx, N_LIST, POS (m), gdecl);
+        /* A file-scope global, whatever is being checked now. */
+        saved_scope = curr_scope;
+        saved_class = curr_class;
+        curr_scope = top_scope;
+        curr_class = NULL;
+        check (c2m_ctx, gdecl, module_item_list);
+        curr_scope = saved_scope;
+        curr_class = saved_class;
+        {
+          decl_t gd = NL_HEAD (gdecl->u.ops)->attr;
+          struct type *gt = gd != NULL ? gd->decl_spec.type : NULL;
+          /* The class is not complete yet: no field may be a value of it. */
+          while (gt != NULL && gt->mode == TM_ARR) gt = gt->u.arr_type->el_type;
+          if (gt != NULL && gt->mode == TM_CLASS && gt->u.tag_type == cls) {
+            error (c2m_ctx, POS (m),
+                   "static field %s: a static field cannot hold a %s value (use a pointer)",
+                   gid->u.s.s, cname);
+            continue;
+          }
+        }
+        DLIST_INSERT_BEFORE (node_t, module_item_list->u.ops, curr_module_item, gdecl);
+      }
+    }
+
     /* Properties (OOP 5b).  The parser lowers `T P { get ... set ... }` to
        methods __get_P / __set_P (and a field __prop_P for auto-properties).
        Accessor PREFIX ("__get_" / "__set_") of property NAME visible from
@@ -3427,14 +3592,16 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
        class, a store to a get-only auto-property's field).  OP2: the checked
        right operand (NULL for ++ / --).  Returns FALSE if OP1 is no property. */
     static node_t check_ctx_func_name_id (node_t fd);
+    static node_t build_auto_init_decl (c2m_ctx_t c2m_ctx, pos_t pos, const char *name,
+                                        node_t init);
     static int try_property_store (c2m_ctx_t c2m_ctx, node_t r, node_t op1, node_t op2,
                                    node_t context) {
       check_ctx_t check_ctx = c2m_ctx->check_ctx;
       struct expr *pe = op1 != NULL ? op1->attr : NULL;
       DLIST_LINK (node_t) saved_link = r->op_link;
-      node_t setter, field_owner = NULL, value, target, repl;
-      int code = r->code, bin = N_IGNORE;
-      char nm[320];
+      node_t setter, field_owner = NULL, value, target, repl, tmp_decl = NULL;
+      int code = r->code, bin = N_IGNORE, used_p;
+      char nm[320], tmp[32];
 
       if (pe == NULL || pe->prop_name == NULL) return FALSE;
       switch (code) {
@@ -3485,9 +3652,27 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
       }
       NL_REMOVE (r->u.ops, op1);
       if (op2 != NULL) NL_REMOVE (r->u.ops, op2);
+      /* The value used (bugs/030): ({ auto t = new value; set (t); t; }), or
+         for postfix ({ auto t = old value; set (t + 1); t; }).  A statement
+         (`c.P = 1;`, a for step, the left of a comma) needs no temporary. */
+      used_p = !(context != NULL
+                 && (context->code == N_EXPR || context->code == N_FOR
+                     || (context->code == N_COMMA && NL_HEAD (context->u.ops) == r)));
+      if (used_p) {
+        static unsigned prop_tmp_count;
+        snprintf (tmp, sizeof (tmp), "__pv_%u", prop_tmp_count++);
+        if (code == N_POST_INC || code == N_POST_DEC) {
+          tmp_decl = build_auto_init_decl (c2m_ctx, POS (r), tmp, op1);
+          op1 = build_id (c2m_ctx, tmp, POS (r));
+        }
+      }
       if (code == N_ASSIGN) value = op2;
       else if (op2 != NULL) value = new_pos_node2 (c2m_ctx, bin, POS (r), op1, op2);
       else value = new_pos_node2 (c2m_ctx, bin, POS (r), op1, new_i_node (c2m_ctx, 1, POS (r)));
+      if (used_p && tmp_decl == NULL) {
+        tmp_decl = build_auto_init_decl (c2m_ctx, POS (r), tmp, value);
+        value = build_id (c2m_ctx, tmp, POS (r));
+      }
       if (setter != NULL) {
         snprintf (nm, sizeof (nm), "__set_%s", pe->prop_name);
         target = new_pos_node2 (c2m_ctx, pe->prop_code, POS (r), pe->prop_obj,
@@ -3499,6 +3684,18 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
         target = new_pos_node2 (c2m_ctx, pe->prop_code, POS (r), pe->prop_obj,
                                 build_id (c2m_ctx, nm, POS (r)));
         repl = new_pos_node2 (c2m_ctx, N_ASSIGN, POS (r), target, value);
+      }
+      if (used_p) {
+        node_t stmts = new_node (c2m_ctx, N_LIST), block;
+        op_append (c2m_ctx, stmts, tmp_decl);
+        op_append (c2m_ctx, stmts,
+                   new_pos_node2 (c2m_ctx, N_EXPR, POS (r), new_node (c2m_ctx, N_LIST), repl));
+        op_append (c2m_ctx, stmts,
+                   new_pos_node2 (c2m_ctx, N_EXPR, POS (r), new_node (c2m_ctx, N_LIST),
+                                  build_id (c2m_ctx, tmp, POS (r))));
+        block = new_pos_node2 (c2m_ctx, N_BLOCK, POS (r), new_node (c2m_ctx, N_LIST), stmts);
+        block->attr = NULL;
+        repl = new_pos_node1 (c2m_ctx, N_STMTEXPR, POS (r), block);
       }
       check (c2m_ctx, repl, context);
       *r = *repl;
@@ -5384,6 +5581,30 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
                              top_scope, NULL);
       if (def != NULL && def->code == N_FUNC_DEF && def->attr != NULL)
         ((decl_t) def->attr)->used_p = TRUE;
+    }
+
+    /* Keep the destructor of T and any nested by-value class fields alive
+       when a template destroys T through gen_value_destroy. */
+    static void mark_class_dtors_used (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
+      check_ctx_t check_ctx = c2m_ctx->check_ctx;
+      decl_t md;
+      struct type *mt;
+      if (!class_value_type_p (t) || depth > 16) return;
+      {
+        node_t cid = NL_HEAD (t->u.tag_type->u.ops);
+        if (cid != NULL && cid->code == N_ID) {
+          char dtor_name[320];
+          node_t dtor_def;
+          snprintf (dtor_name, sizeof (dtor_name), "__dtor_%s", cid->u.s.s);
+          dtor_def = find_def (c2m_ctx, S_REGULARS, build_id (c2m_ctx, dtor_name, no_pos),
+                               top_scope, NULL);
+          if (dtor_def != NULL && dtor_def->code == N_FUNC_DEF && dtor_def->attr != NULL)
+            ((decl_t) dtor_def->attr)->used_p = TRUE;
+        }
+      }
+      FOR_CLASS_FIELDS (t, m, md, mt) {
+        if (mt->mode == TM_CLASS) mark_class_dtors_used (c2m_ctx, mt, depth + 1);
+      }
     }
 
     /* Replace operand N of PARENT with the checked `__copy (N)`. */
@@ -7495,6 +7716,7 @@ static void lambda_declared_names (node_t n, VARR (cstr_t) * names) {
 /* In a method, a lambda naming a member of its class without `this`
    (Total += x, Next ()) means this->Total / this->Next: qualify it, so the
    lambda captures `this` (OOP 4b). */
+static int lambda_member_error_p; /* report members instead of qualifying them */
 static void lambda_qualify_members (c2m_ctx_t c2m_ctx, node_t n, VARR (cstr_t) * bound) {
   check_ctx_t check_ctx = c2m_ctx->check_ctx;
   if (n == NULL || generic_node_has_scalar_data (n->code)) return;
@@ -7503,6 +7725,12 @@ static void lambda_qualify_members (c2m_ctx_t c2m_ctx, node_t n, VARR (cstr_t) *
     int member_p = FALSE;
     if (name_in_varr (bound, n->u.s.s) || strcmp (n->u.s.s, "this") == 0) return;
     def = find_def (c2m_ctx, S_REGULARS, n, curr_scope, NULL);
+    if (def == NULL && curr_class != NULL && curr_class->code == N_CLASS) {
+      /* a static field: the lambda's body is checked outside the class */
+      const char *g = static_field_global (c2m_ctx, curr_class, n->u.s.s);
+      if (g != NULL) n->u.s = uniq_cstr (c2m_ctx, g);
+      return;
+    }
     if (def == NULL) return;
     if (def->code == N_MEMBER) {
       member_p = def->attr == NULL || !((decl_t) def->attr)->decl_spec.static_p;
@@ -7512,7 +7740,15 @@ static void lambda_qualify_members (c2m_ctx_t c2m_ctx, node_t n, VARR (cstr_t) *
                  && d->decl_spec.type->mode == TM_FUNC
                  && d->decl_spec.type->u.func_type->class_scope != NULL;
     }
-    if (member_p) {
+    if (member_p && lambda_member_error_p) {
+      /* A lambda without a Func type is a plain function: no `this`
+         (bugs/029: a method named here became an unresolved external). */
+      error (c2m_ctx, POS (n),
+             "lambda uses %s of its class, which needs `this`: give the lambda a Func<...> "
+             "type (Func<int(int)> f = ...) so it captures `this`",
+             n->u.s.s);
+      lambda_member_error_p = FALSE; /* once per lambda */
+    } else if (member_p) {
       DLIST_LINK (node_t) saved_link = n->op_link;
       node_t q = new_pos_node2 (c2m_ctx, N_DEREF_FIELD, POS (n), build_id (c2m_ctx, "this", POS (n)),
                                 copy_node (c2m_ctx, n));
@@ -11305,13 +11541,15 @@ static int char_ptr_string_p (struct type *t) {
         }
         alloc = c2m_alloc (c2m_ctx);
         VARR_CREATE (cstr_t, free_names, alloc, 4);
-        if (curr_class != NULL && func_lam_target (r) != NULL) {
+        if (curr_class != NULL) {
           VARR (cstr_t) * bound;
           VARR_CREATE (cstr_t, bound, alloc, 8);
           lambda_declared_names (r, bound);
           for (node_t p = NL_HEAD (params->u.ops); p != NULL; p = NL_NEXT (p))
             if (lambda_param_name (p) != NULL) VARR_PUSH (cstr_t, bound, lambda_param_name (p));
+          lambda_member_error_p = func_lam_target (r) == NULL;
           lambda_qualify_members (c2m_ctx, NL_NEXT (params), bound);
+          lambda_member_error_p = FALSE;
           VARR_DESTROY (cstr_t, bound);
         }
         lambda_collect_free_vars (c2m_ctx, r, free_names);
@@ -11446,6 +11684,21 @@ static int char_ptr_string_p (struct type *t) {
         op1 = find_def (c2m_ctx, S_REGULARS, r, curr_scope, &aux_node);
         /* Direct itable slot placeholder -> the class method it stands for. */
         if (op1 == NULL) op1 = mref_lookup (c2m_ctx, r->u.s.s);
+        if (op1 == NULL && (curr_class != NULL || implicit_this_class != NULL)) {
+          node_t cc = curr_class != NULL ? curr_class : implicit_this_class, ctag;
+          const char *g;
+          ctag = cc->code == N_CLASS ? cc : NULL;
+          if (ctag == NULL && NL_HEAD (cc->u.ops) != NULL && NL_HEAD (cc->u.ops)->code == N_ID) {
+            ctag = find_def (c2m_ctx, S_REGULARS, NL_HEAD (cc->u.ops), curr_scope, NULL);
+            if (ctag == NULL) ctag = find_def (c2m_ctx, S_TAG, NL_HEAD (cc->u.ops), curr_scope, NULL);
+          }
+          if (ctag != NULL && ctag->code == N_CLASS
+              && (g = static_field_global (c2m_ctx, ctag, r->u.s.s)) != NULL) {
+            static_field_rewrite (c2m_ctx, r, g, context);
+            e = r->attr;
+            break;
+          }
+        }
         /* Inside a class method, an unqualified identifier that names a data
            member (resolved here as an N_MEMBER) or is otherwise unresolved but
            names a method (op1 == NULL — methods are registered under the class
@@ -11558,6 +11811,8 @@ static int char_ptr_string_p (struct type *t) {
       case N_ANDAND:
       case N_OROR:
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, r);
+        uncalled_method_operand_p (c2m_ctx, op1);
+        uncalled_method_operand_p (c2m_ctx, op2);
         e = create_expr (c2m_ctx, r);
         e->type->mode = TM_BASIC;
         e->type->u.basic_type = TP_INT;
@@ -11597,6 +11852,8 @@ static int char_ptr_string_p (struct type *t) {
       case N_GT:
       case N_GE:
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, r);
+        uncalled_method_operand_p (c2m_ctx, op1);
+        uncalled_method_operand_p (c2m_ctx, op2);
         /* f == 0 / f != 0 on a Func: test its function slot (OOP 4). */
         if ((r->code == N_EQ || r->code == N_NE)
             && ((func_class_type_p (t1) && null_const_p (e2, t2))
@@ -11713,17 +11970,16 @@ static int char_ptr_string_p (struct type *t) {
           /* dict is a pointer — allow comparison with integers and other dicts */
         } else if (builtin_string_type_p (t1) && builtin_string_type_p (t2)) {
           /* String with String.  == / != compare characters (c2m_str_equals
-             in gen); < <= > >= still compare the pointers.  A null constant
-             is accepted above and stays a null test. */
+             in gen); < <= > >= order the text (c2m_str_compare).  A null
+             constant is accepted above and stays a null test. */
         } else if (builtin_string_type_p (t1) && t2->mode == TM_PTR) {
           /* String with char *.  A decayed string literal is content
              equality for == / !=; a char * variable stays pointer identity. */
         } else if (t1->mode == TM_PTR && builtin_string_type_p (t2)) {
           /* char * with String.  Same split as above. */
-        } else if ((r->code == N_EQ || r->code == N_NE)
-                   && string_content_cmp_p (op1, op2, t1, t2)) {
-          /* String == "literal": the literal is still an array here.
-             Content equality, lowered to c2m_str_equals. */
+        } else if (string_content_cmp_p (op1, op2, t1, t2)) {
+          /* String == "literal" (or < etc.): the literal is still an array
+             here.  Lowered to c2m_str_equals / c2m_str_compare. */
         } else if ((r->code == N_EQ || r->code == N_NE)
                    && (t1->mode == TM_CLASS || t1->mode == TM_STRUCT || t1->mode == TM_UNION)
                    && (t2->mode == TM_CLASS || t2->mode == TM_STRUCT || t2->mode == TM_UNION)
@@ -11741,6 +11997,7 @@ static int char_ptr_string_p (struct type *t) {
       case N_BITWISE_NOT:
       case N_NOT:
         process_unop (c2m_ctx, r, &op1, &e1, &t1, r);
+        uncalled_method_operand_p (c2m_ctx, op1);
         e = create_expr (c2m_ctx, r);
         e->type->mode = TM_BASIC;
         e->type->u.basic_type = TP_INT;
@@ -11842,6 +12099,8 @@ static int char_ptr_string_p (struct type *t) {
       case N_DIV:
       case N_MOD:
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, r);
+        uncalled_method_operand_p (c2m_ctx, op1);
+        uncalled_method_operand_p (c2m_ctx, op2);
         /* String `+` concatenation (with basic-type auto-cast).  This only
            triggers when at least one operand is a string value (a built-in
            `String` or a string literal); the other operand may be another
@@ -11946,9 +12205,37 @@ static int char_ptr_string_p (struct type *t) {
       case N_DIV_ASSIGN:
       case N_MOD_ASSIGN: {
         struct expr saved_expr;
+        /* An unchecked copy of the target, for `s += x` on a String (below):
+           checking can rewrite the target in place (`list[i]` into a call). */
+        node_t lhs_copy = r->code == N_ADD_ASSIGN && NL_HEAD (r->u.ops) != NULL
+                              && prop_obj_pure_p (NL_HEAD (r->u.ops))
+                            ? parse_copy_expr (c2m_ctx, NL_HEAD (r->u.ops))
+                            : NULL;
 
         process_bin_ops (c2m_ctx, r, &op1, &op2, &e1, &e2, &t1, &t2, NULL);
         if (op2 != NULL && try_property_store (c2m_ctx, r, op1, op2, context)) {
+          e = r->attr;
+          break;
+        }
+        /* s += x on a String is s = s + x (bugs/031). */
+        if (r->code == N_ADD_ASSIGN && op2 != NULL && builtin_string_type_p (t1)) {
+          DLIST_LINK (node_t) saved_link = r->op_link;
+          node_t repl;
+          if (lhs_copy == NULL) {
+            error (c2m_ctx, POS (r),
+                   "+= on a String whose target has side effects would evaluate it twice; "
+                   "store it in a local first");
+            prop_error_expr (c2m_ctx, r);
+            e = r->attr;
+            break;
+          }
+          NL_REMOVE (r->u.ops, op1);
+          NL_REMOVE (r->u.ops, op2);
+          repl = new_pos_node2 (c2m_ctx, N_ASSIGN, POS (r), op1,
+                                new_pos_node2 (c2m_ctx, N_ADD, POS (r), lhs_copy, op2));
+          check (c2m_ctx, repl, context);
+          *r = *repl;
+          r->op_link = saved_link;
           e = r->attr;
           break;
         }
@@ -13232,11 +13519,31 @@ if (base != NULL && base->code == N_ID) {
             base->attr = be;
             break;
           }
+          {
+            const char *g = static_field_global (c2m_ctx, class_node, mem->u.s.s);
+            if (g != NULL) {
+              static_field_rewrite (c2m_ctx, r, g, context);
+              e = r->attr;
+              break;
+            }
+          }
           /* Not a static method — could be a static data member (e.g.
              Fruit.variants dict).  Fall through to the normal N_FIELD
              handling below instead of erroring, so static data members
              resolve via the regular member-access path. */
         } else {
+          if (is_generic_spec) { /* Box<int>.F: a static field needs the class now */
+            node_t gcls;
+            const char *g;
+            materialize_pending_specs (c2m_ctx, 0);
+            gcls = find_def (c2m_ctx, S_REGULARS, base, curr_scope, NULL);
+            if (gcls != NULL && gcls->code == N_CLASS
+                && (g = static_field_global (c2m_ctx, gcls, mem->u.s.s)) != NULL) {
+              static_field_rewrite (c2m_ctx, r, g, context);
+              e = r->attr;
+              break;
+            }
+          }
           /* Generic type parameter or mangled generic specialization:
              set a void placeholder.  For type parameters, specialization
              will substitute T with the concrete class name.  For mangled
@@ -13557,6 +13864,14 @@ if (base != NULL && base->code == N_ID) {
                   if (k < 6) {
                     error (c2m_ctx, POS (r), "exception has no member %s: use %s", op2->u.s.s,
                            old_new[k][1]);
+                    break;
+                  }
+                }
+                if (op2->code == N_ID && t1->mode == TM_CLASS) {
+                  const char *g = static_field_global (c2m_ctx, t1->u.tag_type, op2->u.s.s);
+                  if (g != NULL) { /* the object isn't evaluated, as C# Class.F */
+                    static_field_rewrite (c2m_ctx, r, g, context);
+                    e = r->attr;
                     break;
                   }
                 }
@@ -14542,6 +14857,7 @@ if (base != NULL && base->code == N_ID) {
                                                     POS (r));
                 DLIST_LINK (node_t) saved_link = r->op_link;
                 check (c2m_ctx, sw, NULL);
+                reflection_name_to_string (sw);
                 *r = *sw;
                 r->op_link = saved_link;
                 e = r->attr;
@@ -14613,6 +14929,45 @@ if (base != NULL && base->code == N_ID) {
           }
           break;
         }
+        /* Channel transfer intrinsics for Chan<T> (moves raw bytes through cchan):
+           - __chan_hold (dst, v): pack v into raw storage *dst for the channel to
+             own.  String takes a ref; Func clones its env; a copyable class value
+             deep-copies its owned fields; a move-only class value moves ownership
+             as-is (the caller already handed it over).  Evaluating v directly
+             avoids taking &v on a borrowed parameter (which would copy+destroy v).
+           - __chan_take (out, src): deliver the raw value at *src into *out.
+             String and Func hand their held ref/env to the caller's arena; a
+             class value destroys *out's old value before overwriting it. */
+        if (op1->code == N_ID
+            && (strcmp (op1->u.s.s, "__chan_hold") == 0 || strcmp (op1->u.s.s, "__chan_take") == 0)
+            && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL
+            && NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops)) != NULL
+            && NL_NEXT (NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops))) == NULL) {
+          node_t cargs = NL_NEXT (op1);
+          node_t a1 = NL_HEAD (cargs->u.ops), a2 = NL_NEXT (a1);
+          int hold_p = op1->u.s.s[7] == 'h';
+          if (a1->attr == NULL) check (c2m_ctx, a1, cargs);
+          if (a2->attr == NULL) check (c2m_ctx, a2, cargs);
+          if (hold_p) {
+            struct type *vt = a2->attr != NULL ? ((struct expr *) a2->attr)->type : NULL;
+            if (vt != NULL
+                && (func_class_type_p (vt)
+                    || (class_value_type_p (vt) && class_value_owns_p (c2m_ctx, vt, 0)
+                        && class_move_only_reason (c2m_ctx, vt, (char[256]){0}, 256, 0) == NULL)))
+              mark_func_adopt_used (c2m_ctx);
+          } else {
+            struct type *ot = a1->attr != NULL ? ((struct expr *) a1->attr)->type : NULL;
+            struct type *vt = (ot != NULL && ot->mode == TM_PTR) ? ot->u.ptr_type : NULL;
+            if (vt != NULL && class_value_destroy_p (c2m_ctx, vt, 0))
+              mark_class_dtors_used (c2m_ctx, vt, 0);
+          }
+          e = create_expr (c2m_ctx, r);
+          e->type->mode = TM_BASIC;
+          e->type->u.basic_type = TP_VOID;
+          e->builtin_call_p = TRUE;
+          e->def_node = NULL;
+          break;
+        }
         /* __adopt(x) / __destroy(x) on a Func (OOP 4b): a collection storing
            x takes a private clone of its closure environment, and frees it.
            __adopt of anything else is a no-op. */
@@ -14622,7 +14977,7 @@ if (base != NULL && base->code == N_ID) {
             && NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops)) == NULL) {
           node_t fargs = NL_NEXT (op1), farg = NL_HEAD (fargs->u.ops);
           struct expr *fe;
-          check (c2m_ctx, farg, r);
+          if (farg->attr == NULL) check (c2m_ctx, farg, r);
           fe = farg->attr;
           if (fe != NULL && func_class_type_p (fe->type)) {
             int adopt_p = strcmp (op1->u.s.s, "__adopt") == 0;
@@ -14681,6 +15036,8 @@ if (base != NULL && base->code == N_ID) {
           e->def_node = dtor_def;
           if (dtor_def != NULL && dtor_def->attr != NULL)
             ((decl_t) dtor_def->attr)->used_p = TRUE;
+          if (dt != NULL && class_value_destroy_p (c2m_ctx, dt, 0))
+            mark_class_dtors_used (c2m_ctx, dt, 0);
           break;
         }
         /* ClassName(args) value construction: temporary by-value class object.
@@ -18242,6 +18599,8 @@ if (base != NULL && base->code == N_ID) {
     decl_t d = (decl_t) r->attr;
     d->decl_spec.type = class_type;
 
+    if (decl_list->code != N_IGNORE && id->code == N_ID)
+      hoist_static_fields (c2m_ctx, class_type->u.tag_type, id->u.s.s, decl_list);
     set_class_layout (c2m_ctx, r, class_type);
     if (decl_list->code != N_IGNORE) {
       create_node_scope (c2m_ctx, r);

@@ -27,6 +27,7 @@
 #ifdef CHANFIBERS
 #define CYFIBER_IMPLEMENTATION
 #include "cyfiber.h"
+#include "cyfiber-arena.h" /* per-fiber String/object arenas */
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -135,9 +136,49 @@ __attribute__ ((noinline)) static void aot_tr_walk (uintptr_t fp, int skip_runti
   aot_tr_flush_run ();
 }
 
+/* Return addresses at the most recent original throw: a cleanup frame that
+   catches and rethrows would otherwise hide the frames below it (bugs/032). */
+#define AOT_TR_EXC_MAX 256
+static _Thread_local uintptr_t aot_tr_exc_pcs[AOT_TR_EXC_MAX];
+static _Thread_local int aot_tr_exc_npcs;
+
+__attribute__ ((noinline)) static void aot_tr_exc_capture (void) {
+  uintptr_t fp = (uintptr_t) __builtin_frame_address (0);
+  int n = 0;
+  while (n < AOT_TR_EXC_MAX && fp >= 0x1000 && (fp & (sizeof (void *) - 1)) == 0) {
+    uintptr_t *frame = (uintptr_t *) fp;
+    if (frame[1] == 0) break;
+    aot_tr_exc_pcs[n++] = frame[1];
+    if (frame[0] <= fp) break;
+    fp = frame[0];
+  }
+  aot_tr_exc_npcs = n;
+}
+
 static void aot_tr_exc_hook (void) {
+  int n = aot_tr_exc_npcs, skip_runtime_p = 1;
+  aot_tr_exc_npcs = 0;
   aot_tr_run_len = aot_tr_printed = 0;
-  aot_tr_walk (0, 1);
+  if (n == 0) {
+    aot_tr_walk (0, 1);
+    return;
+  }
+  for (int i = 0; i < n; i++) {
+    uintptr_t ret = aot_tr_exc_pcs[i];
+    if (skip_runtime_p) {
+      Dl_info info;
+      if (dladdr ((void *) (ret - 1), &info) != 0 && aot_tr_runtime_name_p (info.dli_sname))
+        continue;
+      skip_runtime_p = 0;
+    }
+    if (aot_tr_printed >= 64) {
+      aot_tr_flush_run ();
+      aot_tr_writes ("  ... (more frames not shown)\n");
+      break;
+    }
+    if (aot_tr_frame (ret, 1)) break;
+  }
+  aot_tr_flush_run ();
 }
 
 static void aot_tr_crash (int sig, siginfo_t *si, void *ucv) {
@@ -203,6 +244,7 @@ __attribute__ ((constructor)) static void aot_tr_install (void) {
   sigaction (SIGILL, &sa, NULL);
   sigaction (SIGABRT, &sa, NULL);
   cy__exc_trace_hook = aot_tr_exc_hook;
+  cy__exc_capture_hook = aot_tr_exc_capture;
 }
 #endif
 

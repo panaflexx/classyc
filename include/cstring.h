@@ -718,6 +718,11 @@ C2M_STR_API void c2m_str_drop (const char *s) { c2m__str_unref ((void *) s); }
    the String outlives a later removal. */
 C2M_STR_API void c2m_str_coll_adopt (const char *s) { c2m__str_ref (s); }
 C2M_STR_API void c2m_str_coll_drop (const char *s) { c2m__str_unref ((void *) s); }
+/* The current scope takes over a reference its holder had (no new count):
+   a String received from a channel. */
+C2M_STR_API void c2m_str_coll_take (const char *s) {
+  if (s != NULL) c2m__str_track ((void *) s);
+}
 C2M_STR_API char *c2m_str_coll_share (const char *s) {
   if (s == NULL) return NULL;
   c2m__str_ref (s);
@@ -806,6 +811,17 @@ C2M_STR_API int64_t c2m_str_equals (const char *s, const char *other) {
   for (i = 0; s[i] != '\0' && other[i] != '\0'; i++)
     if (s[i] != other[i]) return 0;
   return s[i] == other[i]; /* both terminated at the same point */
+}
+
+/* Ordering for < <= > >=: -1, 0 or 1 as s sorts before, with or after
+   other.  Bytes compare unsigned, so UTF-8 text sorts by code point.  NULL is
+   the empty string, as for c2m_str_equals.  (int64_t: the compiler reads the
+   whole return register.) */
+C2M_STR_API int64_t c2m_str_compare (const char *s, const char *other) {
+  const unsigned char *a = (const unsigned char *) (s != NULL ? s : "");
+  const unsigned char *b = (const unsigned char *) (other != NULL ? other : "");
+  while (*a != '\0' && *a == *b) a++, b++;
+  return *a < *b ? -1 : *a > *b ? 1 : 0;
 }
 
 /* ============================================================================

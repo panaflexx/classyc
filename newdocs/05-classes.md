@@ -47,7 +47,29 @@ double Kelvin => celsius + 273.15;    // read-only, expression-bodied
 
 No access modifiers (`private set`). Field initializers (`= 0`) run in every
 constructor. Properties can be `virtual` / `abstract` / `override`, and can
-appear in interfaces.
+appear in interfaces. An assignment or `++` on a property has the C# value:
+`int old = c.Count++;`, `x = (c.Total += 5) * 2`
+([`static-fields.cy`](snippets/static-fields.cy)).
+
+### Static fields
+
+([`static-fields.cy`](snippets/static-fields.cy))
+
+```c
+class Counter {
+    static int Made = 0;               // one per class, not per object
+    static Counter *Last;
+    int Id;
+    Counter() { Id = ++Made; Last = this; }
+};
+Counter.Made                           // also c.Made, Box<int>.Made
+```
+
+A static field is a global (`__sf_Counter_Made`): read and written as
+`C.F`, bare inside the class's methods and `Func` lambdas, and from derived
+classes. Each specialization of a generic class has its own. A static field
+can't hold a value of its own class (the class isn't complete yet): use a
+pointer. Static properties aren't supported.
 
 ### Object initializers
 

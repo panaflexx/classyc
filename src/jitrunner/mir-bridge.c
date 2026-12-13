@@ -23,6 +23,7 @@
 #include "cyexc.h"
 #define CYFIBER_IMPLEMENTATION /* jitrunner is a "host tool" per cyfiber.h's own doc comment */
 #include "cyfiber.h"
+#include "cyfiber-arena.h" /* per-fiber String/object arenas */
 #include "mir.h"
 #include "mir-dbinfo.h"
 #include "mir-gen.h"
@@ -181,6 +182,8 @@ static void *import_resolver(const char *name){
     if(strcmp(name,"c2m_str_contains")==0) return (void*)c2m_str_contains;
     if(strcmp(name,"c2m_str_trim")==0) return (void*)c2m_str_trim;
     if(strcmp(name,"c2m_str_equals")==0) return (void*)c2m_str_equals;
+    if(strcmp(name,"c2m_str_compare")==0) return (void*)c2m_str_compare;
+    if(strcmp(name,"c2m_str_coll_take")==0) return (void*)c2m_str_coll_take;
     if(strcmp(name,"c2m_str_split")==0) return (void*)c2m_str_split;
     if(strcmp(name,"c2m_str_join")==0) return (void*)c2m_str_join;
     if(strcmp(name,"c2m_str_detach")==0) return (void*)c2m_str_detach;

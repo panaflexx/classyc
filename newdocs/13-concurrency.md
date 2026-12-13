@@ -24,6 +24,14 @@ cy_sched_shutdown();
 - `Recv(&v)` returns 0 once the channel is closed and drained.
 - `Send` on a closed channel throws `RuntimeException("send on closed
   channel")`; closing twice throws.
+- Strings, `Func` closures, and class values (including nested classes and
+  move-only types such as `List<T>` or classes with destructors) go through
+  `Chan<T>` safely: `Send` keeps an owned copy (or takes over a moved-in
+  move-only value), `Recv(&v)` destroys `v`'s previous class value before
+  overwriting it (and leaves `v` untouched if the receive fails or times out),
+  and values still buffered when the channel is deleted are destroyed.
+- Each fiber has its own String and object arena, so a fiber that parks
+  inside a scope never frees another fiber's Strings.
 - Without `-ffibers`, `go` / `await` are errors ("use -ffibers to enable").
 
 The snippet ran 20 times without a difference.
