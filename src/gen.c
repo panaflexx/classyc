@@ -3780,6 +3780,8 @@ static op_t gen_dict_iter_count (c2m_ctx_t c2m_ctx, MIR_op_t obj_op) {
    front lets us keep the bind code grouped with the other dict gen helpers. */
 static MIR_op_t gen_dict_key_op (c2m_ctx_t c2m_ctx, const char *key_str, size_t len);
 static op_t gen_dict_unwrap (c2m_ctx_t c2m_ctx, op_t dop);
+static op_t gen_dict_unwrap_double (c2m_ctx_t c2m_ctx, op_t dop);
+static op_t gen_dict_unwrap_int (c2m_ctx_t c2m_ctx, op_t dop);
 /* c2m_str_own import setup (defined later) — the binder copies value-semantic
    String fields into class targets via str_own, matching the assignment path. */
 static void string_ensure_imports (c2m_ctx_t c2m_ctx);
@@ -3990,20 +3992,17 @@ static op_t gen_dict_bind_collection_field (c2m_ctx_t c2m_ctx, struct type *cls_
       gen_dict_bind_into (c2m_ctx, el_cls_type, el_dv, el_obj, lenient, pos);
       el_arg = el_obj;
     } else if (floating_type_p (el_type)) {
-      /* Floating-point element (e.g. List<double>): the union payload at offset
-         8 holds the value's raw bits (dict_create_number stores a `double`), so
-         read it back with the element's float type directly rather than loading
-         an I64 and emitting an invalid DMOV from an integer register. */
-      op_t elp = force_reg (c2m_ctx, el_dv, MIR_T_I64);
+      /* Floating-point element (e.g. List<double>/List<float>): convert
+         DICT_NUMBER directly and DICT_INT64/DICT_BOOL via I2D so whole-number
+         JSON elements aren't bit-punned as subnormal doubles. */
       MIR_type_t el_mir_t = get_mir_type (c2m_ctx, el_type);
-      MIR_type_t load_t = el_mir_t == MIR_T_LD ? MIR_T_D : el_mir_t;
-      op_t fval = get_new_temp (c2m_ctx, load_t);
-      emit2 (c2m_ctx, tp_mov (load_t), fval.mir_op,
-             MIR_new_mem_op (ctx, load_t, 8, elp.mir_op.u.reg, 0, 1));
-      el_arg = (el_mir_t == MIR_T_LD) ? cast (c2m_ctx, fval, el_mir_t, TRUE) : fval;
+      op_t dval = gen_dict_unwrap_double (c2m_ctx, el_dv);
+      el_arg = (el_mir_t != MIR_T_D) ? cast (c2m_ctx, dval, el_mir_t, TRUE) : dval;
     } else if (scalar_type_p (el_type) || string_type_p (el_type)) {
-      /* Scalar / pointer element: unwrap the union payload. */
-      op_t unwrapped = gen_dict_unwrap (c2m_ctx, el_dv);
+      /* Scalar / pointer element: unwrap the union payload (converting
+         DICT_NUMBER -> int64 for integer elements). */
+      op_t unwrapped = integer_type_p (el_type) ? gen_dict_unwrap_int (c2m_ctx, el_dv)
+                                                : gen_dict_unwrap (c2m_ctx, el_dv);
       /* Cast the I64 payload to the element's MIR type if needed. */
       MIR_type_t el_mir_t = get_mir_type (c2m_ctx, el_type);
       if (el_mir_t != MIR_T_I64 && el_mir_t != MIR_T_UNDEF) {
@@ -4182,28 +4181,21 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
              MIR_new_alias_mem_op (ctx, mir_t, 0, field_addr.mir_op.u.reg, 0, 1, alias, 0),
              coll.mir_op);
     } else if (floating_type_p (mtype)) {
-      /* Floating-point leaf (float/double/long double).  The union payload at
-         offset 8 holds the value's raw bits (dict_create_number stores a
-         `double` there), so read it back with the field's own float type
-         instead of loading an I64 and emitting an invalid DMOV from an integer
-         register.  A narrower `float` field reads the low 4 bytes; long double
-         is stored as a double and widened on load. */
+      /* Floating-point leaf (float/double/long double): convert DICT_NUMBER
+         directly and DICT_INT64/DICT_BOOL via I2D, then narrow/widen to the
+         field's exact floating type. */
       MIR_type_t mir_t = get_mir_type (c2m_ctx, mtype);
-      MIR_type_t load_t = mir_t == MIR_T_LD ? MIR_T_D : mir_t;
       MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
-      op_t fval = get_new_temp (c2m_ctx, load_t);
-      emit2 (c2m_ctx, tp_mov (load_t), fval.mir_op,
-             MIR_new_mem_op (ctx, load_t, 8, val_dv.mir_op.u.reg, 0, 1));
-      if (mir_t == MIR_T_LD) fval = cast (c2m_ctx, fval, mir_t, TRUE);
+      op_t fval = gen_dict_unwrap_double (c2m_ctx, val_dv);
+      if (mir_t != MIR_T_D) fval = cast (c2m_ctx, fval, mir_t, TRUE);
       emit2 (c2m_ctx, tp_mov (mir_t),
              MIR_new_alias_mem_op (ctx, mir_t, 0, field_addr.mir_op.u.reg, 0, 1, alias, 0),
              fval.mir_op);
     } else if (scalar_type_p (mtype) || string_type_p (mtype)) {
       /* Unwrap the union payload (offset 8 of DictValue) and store into the
-         slot.  Same path as `(T)d.x` would take for a scalar leaf.  Struct
-         String fields land here too: structs have no destructor, so they keep
-         borrowing the dict-arena pointer (the dict must outlive them). */
-      op_t unwrapped = gen_dict_unwrap (c2m_ctx, val_dv);
+         slot (converting DICT_NUMBER -> int64 for integer fields). */
+      op_t unwrapped = integer_type_p (mtype) ? gen_dict_unwrap_int (c2m_ctx, val_dv)
+                                              : gen_dict_unwrap (c2m_ctx, val_dv);
       MIR_type_t mir_t = get_mir_type (c2m_ctx, mtype);
       MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
       emit2 (c2m_ctx, tp_mov (mir_t),
@@ -4490,8 +4482,83 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx);
 /* Unwrap a dict value for TARGET.  A String target gets a tracked arena copy:
    the payload lives in the dict, which can be deleted while the String (or a
    collection holding it) lives on. */
+/* Unwrap a DictValue* to a double (MIR_T_D): reads DICT_NUMBER (2) directly,
+   converts DICT_INT64 (3) and DICT_BOOL (1) via I2D, and yields 0.0 for NULL
+   or non-numeric tags so `(double)d.n` never bit-puns an integer payload. */
+static op_t gen_dict_unwrap_double (c2m_ctx_t c2m_ctx, op_t dop) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t ptr = force_reg (c2m_ctx, dop, MIR_T_I64);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_D);
+  op_t tag = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t iv = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_label_t done = MIR_new_label (ctx), not_num = MIR_new_label (ctx),
+              not_i64 = MIR_new_label (ctx);
+  emit2 (c2m_ctx, MIR_DMOV, res.mir_op, MIR_new_double_op (ctx, 0.0));
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, done), ptr.mir_op, MIR_new_int_op (ctx, 0));
+  emit2 (c2m_ctx, MIR_MOV, tag.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I32, 0, ptr.mir_op.u.reg, 0, 1));
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, not_num), tag.mir_op, MIR_new_int_op (ctx, 2));
+  emit2 (c2m_ctx, MIR_DMOV, res.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_D, 8, ptr.mir_op.u.reg, 0, 1));
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done));
+  emit_label_insn_opt (c2m_ctx, not_num);
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, not_i64), tag.mir_op, MIR_new_int_op (ctx, 3));
+  emit2 (c2m_ctx, MIR_MOV, iv.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I64, 8, ptr.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_I2D, res.mir_op, iv.mir_op);
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done));
+  emit_label_insn_opt (c2m_ctx, not_i64);
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, done), tag.mir_op, MIR_new_int_op (ctx, 1));
+  emit2 (c2m_ctx, MIR_MOV, iv.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I32, 8, ptr.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_I2D, res.mir_op, iv.mir_op);
+  emit_label_insn_opt (c2m_ctx, done);
+  return res;
+}
+
+/* Unwrap a DictValue* to an int64 (MIR_T_I64): converts DICT_NUMBER (2) via
+   D2I, reads int32 for DICT_BOOL (1), and reads int64 for DICT_INT64 (3) etc.,
+   yielding 0 for NULL. */
+static op_t gen_dict_unwrap_int (c2m_ctx_t c2m_ctx, op_t dop) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t ptr = force_reg (c2m_ctx, dop, MIR_T_I64);
+  op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t tag = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t dv = get_new_temp (c2m_ctx, MIR_T_D);
+  MIR_label_t done = MIR_new_label (ctx), not_num = MIR_new_label (ctx),
+              not_bool = MIR_new_label (ctx);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, 0));
+  emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, done), ptr.mir_op, MIR_new_int_op (ctx, 0));
+  emit2 (c2m_ctx, MIR_MOV, tag.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I32, 0, ptr.mir_op.u.reg, 0, 1));
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, not_num), tag.mir_op, MIR_new_int_op (ctx, 2));
+  emit2 (c2m_ctx, MIR_DMOV, dv.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_D, 8, ptr.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_D2I, res.mir_op, dv.mir_op);
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done));
+  emit_label_insn_opt (c2m_ctx, not_num);
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, not_bool), tag.mir_op, MIR_new_int_op (ctx, 1));
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I32, 8, ptr.mir_op.u.reg, 0, 1));
+  emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done));
+  emit_label_insn_opt (c2m_ctx, not_bool);
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_I64, 8, ptr.mir_op.u.reg, 0, 1));
+  emit_label_insn_opt (c2m_ctx, done);
+  return res;
+}
+
 static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  if (target != NULL && floating_type_p (target)) {
+    MIR_type_t mt = get_mir_type (c2m_ctx, target);
+    op_t dval = gen_dict_unwrap_double (c2m_ctx, op);
+    return (mt != MIR_T_D) ? cast (c2m_ctx, dval, mt, TRUE) : dval;
+  }
+  if (target != NULL && integer_type_p (target))
+    return gen_dict_unwrap_int (c2m_ctx, op);
   op_t res = gen_dict_unwrap (c2m_ctx, op);
   if (target != NULL && builtin_string_type_p (target)) {
     MIR_op_t arg;
@@ -4756,15 +4823,25 @@ static int class_string_member_store_p (node_t assign) {
   struct type *pt;
   if (assign == NULL || assign->code != N_ASSIGN) return 0;
   lhs = NL_HEAD (assign->u.ops);
+  if (lhs == NULL) return 0;
+  fe = (struct expr *) lhs->attr;
+  if (fe == NULL || !builtin_string_type_p (fe->type)) return 0;
+  /* Unwrap subscripts on fixed-size String array members (`obj.Tags[i] = s`,
+     `this->Grid[r][c] = s`), stopping only for actual array members (not a
+     `String *` pointer field such as List.data). */
+  while (lhs != NULL && lhs->code == N_IND) {
+    node_t base = NL_HEAD (lhs->u.ops);
+    struct expr *be = base != NULL ? (struct expr *) base->attr : NULL;
+    if (be == NULL || be->type == NULL || be->type->arr_type == NULL) return 0;
+    lhs = base;
+  }
   if (lhs == NULL || (lhs->code != N_FIELD && lhs->code != N_DEREF_FIELD)) return 0;
   parent = NL_HEAD (lhs->u.ops);
   pe = parent != NULL ? (struct expr *) parent->attr : NULL;
   pt = pe != NULL ? pe->type : NULL;
   if (pt == NULL) return 0;
   if (lhs->code == N_DEREF_FIELD && pt->mode == TM_PTR) pt = pt->u.ptr_type;
-  if (pt == NULL || pt->mode != TM_CLASS) return 0;
-  fe = (struct expr *) lhs->attr;
-  return fe != NULL && builtin_string_type_p (fe->type);
+  return pt != NULL && pt->mode == TM_CLASS;
 }
 
 /* Devirtualization (OOP 5a).  The whole program is one unit, so for a
@@ -4867,6 +4944,10 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
       md = (decl_t) m->attr;
       if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
       if (builtin_string_type_p (mt) || mt->mode == TM_CLASS) { any = 1; break; }
+      if (mt->mode == TM_ARR) {
+        struct type *et = fixed_array_leaf (mt, NULL);
+        if (et != NULL && (builtin_string_type_p (et) || et->mode == TM_CLASS)) { any = 1; break; }
+      }
     }
     if (!any) return;
   }
@@ -4927,6 +5008,61 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
          order `delete` uses for the object itself. */
       gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, mt->u.tag_type), nested.mir_op);
       gen_class_string_members_drop (c2m_ctx, nested.mir_op, mt);
+    } else if (mt->mode == TM_ARR) {
+      long long count = 0;
+      struct type *et = fixed_array_leaf (mt, &count);
+      if (et != NULL && count > 0
+          && (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et)
+              || (et->mode == TM_CLASS && class_value_destroy_p (c2m_ctx, et, 0)))) {
+        mir_size_t esz = type_size (c2m_ctx, et);
+        op_t cur = get_new_temp (c2m_ctx, MIR_T_I64);
+        op_t end = get_new_temp (c2m_ctx, MIR_T_I64);
+        MIR_label_t lp = MIR_new_label (ctx), dn = MIR_new_label (ctx);
+        emit3 (c2m_ctx, MIR_ADD, cur.mir_op, base.mir_op, MIR_new_int_op (ctx, (long) md->offset));
+        emit3 (c2m_ctx, MIR_ADD, end.mir_op, cur.mir_op,
+               MIR_new_int_op (ctx, (long) ((mir_size_t) count * esz)));
+        emit_label_insn_opt (c2m_ctx, lp);
+        emit3 (c2m_ctx, MIR_UBGE, MIR_new_label_op (ctx, dn), cur.mir_op, end.mir_op);
+        if (builtin_string_type_p (et)) {
+          op_t fld = get_new_temp (c2m_ctx, MIR_T_I64);
+          MIR_op_t darg;
+          emit2 (c2m_ctx, MIR_MOV, fld.mir_op,
+                 MIR_new_mem_op (ctx, MIR_T_I64, 0, cur.mir_op.u.reg, 0, 1));
+          darg = fld.mir_op;
+          gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+        } else if (func_class_type_p (et)) {
+          node_t em = find_class_field_member (c2m_ctx, et->u.tag_type, "__env");
+          if (em != NULL && em->attr != NULL) {
+            op_t env = get_new_temp (c2m_ctx, MIR_T_I64);
+            MIR_op_t darg;
+            emit2 (c2m_ctx, MIR_MOV, env.mir_op,
+                   MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
+                                   cur.mir_op.u.reg, 0, 1));
+            darg = env.mir_op;
+            gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+          }
+        } else if (event_class_type_p (et)) {
+          static const char *const ev_fields[] = {"__blk", "__old"};
+          for (int k = 0; k < 2; k++) {
+            node_t em = find_class_field_member (c2m_ctx, et->u.tag_type, ev_fields[k]);
+            if (em != NULL && em->attr != NULL) {
+              op_t blk = get_new_temp (c2m_ctx, MIR_T_I64);
+              MIR_op_t darg;
+              emit2 (c2m_ctx, MIR_MOV, blk.mir_op,
+                     MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
+                                     cur.mir_op.u.reg, 0, 1));
+              darg = blk.mir_op;
+              gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+            }
+          }
+        } else {
+          gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, et->u.tag_type), cur.mir_op);
+          gen_class_string_members_drop (c2m_ctx, cur.mir_op, et);
+        }
+        emit3 (c2m_ctx, MIR_ADD, cur.mir_op, cur.mir_op, MIR_new_int_op (ctx, (long) esz));
+        emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, lp));
+        emit_label_insn_opt (c2m_ctx, dn);
+      }
     }
   }
 }
@@ -5015,6 +5151,42 @@ static void gen_value_copy_fields (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type
         gen_call_dtor (c2m_ctx, adopt, sub.mir_op);
       } else {
         gen_value_copy_fields (c2m_ctx, sub.mir_op, mt);
+      }
+    } else if (mt->mode == TM_ARR) {
+      long long count = 0;
+      struct type *et = fixed_array_leaf (mt, &count);
+      if (et != NULL && count > 0
+          && (builtin_string_type_p (et) || func_class_type_p (et)
+              || class_value_owns_p (c2m_ctx, et, 0))) {
+        mir_size_t esz = type_size (c2m_ctx, et);
+        op_t cur = get_new_temp (c2m_ctx, MIR_T_I64);
+        op_t end = get_new_temp (c2m_ctx, MIR_T_I64);
+        MIR_label_t lp = MIR_new_label (ctx), dn = MIR_new_label (ctx);
+        emit3 (c2m_ctx, MIR_ADD, cur.mir_op, base.mir_op, MIR_new_int_op (ctx, (long) md->offset));
+        emit3 (c2m_ctx, MIR_ADD, end.mir_op, cur.mir_op,
+               MIR_new_int_op (ctx, (long) ((mir_size_t) count * esz)));
+        emit_label_insn_opt (c2m_ctx, lp);
+        emit3 (c2m_ctx, MIR_UBGE, MIR_new_label_op (ctx, dn), cur.mir_op, end.mir_op);
+        if (builtin_string_type_p (et)) {
+          MIR_op_t efld = MIR_new_mem_op (ctx, MIR_T_I64, 0, cur.mir_op.u.reg, 0, 1);
+          op_t v = get_new_temp (c2m_ctx, MIR_T_I64), owned;
+          MIR_op_t arg;
+          string_ensure_imports (c2m_ctx);
+          emit2 (c2m_ctx, MIR_MOV, v.mir_op, efld);
+          arg = v.mir_op;
+          owned = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &arg);
+          owned = force_reg (c2m_ctx, owned, MIR_T_I64);
+          emit2 (c2m_ctx, MIR_MOV, efld, owned.mir_op);
+        } else if (func_class_type_p (et)) {
+          node_t adopt = find_def (c2m_ctx, S_REGULARS,
+                                   build_id (c2m_ctx, "__func_adopt", no_pos), top_scope, NULL);
+          gen_call_dtor (c2m_ctx, adopt, cur.mir_op);
+        } else {
+          gen_value_copy_fields (c2m_ctx, cur.mir_op, et);
+        }
+        emit3 (c2m_ctx, MIR_ADD, cur.mir_op, cur.mir_op, MIR_new_int_op (ctx, (long) esz));
+        emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, lp));
+        emit_label_insn_opt (c2m_ctx, dn);
       }
     }
   }
@@ -9867,28 +10039,12 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         if (src_e && src_e->type && src_e->type->mode == TM_DICT
             && type->mode != TM_DICT) {
           if (floating_type_p (type)) {
-            /* Floating target (e.g. `(double)d.price`): the union payload holds
-               the value's raw bits (dict_create_number stores a `double`), so
-               read offset 8 with the float type directly rather than unwrapping
-               an I64 and doing a bogus int->float numeric conversion. */
-            MIR_type_t load_t = (t == MIR_T_LD) ? MIR_T_D : t;
-            op_t dvp = force_reg (c2m_ctx, op1, MIR_T_I64);
-            op_t fval = get_new_temp (c2m_ctx, load_t);
-            /* NULL-guard (missing key / JSON null): yield 0.0 instead of
-               dereferencing offset 8 of NULL, mirroring gen_dict_unwrap. */
-            MIR_label_t fdone = MIR_new_label (ctx);
-            emit2 (c2m_ctx, tp_mov (load_t), fval.mir_op,
-                   load_t == MIR_T_F ? MIR_new_float_op (ctx, 0.0f)
-                                     : MIR_new_double_op (ctx, 0.0));
-            emit3 (c2m_ctx, MIR_BEQ, MIR_new_label_op (ctx, fdone), dvp.mir_op,
-                   MIR_new_int_op (ctx, 0));
-            emit2 (c2m_ctx, tp_mov (load_t), fval.mir_op,
-                   MIR_new_mem_op (ctx, load_t, 8, dvp.mir_op.u.reg, 0, 1));
-            emit_label_insn_opt (c2m_ctx, fdone);
-            res = (t == MIR_T_LD) ? cast (c2m_ctx, fval, t, TRUE) : fval;
+            op_t dval = gen_dict_unwrap_double (c2m_ctx, op1);
+            res = (t != MIR_T_D) ? cast (c2m_ctx, dval, t, TRUE) : dval;
             break;
           }
-          op1 = gen_dict_unwrap (c2m_ctx, op1);
+          op1 = integer_type_p (type) ? gen_dict_unwrap_int (c2m_ctx, op1)
+                                      : gen_dict_unwrap (c2m_ctx, op1);
         }
       }
       res = cast (c2m_ctx, op1, t, TRUE);
@@ -10156,6 +10312,31 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       else
         res = gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &av);
       res = force_reg (c2m_ctx, res, MIR_T_I64);
+      break;
+    }
+    if (func->code == N_ID && call_expr->builtin_call_p
+        && strcmp (func->u.s.s, "__take") == 0) {
+      node_t targ = NL_HEAD (args->u.ops);
+      struct type *vt = targ != NULL && targ->attr != NULL ? ((struct expr *) targ->attr)->type : NULL;
+      if (vt != NULL && builtin_string_type_p (vt)) {
+        MIR_op_t sv = force_reg (c2m_ctx, val_gen (c2m_ctx, targ), MIR_T_I64).mir_op;
+        string_ensure_imports (c2m_ctx);
+        gen_rt_call_void (c2m_ctx, str_coll_take_proto, str_coll_take_item, 1, &sv);
+      } else if (vt != NULL && func_class_type_p (vt)) {
+        node_t em = find_class_field_member (c2m_ctx, vt->u.tag_type, "__env");
+        if (em != NULL && em->attr != NULL) {
+          op_t lv = gen (c2m_ctx, targ, NULL, NULL, FALSE, NULL, NULL);
+          op_t addr = mem_to_address (c2m_ctx, lv, TRUE);
+          op_t env = get_new_temp (c2m_ctx, MIR_T_I64);
+          MIR_op_t earg;
+          emit2 (c2m_ctx, MIR_MOV, env.mir_op,
+                 MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
+                                 addr.mir_op.u.reg, 0, 1));
+          string_ensure_imports (c2m_ctx);
+          earg = env.mir_op;
+          gen_rt_call_void (c2m_ctx, str_coll_take_proto, str_coll_take_item, 1, &earg);
+        }
+      }
       break;
     }
     if (func->code == N_ID && call_expr->builtin_call_p

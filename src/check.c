@@ -5488,30 +5488,52 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
              && TAG_MEMBER_LIST (t->u.tag_type)->code == N_LIST;
     }
 
+    /* If T is a fixed-size array (possibly multidimensional) with constant
+       bounds, store total element count in *N_OUT and return the innermost
+       element type; otherwise return NULL. */
+    static struct type *fixed_array_leaf (struct type *t, long long *n_out) {
+      long long total = 1;
+      if (t == NULL || t->mode != TM_ARR) return NULL;
+      while (t != NULL && t->mode == TM_ARR) {
+        struct arr_type *at = t->u.arr_type;
+        struct expr *sz = (at != NULL && at->size != NULL) ? at->size->attr : NULL;
+        if (sz == NULL || !sz->const_p || sz->c.i_val <= 0) return NULL;
+        if (total > 4096 / sz->c.i_val) return NULL;
+        total *= sz->c.i_val;
+        t = at->el_type;
+      }
+      if (n_out != NULL) *n_out = total;
+      return t;
+    }
+
     /* Copying a T needs more than a bitwise copy (it owns Strings, Func
-       environments, or a class field that does). */
+       environments, or a class / fixed-array field that does). */
     static int class_value_owns_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
       decl_t md;
       struct type *mt;
       if (!class_value_type_p (t) || depth > 16) return FALSE;
       FOR_CLASS_FIELDS (t, m, md, mt) {
-        if (builtin_string_type_p (mt) || func_class_type_p (mt)) return TRUE;
-        if (mt->mode == TM_CLASS && class_value_owns_p (c2m_ctx, mt, depth + 1)) return TRUE;
+        struct type *et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
+        if (et == NULL) continue;
+        if (builtin_string_type_p (et) || func_class_type_p (et)) return TRUE;
+        if (et->mode == TM_CLASS && class_value_owns_p (c2m_ctx, et, depth + 1)) return TRUE;
       }
       return FALSE;
     }
 
     /* A T value going away must be destroyed (a destructor, or something
-       it owns: Strings, Func / Event fields, class fields that need it). */
+       it owns: Strings, Func / Event fields, class or fixed-array fields). */
     static int class_value_destroy_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
       decl_t md;
       struct type *mt;
       if (!class_value_type_p (t) || depth > 16) return FALSE;
       if (class_has_dtor_p (c2m_ctx, t)) return TRUE;
       FOR_CLASS_FIELDS (t, m, md, mt) {
-        if (builtin_string_type_p (mt) || func_class_type_p (mt) || event_class_type_p (mt))
+        struct type *et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
+        if (et == NULL) continue;
+        if (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et))
           return TRUE;
-        if (mt->mode == TM_CLASS && class_value_destroy_p (c2m_ctx, mt, depth + 1)) return TRUE;
+        if (et->mode == TM_CLASS && class_value_destroy_p (c2m_ctx, et, depth + 1)) return TRUE;
       }
       return FALSE;
     }
@@ -5539,17 +5561,19 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       FOR_CLASS_FIELDS (t, m, md, mt) {
         char sub[200];
         node_t fid;
-        if (event_class_type_p (mt)) {
+        struct type *et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
+        if (et == NULL) continue;
+        if (event_class_type_p (et)) {
           snprintf (sub, sizeof (sub), "an Event");
-        } else if (mt->mode != TM_CLASS
-                   || class_move_only_reason (c2m_ctx, mt, sub, sizeof (sub), depth + 1) == NULL) {
+        } else if (et->mode != TM_CLASS
+                   || class_move_only_reason (c2m_ctx, et, sub, sizeof (sub), depth + 1) == NULL) {
           continue;
         }
         fid = MEMBER_DECL (m) != NULL && MEMBER_DECL (m)->code == N_DECL
                 ? NL_HEAD (MEMBER_DECL (m)->u.ops) : NULL;
         snprintf (buf, n, "its field %s is a %s",
                   fid != NULL && fid->code == N_ID ? fid->u.s.s : "?",
-                  type_reflection_name (c2m_ctx, mt, TRUE));
+                  type_reflection_name (c2m_ctx, et, TRUE));
         return buf;
       }
       return NULL;
@@ -5603,7 +5627,8 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
         }
       }
       FOR_CLASS_FIELDS (t, m, md, mt) {
-        if (mt->mode == TM_CLASS) mark_class_dtors_used (c2m_ctx, mt, depth + 1);
+        struct type *et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
+        if (et != NULL && et->mode == TM_CLASS) mark_class_dtors_used (c2m_ctx, et, depth + 1);
       }
     }
 
@@ -5719,8 +5744,16 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
     /* Is LV an lvalue whose Func owns its environment: a class field
        (obj.F, p->F, or F inside a method) or a global? (OOP 4b) */
     static int func_owner_lvalue_p (c2m_ctx_t c2m_ctx, node_t lv) {
-      struct expr *le = lv->attr;
+      struct expr *le;
       (void) c2m_ctx;
+      while (lv != NULL && lv->code == N_IND) {
+        node_t base = NL_HEAD (lv->u.ops);
+        struct expr *be = base != NULL ? (struct expr *) base->attr : NULL;
+        if (be == NULL || be->type == NULL || be->type->arr_type == NULL) return FALSE;
+        lv = base;
+      }
+      if (lv == NULL) return FALSE;
+      le = lv->attr;
       if (lv->code == N_FIELD || lv->code == N_DEREF_FIELD) {
         node_t obj = NL_HEAD (lv->u.ops);
         struct expr *oe = obj->attr;
@@ -10294,12 +10327,10 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
                            && class_move_only_reason (c2m_ctx, decl->decl_spec.type,
                                                       (char[256]){0}, 256, 0) == NULL;
       }
-      /* P5: stack arrays of dtor-bearing class elements (`Pt arr[2];`) leak
-         their elements at scope exit (arrays never got the RAII treatment
-         above, which requires a plain TM_CLASS).  Synthesize per-element
-         `arr[i].__dtor_T()` calls (reverse order, like C++) as the decl's
-         dtor_call so the defer machinery runs them at every scope exit.
-         Constant bound only — VLAs of class elements are not destroyed. */
+      /* P5: stack arrays of class values needing destruction (`Pt arr[2];`,
+         `Person arr[2];`): run `__destroy (arr[i])` in reverse order at scope
+         exit so both user destructors and owned String/Func/Event/nested
+         fields are released.  Constant bound only — VLAs are not destroyed. */
       if (decl_node->code == N_SPEC_DECL && declarator->code == N_DECL && id != NULL
           && id->code == N_ID && scope != NULL && scope->code == N_BLOCK && !param_p
           && !decl->decl_spec.typedef_p && !decl->decl_spec.static_p
@@ -10307,42 +10338,29 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           && decl->decl_spec.type->mode == TM_ARR
           && decl->decl_spec.type->u.arr_type != NULL
           && decl->decl_spec.type->u.arr_type->el_type != NULL
-          && decl->decl_spec.type->u.arr_type->el_type->mode == TM_CLASS
-          && decl->decl_spec.type->u.arr_type->el_type->u.tag_type != NULL) {
+          && class_value_destroy_p (c2m_ctx, decl->decl_spec.type->u.arr_type->el_type, 0)) {
         struct arr_type *at = decl->decl_spec.type->u.arr_type;
         struct expr *asz = at->size != NULL ? at->size->attr : NULL;
-        node_t etag = at->el_type->u.tag_type;
-        node_t ecid = NL_HEAD (etag->u.ops);
         long long anel = (asz != NULL && asz->const_p) ? asz->c.i_val : 0;
-        char dnm[320];
-        node_t arr_dtor_id;
-        if (ecid != NULL && ecid->code == N_ID && anel > 0 && anel <= 4096) {
-          snprintf (dnm, sizeof (dnm), "__dtor_%s", ecid->u.s.s);
-          arr_dtor_id = build_id (c2m_ctx, dnm, POS (id));
-          if (find_def (c2m_ctx, S_REGULARS, arr_dtor_id, scope, NULL) != NULL
-              || find_def (c2m_ctx, S_REGULARS, arr_dtor_id, top_scope, NULL) != NULL) {
-            node_t blk = new_node (c2m_ctx, N_LIST);
-            int arr_ok = TRUE;
-            unsigned arr_saved;
-            for (long long ai = anel - 1; ai >= 0; ai--) {
-              node_t dc
-                = new_pos_node2 (c2m_ctx, N_CALL, POS (id),
-                                 new_pos_node2 (c2m_ctx, N_FIELD, POS (id),
-                                                new_pos_node2 (c2m_ctx, N_IND, POS (id),
-                                                               copy_node (c2m_ctx, id),
-                                                               new_i_node (c2m_ctx, (long) ai,
-                                                                           POS (id))),
-                                                build_id (c2m_ctx, dnm, POS (id))),
-                                 new_node (c2m_ctx, N_LIST));
-              arr_saved = n_errors;
-              check (c2m_ctx, dc, decl_node);
-              if (n_errors != arr_saved) { arr_ok = FALSE; break; }
-              op_append (c2m_ctx, blk,
-                         new_pos_node2 (c2m_ctx, N_EXPR, POS (id),
-                                        new_node (c2m_ctx, N_LIST), dc));
-            }
-            if (arr_ok) decl->dtor_call = blk;
+        if (anel > 0 && anel <= 4096) {
+          node_t blk = new_node (c2m_ctx, N_LIST);
+          int arr_ok = TRUE;
+          unsigned arr_saved;
+          for (long long ai = anel - 1; ai >= 0; ai--) {
+            node_t el = new_pos_node2 (c2m_ctx, N_IND, POS (id),
+                                       copy_node (c2m_ctx, id),
+                                       new_i_node (c2m_ctx, (long) ai, POS (id)));
+            node_t dc = new_pos_node2 (c2m_ctx, N_CALL, POS (id),
+                                       build_id (c2m_ctx, "__destroy", POS (id)),
+                                       new_pos_node1 (c2m_ctx, N_LIST, POS (id), el));
+            arr_saved = n_errors;
+            check (c2m_ctx, dc, decl_node);
+            if (n_errors != arr_saved) { arr_ok = FALSE; break; }
+            op_append (c2m_ctx, blk,
+                       new_pos_node2 (c2m_ctx, N_EXPR, POS (id),
+                                      new_node (c2m_ctx, N_LIST), dc));
           }
+          if (arr_ok) decl->dtor_call = blk;
         }
       }
       if (param_p && event_class_type_p (decl->decl_spec.type))
@@ -14927,6 +14945,20 @@ if (base != NULL && base->code == N_ID) {
             r->op_link = saved_link;
             e = r->attr;
           }
+          break;
+        }
+        /* __take (x): hand an untracked collection reference / Func environment
+           over to the caller's String arena (List.Pop).  No-op for other types. */
+        if (op1->code == N_ID && strcmp (op1->u.s.s, "__take") == 0
+            && NL_NEXT (op1) != NULL && NL_HEAD (NL_NEXT (op1)->u.ops) != NULL
+            && NL_NEXT (NL_HEAD (NL_NEXT (op1)->u.ops)) == NULL) {
+          node_t targ = NL_HEAD (NL_NEXT (op1)->u.ops);
+          if (targ->attr == NULL) check (c2m_ctx, targ, r);
+          e = create_expr (c2m_ctx, r);
+          e->type->mode = TM_BASIC;
+          e->type->u.basic_type = TP_VOID;
+          e->builtin_call_p = TRUE;
+          e->def_node = NULL;
           break;
         }
         /* Channel transfer intrinsics for Chan<T> (moves raw bytes through cchan):

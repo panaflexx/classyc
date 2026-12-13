@@ -390,6 +390,7 @@ class List<T> {
         this->length--;
         T item = move *(this->data + this->length);
         memset((void*)(this->data + this->length), 0, sizeof(T));
+        __take(item);
         return move item;
     }
 

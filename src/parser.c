@@ -2506,9 +2506,10 @@ static int symbol_find (c2m_ctx_t c2m_ctx, enum symbol_mode mode, node_t id, nod
    inside a function) are not yet visible at top_scope when the specialization is
    first checked (it is injected before the enclosing function).  Collect them
    here during specialization creation and apply at N_MODULE check start. */
-typedef struct { node_t id; node_t class_def; } local_type_hoist_t;
+typedef struct { node_t id; node_t class_def; int is_typedef_p; } local_type_hoist_t;
 DEF_VARR (local_type_hoist_t);
 static VARR (local_type_hoist_t) *local_type_hoists;
+static VARR (local_type_hoist_t) *local_typedefs;
 
 /* Returns 1 if `name` is a registered generic class template. */
 static int is_generic_class_p (c2m_ctx_t c2m_ctx, const char *name) {
@@ -3981,13 +3982,14 @@ static node_t get_or_create_specialization (c2m_ctx_t c2m_ctx,
 
   VARR_PUSH (cstr_t, generic_in_progress, spec_name);
 
-  /* Collect local/nested class type args for later hoist into top_scope
-     (applied at N_MODULE check start -- see apply_local_type_hoists). */
+  /* Collect local/nested class and typedef type args for later hoist into
+     top_scope (applied at N_MODULE check start). */
   if (local_type_hoists != NULL && curr_scope != NULL) {
     for (int _ai = 0; _ai < n_args; _ai++) {
       node_t _ta = args[_ai];
       symbol_t _sym;
       node_t _cdef = NULL;
+      int _is_td = 0;
       while (_ta != NULL && _ta->code == N_POINTER) _ta = NL_HEAD (_ta->u.ops);
       if (_ta == NULL || _ta->code != N_ID || _ta->u.s.s == NULL) continue;
       if (strncmp (_ta->u.s.s, "__generic_", 10) == 0) continue;
@@ -4000,6 +4002,26 @@ static node_t get_or_create_specialization (c2m_ctx_t c2m_ctx,
       else if (symbol_find (c2m_ctx, S_TAG, _ta, curr_scope, &_sym)
                && _sym.def_node != NULL && _sym.def_node->code == N_CLASS)
         _cdef = _sym.def_node;
+      if (_cdef == NULL && local_typedefs != NULL) {
+        /* Block-scoped typedef used as a generic type arg: emit a copy into
+           pending_lambdas right before this specialization (and after any
+           generic types the typedef itself referenced, e.g. List<String> or
+           Func<...>), so check sees the typedef with complete target layout. */
+        for (size_t _ti = VARR_LENGTH (local_type_hoist_t, local_typedefs); _ti > 0; _ti--) {
+          local_type_hoist_t *_lt = &VARR_ADDR (local_type_hoist_t, local_typedefs)[_ti - 1];
+          if (_lt->id != NULL && _lt->id->u.s.s != NULL && strcmp (_lt->id->u.s.s, _ta->u.s.s) == 0) {
+            if (!_lt->is_typedef_p) { /* reuse flag as "already emitted" (1 -> 2) */
+              _lt->is_typedef_p = 1;
+            }
+            if (_lt->is_typedef_p == 1) {
+              _lt->is_typedef_p = 2;
+              VARR_PUSH (node_t, pending_lambdas, copy_node (c2m_ctx, _lt->class_def));
+            }
+            break;
+          }
+        }
+        continue;
+      }
       if (_cdef == NULL) continue;
       /* Dedup. */
       {
@@ -4014,6 +4036,7 @@ static node_t get_or_create_specialization (c2m_ctx_t c2m_ctx,
           local_type_hoist_t _h;
           _h.id = _ta;
           _h.class_def = _cdef;
+          _h.is_typedef_p = _is_td;
           VARR_PUSH (local_type_hoist_t, local_type_hoists, _h);
         }
       }
@@ -6030,9 +6053,19 @@ D (declaration) {
         } else {
           r = new_node (c2m_ctx, N_IGNORE);
         }
-        op_append (c2m_ctx, list,
-                   new_pos_node5 (c2m_ctx, N_SPEC_DECL, POS (decl),
-                                  new_node1 (c2m_ctx, N_SHARE, spec), decl, attrs, asm_part, r));
+        {
+          node_t sd = new_pos_node5 (c2m_ctx, N_SPEC_DECL, POS (decl),
+                                     new_node1 (c2m_ctx, N_SHARE, spec), decl, attrs, asm_part, r);
+          op_append (c2m_ctx, list, sd);
+          if (typedef_p && !is_class_typedef && curr_scope != top_scope && local_typedefs != NULL
+              && op != NULL && op->code == N_ID) {
+            local_type_hoist_t _lt;
+            _lt.id = op;
+            _lt.class_def = sd;
+            _lt.is_typedef_p = 1;
+            VARR_PUSH (local_type_hoist_t, local_typedefs, _lt);
+          }
+        }
         if (!M (',')) break;
       }
     }
@@ -11551,6 +11584,7 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   parse_ctx->catch_depth = 0;
   VARR_CREATE (generic_crossref_t, generic_crossrefs, alloc, 4);
   VARR_CREATE (local_type_hoist_t, local_type_hoists, alloc, 4);
+  VARR_CREATE (local_type_hoist_t, local_typedefs, alloc, 4);
   VARR_CREATE (iface_t, interfaces, alloc, 4);
   VARR_CREATE (generic_fn_tmpl_t, generic_fn_templates, alloc, 4);
   VARR_CREATE (generic_fn_spec_t, generic_fn_specs, alloc, 8);
@@ -11891,6 +11925,8 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
       VARR_DESTROY (generic_deferred_spec_t, generic_deferred_specs);
     if (local_type_hoists != NULL)
       VARR_DESTROY (local_type_hoist_t, local_type_hoists);
+    if (local_typedefs != NULL)
+      VARR_DESTROY (local_type_hoist_t, local_typedefs);
     if (generic_fn_templates != NULL)
       VARR_DESTROY (generic_fn_tmpl_t, generic_fn_templates);
     if (generic_fn_specs != NULL)
