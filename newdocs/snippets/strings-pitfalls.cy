@@ -19,7 +19,7 @@ int main() {
     char *p = (char *) b;
     printf("== %d, equals %d, null %d, ptr %d\n", a == b, a.Equals(b), a == 0, a == p);
 
-    /* 4. Upper() / Lower() change ASCII letters only. */
+    /* 4. Upper() / Lower() map one character to one: ß has no one-letter uppercase. */
     printf("%s\n", "grüße".Upper());
 
     /* 5. A String can't be indexed directly; cast to char * (bytes, not code points). */

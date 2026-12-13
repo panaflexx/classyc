@@ -53,7 +53,6 @@ Known gaps:
 
 - f-string format specs are basic printf specs only: no `{n:5}` without a
   conversion letter, no `,` grouping, no C#-style `{x:N2}`.
-- `Upper()` / `Lower()` are ASCII-only.
 - A string literal inside f-string braces is a syntax error:
   `f"{tls ? "https" : "http"}"` doesn't parse. Put it in a local first.
 - Named arguments only in `new T(...)`: not in value constructor calls

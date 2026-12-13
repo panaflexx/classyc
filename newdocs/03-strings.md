@@ -63,7 +63,7 @@ These are the built-in methods (`include/string_builtins.h`):
 | `Substr(pos, len)` | a negative `pos` or `len`, or `pos` past the end, throws `OutOfBoundsException`; `pos == Length()` gives `""`; a `len` past the end is clamped |
 | `Replace(old, new)` | every occurrence |
 | `Replace(pos, len, new)` | positional, pairs with `Find` |
-| `Upper()`, `Lower()` | **ASCII letters only**: `"grüße".Upper()` is `"GRüßE"` |
+| `Upper()`, `Lower()` | Unicode, one character to one (like C#'s `ToUpperInvariant`): `"grüße".Upper()` is `"GRÜßE"` |
 | `Trim()` | |
 | `Split(sep)` | a new `List<String> *` — `delete` it |
 | `Detach()` | see Lifetimes |
@@ -174,8 +174,9 @@ first gets an error, and only where it becomes a String.
 3. **`s == 0` is a null test**, not `s == ""`. A null String and `""` are
    `==` to each other (both empty text) and a null String is `== 0`.
    Comparing a String with a `char *` variable compares addresses.
-4. **`Upper` / `Lower` are ASCII-only** (the old README's `"Schöne Grüße"`
-   example shows full Unicode case mapping, which doesn't happen).
+4. **`Upper` / `Lower` map one character to one:** `"ß".Upper()` stays
+   `"ß"` (its uppercase is two letters, `"SS"`), and there are no
+   language-specific rules (Turkish dotless `ı`).
 5. **A String can't be indexed:** `s[1]` is an error ("subscripted value is
    neither array nor pointer"). `((char *) s)[1]` gives a byte.
 6. **f-string format specs need a conversion letter:** `{x:.2f}`, not
