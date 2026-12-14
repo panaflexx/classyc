@@ -281,12 +281,13 @@ async def main():
     args = parser.parse_args()
     PORT = args.port
 
-    print("Starting ClassyDB fiber server...")
+    print("Starting ClassyDB server...")
     proc = subprocess.Popen(
         ["../../bin/classyc", "-I", "../../include", "-I", "../../ext/ccchan",
-         "../../examples/http-serve.c", "../../examples/http-serve-fibers.c",
-         "classyc-db-server.cy", "-eg"],
-        cwd="/home/rdavenpo/src/MIR/classyc/examples/beyond-demo",
+         "-ffibers", "-w",
+         "../../examples/http-serve.c", "../../examples/http-serve-workers.cy",
+         "../../examples/http-serve-cchan.c", "classyc-db-server.cy", "-eg"],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     if not await wait_for_bind(proc):
         print("Server failed to start", file=sys.stderr)

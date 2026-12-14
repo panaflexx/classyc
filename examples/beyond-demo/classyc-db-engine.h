@@ -32,27 +32,27 @@ int  dict_array_append(dict array_val, dict new_val);
    ═══════════════════════════════════════════════════════════════════════ */
 
 int IsNumber(dict v) {
-    return v != 0 && (v.type() == DICT_NUMBER || v.type() == DICT_INT64);
+    return v != 0 && (v.Type() == DICT_NUMBER || v.Type() == DICT_INT64);
 }
 
 double AsDouble(dict v) {
     if (v == 0) return 0.0;
-    if (v.type() == DICT_NUMBER) return (double)v;
-    if (v.type() == DICT_INT64)  return (double)(long)v;
+    if (v.Type() == DICT_NUMBER) return (double)v;
+    if (v.Type() == DICT_INT64)  return (double)(long)v;
     return 0.0;
 }
 
 int64_t AsInt64(dict v) {
     if (v == 0) return 0;
-    if (v.type() == DICT_INT64) return (int64_t)(long)v;
-    if (v.type() == DICT_NUMBER) return (int64_t)(double)v;
+    if (v.Type() == DICT_INT64)  return (int64_t)(long)v;
+    if (v.Type() == DICT_NUMBER) return (int64_t)(double)v;
     return 0;
 }
 
 int ValueEq(dict a, dict b) {
     if (a == 0 || b == 0) return (a == 0 && b == 0) ? 1 : 0;
-    DictType ta = a.type();
-    DictType tb = b.type();
+    DictType ta = a.Type();
+    DictType tb = b.Type();
     if (ta != tb) {
         if (IsNumber(a) && IsNumber(b)) return AsDouble(a) == AsDouble(b);
         return 0;
@@ -72,7 +72,7 @@ int ValueEq(dict a, dict b) {
  * values (null / array / object) share the top rank and are not comparable. */
 int ValueTypeRank(dict v) {
     if (v == 0) return 0;
-    switch (v.type()) {
+    switch (v.Type()) {
         case DICT_NUMBER:
         case DICT_INT64:  return 1;
         case DICT_STRING: return 2;
@@ -121,12 +121,12 @@ int ValueLte(dict a, dict b) { return ValueComparable(a, b) && ValueCompare(a, b
  * Null, array, and object conditions fall back to a full DocMatches scan. */
 int IsIndexableScalar(dict v) {
     if (v == 0) return 0;
-    DictType t = v.type();
+    DictType t = v.Type();
     return t == DICT_NUMBER || t == DICT_INT64 || t == DICT_STRING || t == DICT_BOOL;
 }
 
 int ValueIn(dict actual, dict arr) {
-    if (arr == 0 || arr.type() != DICT_ARRAY) return 0;
+    if (arr == 0 || arr.Type() != DICT_ARRAY) return 0;
     for (auto i, item in arr)
         if (ValueEq(actual, item)) return 1;
     return 0;
@@ -139,24 +139,29 @@ int ValueIn(dict actual, dict arr) {
 int FieldMatches(dict doc, String key, dict condition);
 
 int DocMatches(dict doc, dict filter) {
-    if (!filter || filter.type() != DICT_OBJECT) return 1;
+    if (!filter || filter.Type() != DICT_OBJECT) return 1;
     for (auto k, v in filter) {
-        if (k[0] == '$') {
-            if (strcmp(k, "$and") == 0) {
-                if (!v || v.type() != DICT_ARRAY) return 0;
+        String key = (String)k;
+        if (key.StartsWith("$")) {
+            switch (key) {
+            case "$and":
+                if (!v || v.Type() != DICT_ARRAY) return 0;
                 for (auto i, item in v)
                     if (!DocMatches(doc, item)) return 0;
-            } else if (strcmp(k, "$or") == 0) {
-                if (!v || v.type() != DICT_ARRAY) return 0;
+                break;
+            case "$or": {
+                if (!v || v.Type() != DICT_ARRAY) return 0;
                 int any = 0;
                 for (auto i, item in v)
                     if (DocMatches(doc, item)) { any = 1; break; }
                 if (!any) return 0;
-            } else {
+                break;
+            }
+            default:
                 return 0;
             }
         } else {
-            if (!FieldMatches(doc, k, v)) return 0;
+            if (!FieldMatches(doc, key, v)) return 0;
         }
     }
     return 1;
@@ -165,15 +170,25 @@ int DocMatches(dict doc, dict filter) {
 int FieldMatches(dict doc, String key, dict condition) {
     dict actual = doc[(char*)key];
     if (condition == 0) return actual == 0;
-    if (condition.type() != DICT_OBJECT) return ValueEq(actual, condition);
-    for (auto op, opval in condition) {
-        if (strcmp(op, "$eq")  == 0) { if (!ValueEq(actual, opval))  return 0; }
-        else if (strcmp(op, "$gt")  == 0) { if (!ValueGt(actual, opval))  return 0; }
-        else if (strcmp(op, "$gte") == 0) { if (!ValueGte(actual, opval)) return 0; }
-        else if (strcmp(op, "$lt")  == 0) { if (!ValueLt(actual, opval))  return 0; }
-        else if (strcmp(op, "$lte") == 0) { if (!ValueLte(actual, opval)) return 0; }
-        else if (strcmp(op, "$in")  == 0) { if (!ValueIn(actual, opval))  return 0; }
-        else { return 0; }
+    if (condition.Type() != DICT_OBJECT) return ValueEq(actual, condition);
+    for (auto raw_op, opval in condition) {
+        String op = (String)raw_op;
+        switch (op) {
+        case "$eq":     if (!ValueEq(actual, opval))  return 0; break;
+        case "$ne":     if (ValueEq(actual, opval))   return 0; break;
+        case "$gt":     if (!ValueGt(actual, opval))  return 0; break;
+        case "$gte":    if (!ValueGte(actual, opval)) return 0; break;
+        case "$lt":     if (!ValueLt(actual, opval))  return 0; break;
+        case "$lte":    if (!ValueLte(actual, opval)) return 0; break;
+        case "$in":     if (!ValueIn(actual, opval))  return 0; break;
+        case "$exists": {
+            int want = (opval != 0 && (opval.Type() == DICT_BOOL ? (int)opval : (int)AsInt64(opval)) != 0);
+            int present = (actual != 0);
+            if (present != want) return 0;
+            break;
+        }
+        default:        return 0;
+        }
     }
     return 1;
 }
@@ -185,7 +200,7 @@ int FieldMatches(dict doc, String key, dict condition) {
 int db_next_id = 1;
 
 String NewDocId() {
-    return (String)"doc-" + db_next_id++;
+    return f"doc-{db_next_id++}";
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -193,7 +208,9 @@ String NewDocId() {
    ═══════════════════════════════════════════════════════════════════════ */
 
 double NowMs() {
-    return 1000.0 * (double)clock() / (double)CLOCKS_PER_SEC;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
 class OpStats {
@@ -269,7 +286,7 @@ class Index {
     Index(String field) {
         this.field = field;
         this.entries = List<IndexEntry*>();
-        this.entries.owns();
+        this.entries.Owns();
     }
     ~Index() {}
 
@@ -335,7 +352,7 @@ class Index {
             IndexEntry* e = this.entries.Get(pos);
             int cmp = IndexValueCompare(value, e->value);
             if (cmp < 0) break;
-            if (cmp == 0 && strcmp((char*)id, (char*)e->id) == 0) {
+            if (cmp == 0 && id == e->id) {
                 this.entries.RemoveAt(pos);
                 return;
             }
@@ -435,7 +452,7 @@ class Collection {
         this.name = name;
         this.docs = Map<String, dict>();
         this.indexes = Map<String, Index*>();
-        this.indexes.ownsValues();
+        this.indexes.OwnsValues();
     }
 
     ~Collection() {
@@ -458,8 +475,9 @@ class Collection {
     String Insert(dict doc) {
         if (!doc) return NULL;
         double t0 = NowMs();
-        String id = (String)doc._id;
-        if (id == 0 || strlen((char*)id) == 0) {
+        dict raw_id = doc._id;
+        String id = (raw_id != 0 && raw_id.Type() == DICT_STRING) ? (String)raw_id : NULL;
+        if (id == 0 || id.Empty()) {
             id = NewDocId();
             doc._id = id;
         }
@@ -467,7 +485,7 @@ class Collection {
         dict old = this.docs.GetOr(id, NULL);
         if (old) {
             for (auto k, v in this.indexes)
-                v->Remove(id, old);
+                v->Remove(id, old[(char*)k]);
             dict_destroy(old);
         }
         this.docs[id] = owned;
@@ -489,7 +507,7 @@ class Collection {
         if (!old) return 0;
         double t0 = NowMs();
         for (auto k, v in this.indexes)
-            v->Remove(id, old);
+            v->Remove(id, old[(char*)k]);
         dict_destroy(old);
         int removed = this.docs.Remove(id);
         g_perfmon.deletes.add(NowMs() - t0);
@@ -501,22 +519,30 @@ class Collection {
         if (!doc || !update) return;
         double t0 = NowMs();
 
-        /* Snapshot old indexed values so we can maintain indexes after mutation. */
-        Map<String, dict> oldVals = Map<String, dict>();
-        for (auto k, v in this.indexes)
-            oldVals[k] = doc[(char*)k];
+        /* Deep-copy old indexed values before mutation: dict assignment frees
+         * the previous field value in place. */
+        auto oldVals = Map<String, dict>();
+        for (auto k, v in this.indexes) {
+            dict cur = doc[(char*)k];
+            if (cur) oldVals[k] = dict_value_copy(cur);
+        }
 
-        for (auto op, operand in update) {
-            if (strcmp(op, "$set") == 0) {
+        for (auto raw_op, operand in update) {
+            String op = (String)raw_op;
+            switch (op) {
+            case "$set":
                 for (auto k, v in operand) doc[(char*)k] = v;
-            } else if (strcmp(op, "$inc") == 0) {
+                break;
+            case "$inc":
                 for (auto k, v in operand) {
                     dict cur = doc[(char*)k];
                     double nv = AsDouble(cur) + AsDouble(v);
                     doc[(char*)k] = dict_create_number(nv);
                 }
-            } else if (strcmp(op, "$unset") == 0) {
+                break;
+            case "$unset":
                 for (auto k, v in operand) doc[(char*)k] = NULL;
+                break;
             }
         }
 
@@ -527,41 +553,65 @@ class Collection {
                 v->Remove(id, oldv);
                 v->Insert(id, doc);
             }
+            if (oldv) dict_destroy(oldv);
         }
         g_perfmon.updates.add(NowMs() - t0);
     }
 
     /* Index-assisted candidates for one field condition, or NULL when the
      * index cannot answer it (no index, or a non-scalar / unsupported
-     * condition).  A non-NULL result is EXACT — it matches precisely the docs
-     * DocMatches would accept for this field — so a caller whose whole filter
-     * is this one field may skip the DocMatches re-check. */
+     * condition).  Handles equality, $in, single-sided ranges, and bounded
+     * ranges like {"$gte": 25, "$lt": 40} in one index scan. */
     List<String>* _FindIdsIndexedField(String field, dict condition) {
         Index* idx = this.indexes.GetOr(field, NULL);
         if (!idx) return NULL;
-        if (condition != 0 && condition.type() == DICT_OBJECT) {
-            if ((int)condition.length() != 1) return NULL;
-            for (auto op, opval in condition) {
-                if (strcmp(op, "$in")  == 0) {
-                    if (opval.type() != DICT_ARRAY) return NULL;
-                    auto result = new List<String>();
-                    for (auto i, val in opval) {
-                        if (!IsIndexableScalar(val)) { delete result; return NULL; }
-                        auto partial = idx->FindEqual(val);
-                        if (partial) {
-                            result->AddRange(partial);
-                            delete partial;
+        if (condition != 0 && condition.Type() == DICT_OBJECT) {
+            int nops = (int)condition.Length();
+            if (nops == 0) return NULL;
+            if (nops == 1) {
+                for (auto raw_op, opval in condition) {
+                    String op = (String)raw_op;
+                    switch (op) {
+                    case "$in": {
+                        if (!opval || opval.Type() != DICT_ARRAY) return NULL;
+                        auto result = new List<String>();
+                        for (auto i, val in opval) {
+                            if (!IsIndexableScalar(val)) { delete result; return NULL; }
+                            auto partial = idx->FindEqual(val);
+                            if (partial) {
+                                result->AddRange(partial);
+                                delete partial;
+                            }
                         }
+                        return result;
                     }
-                    return result;
+                    case "$eq":  return IsIndexableScalar(opval) ? idx->FindEqual(opval) : NULL;
+                    case "$gt":  return IsIndexableScalar(opval) ? idx->FindRange(opval, 0, NULL, 0) : NULL;
+                    case "$gte": return IsIndexableScalar(opval) ? idx->FindRange(opval, 1, NULL, 0) : NULL;
+                    case "$lt":  return IsIndexableScalar(opval) ? idx->FindRange(NULL, 0, opval, 0) : NULL;
+                    case "$lte": return IsIndexableScalar(opval) ? idx->FindRange(NULL, 0, opval, 1) : NULL;
+                    default:     return NULL;
+                    }
                 }
-                if (!IsIndexableScalar(opval)) return NULL;
-                if (strcmp(op, "$eq")  == 0) return idx->FindEqual(opval);
-                if (strcmp(op, "$gt")  == 0) return idx->FindRange(opval, 0, NULL, 0);
-                if (strcmp(op, "$gte") == 0) return idx->FindRange(opval, 1, NULL, 0);
-                if (strcmp(op, "$lt")  == 0) return idx->FindRange(NULL, 0, opval, 0);
-                if (strcmp(op, "$lte") == 0) return idx->FindRange(NULL, 0, opval, 1);
-                return NULL;  /* indexable scalar but unsupported operator */
+                return NULL;
+            }
+            if (nops == 2) {
+                dict low = NULL, high = NULL;
+                int lowInc = 0, highInc = 0;
+                for (auto raw_op, opval in condition) {
+                    if (!IsIndexableScalar(opval)) return NULL;
+                    String op = (String)raw_op;
+                    switch (op) {
+                    case "$gt":  if (low)  return NULL; low = opval;  lowInc = 0;  break;
+                    case "$gte": if (low)  return NULL; low = opval;  lowInc = 1;  break;
+                    case "$lt":  if (high) return NULL; high = opval; highInc = 0; break;
+                    case "$lte": if (high) return NULL; high = opval; highInc = 1; break;
+                    default:     return NULL;
+                    }
+                }
+                if (low && high && ValueComparable(low, high))
+                    return idx->FindRange(low, lowInc, high, highInc);
+                return NULL;
             }
             return NULL;
         }
@@ -629,10 +679,10 @@ class Collection {
      * otherwise the (already tiny) intersection is re-checked once. */
     List<String>* _FindIdsIndexedAnd(dict filter, dict conjuncts) {
         auto cands = List<List<String>*>();
-        cands.owns();   /* ~cands releases every candidate/intermediate list */
+        cands.Owns();   /* ~cands releases every candidate/intermediate list */
         int indexable = 0;
         for (auto i, c in conjuncts) {
-            if (c.type() != DICT_OBJECT || (int)c.length() != 1) continue;
+            if (c.Type() != DICT_OBJECT || (int)c.Length() != 1) continue;
             for (auto fk, fv in c) {
                 if (fk[0] == '$') continue;
                 List<String>* cand = this._FindIdsIndexedField(fk, fv);
@@ -668,7 +718,7 @@ class Collection {
 
         /* Exact when every conjunct was index-answered: copy cur out before
          * ~cands releases the candidate lists. */
-        if (indexable == (int)conjuncts.length()) {
+        if (indexable == (int)conjuncts.Length()) {
             auto out = new List<String>(cur->Count() > 0 ? cur->Count() : 1);
             for (int j = 0; j < cur->Count(); j++) out->Add(cur->Get(j));
             return out;
@@ -677,11 +727,11 @@ class Collection {
     }
 
     List<String>* _FindIdsIndexed(dict filter) {
-        if (!filter || filter.type() != DICT_OBJECT) return NULL;
-        if ((int)filter.length() == 0) return NULL;
-        if ((int)filter.length() == 1 && filter[(char*)"$and"] != 0) {
+        if (!filter || filter.Type() != DICT_OBJECT) return NULL;
+        if ((int)filter.Length() == 0) return NULL;
+        if ((int)filter.Length() == 1 && filter[(char*)"$and"] != 0) {
             dict conjuncts = filter[(char*)"$and"];
-            if (conjuncts.type() == DICT_ARRAY)
+            if (conjuncts.Type() == DICT_ARRAY)
                 return this._FindIdsIndexedAnd(filter, conjuncts);
         }
         return this._FindIdsIndexedTopLevel(filter);
@@ -705,13 +755,11 @@ class Collection {
     int Count() { return this.docs.Count(); }
 
     String ToJsonArray() {
-        auto arr = new List<String>();
+        auto arr = List<String>();
         for (auto k, v in this.docs)
-            arr->Add(json(v));
-        String joined = arr->join(",");
-        String out = f"[{joined}]";
-        delete arr;
-        return out;
+            arr.Add(json(v));
+        String joined = arr.Join(",");
+        return f"[{joined}]";
     }
 
     /* JSON array of indexed field names (GET /api/<coll>/index). */
@@ -745,7 +793,7 @@ class Collection {
             w["collection"] = dict_create_string((char*)name);
             w["doc"] = dict_value_copy(v);
             String line = json(w);
-            f->writeln((char*)line);
+            f->WriteLn((char*)line);
             dict_destroy(w);
         }
     }
@@ -755,7 +803,7 @@ class Collection {
             w["collection"] = dict_create_string((char*)name);
             w["index"] = dict_create_string((char*)field);
             String line = json(w);
-            f->writeln((char*)line);
+            f->WriteLn((char*)line);
             dict_destroy(w);
         }
     }
@@ -773,12 +821,10 @@ class Database {
 
     Database() {
         this.collections = Map<String, Collection*>();
+        this.collections.OwnsValues();
     }
 
-    ~Database() {
-        for (auto k, v in this.collections)
-            delete v;
-    }
+    ~Database() {}
 
     Collection* CollectionNamed(String name) {
         Collection* c = this.collections.GetOr(name, NULL);
@@ -806,8 +852,8 @@ class Database {
     /* Dump every collection to one JSONL file (docs, then index metadata,
      * per collection).  Returns 0 on success, -1 on open error. */
     int Freeze(String path) {
-        File* f = File.open((char*)path, (char*)"w");
-        if (!f->ok()) { delete f; return -1; }
+        File* f = File.Open((char*)path, (char*)"w");
+        if (!f->Ok()) { delete f; return -1; }
         for (auto name, coll in this.collections) {
             coll->_FreezeDocs(f, name);
             coll->_FreezeIndexes(f, name);
@@ -820,9 +866,9 @@ class Database {
      * ids are replaced).  Indexes are rebuilt from the metadata lines.
      * Returns the total doc count after the load, or -1 on open error. */
     int Thaw(String path) {
-        File* f = File.open((char*)path, (char*)"r");
-        if (!f->ok()) { delete f; return -1; }
-        f->each_line(_DbThawLine, this);
+        File* f = File.Open((char*)path, (char*)"r");
+        if (!f->Ok()) { delete f; return -1; }
+        f->EachLine(_DbThawLine, this);
         int n = 0;
         for (auto name, coll in this.collections) n += coll->Count();
         delete f;
@@ -834,23 +880,25 @@ int _DbThawLine(char* line, int lineno, void* ctx) {
     Database* db = (Database*)ctx;
     if (strlen(line) == 0) return 1;
     dict w = json((String)line);
-    if (w == 0 || w.type() != DICT_OBJECT) {
+    if (w == 0 || w.Type() != DICT_OBJECT) {
         if (w) dict_destroy(w);
         return 1;   /* skip malformed lines */
     }
-    String cname = (String)w.collection;
-    if (cname != 0) {
+    dict raw_cname = w.collection;
+    String cname = (raw_cname != 0 && raw_cname.Type() == DICT_STRING) ? (String)raw_cname : NULL;
+    if (cname != 0 && !cname.Empty()) {
         Collection* c = db->CollectionNamed(cname);
         dict doc = w.doc;
-        String ifield = (String)w.index;
-        if (doc != 0 && doc.type() == DICT_OBJECT) {
+        dict raw_ifield = w.index;
+        String ifield = (raw_ifield != 0 && raw_ifield.Type() == DICT_STRING) ? (String)raw_ifield : NULL;
+        if (doc != 0 && doc.Type() == DICT_OBJECT) {
             String id = c->Insert(doc);
             /* Keep the id counter ahead of any doc-N seen on disk. */
-            if (id != 0 && id.starts_with("doc-")) {
+            if (id != 0 && id.StartsWith("doc-")) {
                 int n = atoi((char*)id + 4);
                 if (n >= db_next_id) db_next_id = n + 1;
             }
-        } else if (ifield != 0 && strlen((char*)ifield) > 0) {
+        } else if (ifield != 0 && !ifield.Empty()) {
             c->CreateIndex(ifield);
         }
     }

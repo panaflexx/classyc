@@ -2,7 +2,6 @@
 #include "list.h"
 #include "map.h"
 
-[[copyable_no_release]]
 class Track {
     String title;
     String artist;
@@ -13,11 +12,10 @@ class Track {
         this.artist = artist;
         this.seconds = seconds;
     }
-    ~Track () {}
 
     int IsLong () { return seconds >= 360; }
 
-    String Label () { return f"{artist} — {title}"; }
+    String Label () { return f"{artist} — {title} ({seconds / 60}:{seconds % 60:02d})"; }
 };
 
 int main (void) {
@@ -28,16 +26,16 @@ int main (void) {
     crate.Add (Track ("Echoes", "Pink Floyd", 1412));
 
     auto epics = crate.Where ((Track t) => t.IsLong ());
-    printf ("%d tracks, %d of them stretch out\n", crate.Count (), epics.Count ());
+    puts (f"{crate.Count ()} tracks, {epics.Count ()} of them stretch out");
 
     for (auto t in epics)
-        printf ("  %s (%ds)\n", t.Label (), t.seconds);
+        puts (f"  {t.Label ()}");
 
     auto counts = Map<String, int> ();
     for (auto t in crate)
         counts[t.artist] = counts.GetOr (t.artist, 0) + 1;
 
     dict night = { "mood": "late", "volume": 7 };
-    printf ("mood=%s  artists=%d\n", (char *) night.mood, counts.Count ());
+    puts (f"mood={(char *) night.mood}  artists={counts.Count ()}  vol={(int) night.volume:02d}");
     return 0;
 }

@@ -39,13 +39,13 @@ int main() {
     String id5 = users->Insert(json("{\"name\":\"Dennis\",\"age\":55,\"role\":\"user\",\"active\":1,\"salary\":210000}"));
 
     check(users->Count() == 5, "inserted 5 users");
-    printf("  ids: %s, %s, %s, %s, %s\n", (char*)id1, (char*)id2, (char*)id3, (char*)id4, (char*)id5);
+    puts(f"  ids: {id1}, {id2}, {id3}, {id4}, {id5}");
 
     /* ── 2. FindById ── */
     printf("\n-- 2. FindById --\n");
     dict found = users->FindById(id1);
     check(found != 0, "FindById returns doc");
-    if (found) printf("  %s\n", (char*)json(found));
+    if (found) puts(f"  {json(found)}");
 
     /* ── 3. Queries (table scan) ── */
     printf("\n-- 3. Queries (before indexes) --\n");
@@ -93,35 +93,57 @@ int main() {
     defer delete in_ids2;
     check(in_ids2->Count() == 3, "indexed age $in matches 3");
 
+    /* Bounded range query answered in one index scan (no fallback scan). */
+    long idx_hits_before = g_perfmon.queries_index.count;
+    dict q_range = json("{\"age\":{\"$gte\":25,\"$lt\":40}}");
+    auto range_ids = users->FindIds(q_range);
+    defer delete range_ids;
+    check(range_ids->Count() == 2, "bounded range 25<=age<40 matches 2 (Alan, Ada)");
+    check(g_perfmon.queries_index.count == idx_hits_before + 1, "bounded range used secondary index");
+
+    /* $ne and $exists operators. */
+    auto non_admins = users->FindIds(json("{\"role\":{\"$ne\":\"admin\"}}"));
+    defer delete non_admins;
+    check(non_admins->Count() == 3, "$ne role!=admin matches 3");
+    auto has_email = users->FindIds(json("{\"email\":{\"$exists\":0}}"));
+    defer delete has_email;
+    check(has_email->Count() == 5, "$exists:0 matches all 5 docs missing email");
+
     /* ── 5. Update ── */
     printf("\n-- 5. Update --\n");
     users->Update(id1, json("{\"$set\":{\"role\":\"superadmin\"},\"$inc\":{\"salary\":5000}}"));
     dict updated = users->FindById(id1);
-    check(strcmp((char*)updated.role, "superadmin") == 0, "$set updated role");
+    check((String)updated.role == "superadmin", "$set updated role");
     check((int)AsDouble(updated.salary) == 185000, "$inc updated salary");
-    printf("  updated: %s\n", (char*)json(updated));
+    puts(f"  updated: {json(updated)}");
 
-    /* Index should reflect the update. */
+    /* Index should reflect the update (new value present, old value removed). */
     dict q_super = json("{\"role\":\"superadmin\"}");
     auto super_ids = users->FindIds(q_super);
     defer delete super_ids;
     check(super_ids->Count() == 1, "index sees updated role");
+    auto old_admins = users->FindIds(q_admins);
+    defer delete old_admins;
+    check(old_admins->Count() == 1, "old indexed role entry removed after update");
 
     /* ── 6. Delete ── */
     printf("\n-- 6. Delete --\n");
     users->Delete(id3);
     check(users->Count() == 4, "after delete count is 4");
     check(users->FindById(id3) == 0, "deleted doc not found");
+    auto post_del_age = users->FindIds(json("{\"age\":28}"));
+    defer delete post_del_age;
+    check(post_del_age->Count() == 0, "deleted doc removed from age index (no ghost)");
 
     /* ── 7. Dump collection as JSON array ── */
     printf("\n-- 7. Collection dump --\n");
-    printf("  %s\n", (char*)users->ToJsonArray());
+    puts(f"  {users->ToJsonArray()}");
 
     /* ── 7b. Freeze / thaw (JSONL persistence) ── */
     printf("\n-- 7b. Freeze / thaw --\n");
-    File.remove_file("classyc-db-core.tmp.jsonl");
+    File.RemoveFile("classyc-db-core.tmp.jsonl");
     check(db.Freeze("classyc-db-core.tmp.jsonl") == 0, "freeze ok");
-    check(File.exists("classyc-db-core.tmp.jsonl") == 1, "freeze file exists");
+    check(File.Exists("classyc-db-core.tmp.jsonl") == 1, "freeze file exists");
 
     Database db2;
     int thawed = db2.Thaw("classyc-db-core.tmp.jsonl");
@@ -131,11 +153,11 @@ int main() {
     defer delete admin3;
     check(admin3->Count() == 1, "thawed index answers role=admin");
     dict g2 = users2->FindById(id2);
-    check(g2 != 0 && strcmp((char*)g2.name, "Grace") == 0, "thawed doc-2 is Grace");
+    check(g2 != 0 && (String)g2.name == "Grace", "thawed doc-2 is Grace");
     String id6 = users2->Insert(json("{\"name\":\"New\",\"age\":1}"));
-    check(id6.starts_with("doc-") && strcmp((char*)id6, "doc-5") != 0,
+    check(id6.StartsWith("doc-") && id6 != "doc-5",
           "new id after thaw does not collide");
-    File.remove_file("classyc-db-core.tmp.jsonl");
+    File.RemoveFile("classyc-db-core.tmp.jsonl");
 
     /* ── 8. Small benchmark ── */
     printf("\n-- 8. Benchmark: 20,000 docs --\n");

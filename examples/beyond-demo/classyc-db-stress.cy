@@ -11,9 +11,9 @@
 #include <time.h>
 #include <stdlib.h>
 
-/* Use clock() — single-threaded, so CPU time ≈ wall time. */
+/* Wall-clock seconds (monotonic) from classyc-db-engine.h's NowMs(). */
 double NowSec() {
-    return (double)clock() / (double)CLOCKS_PER_SEC;
+    return NowMs() / 1000.0;
 }
 
 void Report(const char* label, int n, double t) {
@@ -31,7 +31,7 @@ String RandomRole() {
 
 dict MakeDoc(int i) {
     dict d = dict_create_object();
-    d["name"]   = dict_create_string((char*)((String)"user-" + i));
+    d["name"]   = dict_create_string((char*)f"user-{i}");
     d["age"]    = dict_create_int64(18 + (rand() % 63));
     d["role"]   = dict_create_string((char*)RandomRole());
     d["active"] = dict_create_int64(rand() % 2);
@@ -41,6 +41,7 @@ dict MakeDoc(int i) {
 
 dict QueryRoleAdmin()  { return json("{\"role\":\"admin\"}"); }
 dict QueryAgeGte30()   { return json("{\"age\":{\"$gte\":30}}"); }
+dict QueryAgeRange()   { return json("{\"age\":{\"$gte\":25,\"$lt\":40}}"); }
 dict QueryActiveRich() { return json("{\"$and\":[{\"active\":1},{\"salary\":{\"$gte\":100000}}]}"); }
 dict QueryAgeIn()      { return json("{\"age\":{\"$in\":[25,35,45,55,65]}}"); }
 dict QueryAgeEq30()    { return json("{\"age\":30}"); }
@@ -98,6 +99,7 @@ int main(int argc, char **argv) {
     printf("-- FindIds breakdown (no serialization) --\n");
     RunQueryPhase(users, "role=admin",    QueryRoleAdmin(),  ops / 4);
     RunQueryPhase(users, "age>=30",       QueryAgeGte30(),   ops / 4);
+    RunQueryPhase(users, "25<=age<40",    QueryAgeRange(),   ops / 4);
     RunQueryPhase(users, "active&&rich",  QueryActiveRich(), ops / 4);
     RunQueryPhase(users, "age $in",       QueryAgeIn(),      ops / 4);
     RunQueryPhase(users, "age=30",        QueryAgeEq30(),    ops / 4);

@@ -12,12 +12,12 @@ We picked the **MongoDB-compatible in-memory document database** idea and built 
 
 - A schemaless document store where `dict` is the native document format.
 - Collections backed by `Map<String, dict>`.
-- **Secondary indexes** on scalar fields with equality + range lookups (`$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`), with a total type order (number < string < bool) so mixed-type fields stay correctly sorted.  Indexes are **explicit-only** — created per field via `POST /api/<coll>/index` (`{"field":"role"}`) or `coll->CreateIndex(field)`; nothing is indexed by default.  `GET /api/<coll>/index` lists indexed fields.
-- A MongoDB-flavored query engine supporting `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$and`, `$or`.  Indexed single-field filters and `$and` conjuncts are answered **exactly** by the indexes (Set-intersection of candidate id lists) — no per-candidate document fetch.
+- **Secondary indexes** on scalar fields with equality + single- and two-bound range lookups (`$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, e.g. `{"age":{"$gte":25,"$lt":40}}`), with a total type order (number < string < bool) so mixed-type fields stay correctly sorted.  Indexes are **explicit-only** — created per field via `POST /api/<coll>/index` (`{"field":"role"}`) or `coll->CreateIndex(field)`; nothing is indexed by default.  `GET /api/<coll>/index` lists indexed fields.
+- A MongoDB-flavored query engine supporting `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$exists`, `$and`, `$or`.  Indexed single-field filters (including bounded ranges) and `$and` conjuncts are answered **exactly** by the indexes (Set-intersection of candidate id lists) — no per-candidate document fetch.
 - Update operators `$set`, `$inc`, `$unset` that keep indexes consistent.
 - **Freeze/thaw persistence**: `db.Freeze(path)` dumps every collection to JSONL (docs + index metadata); `db.Thaw(path)` replays it (upsert semantics, indexes rebuilt, `doc-N` counter preserved).
-- **`GET /perfmon`**: live counters — per-HTTP-method count/avg ms, engine ops (insert, `query_index_hit` vs `query_scan`, get/update/delete, create_index), per-collection doc counts + index lists.
-- **Concurrent fiber HTTP server** (`http-serve-fibers.c`): one minicoro fiber per connection with non-blocking sockets on a single OS thread — 50-way client concurrency with no locks and no data races.  **HTTP/1.1 keep-alive**: multiple requests per connection (pipelining-safe buffering); the serial core (`http-serve.c`) remains as a fallback (`serial` argv).
+- **`GET /perfmon`**: live counters — per-HTTP-method count/avg ms (wall-clock `CLOCK_MONOTONIC`), engine ops (insert, `query_index_hit` vs `query_scan`, get/update/delete, create_index), per-collection doc counts + index lists.
+- **Concurrent HTTP server** (`http-serve-workers.cy` / `http-serve-cchan.c`): multi-worker fiber pool using `-ffibers` (`go` + `Chan<int>`) by default, with a plain-pthread `cchan_t` pool (`cchan` argv) and serial fallback (`serial` argv).  **HTTP/1.1 keep-alive**: multiple requests per connection (pipelining-safe buffering).
 - **Bulk insert**: `POST /api/<coll>/bulk` with a JSON array body (max 65,536 rows) — one connection, one parse, N inserts.
 - An HTTP/JSON API built on `examples/http-serve.c` + `include/httpserve.h`.
 - A synthetic HTTP test suite that runs without opening a socket.
@@ -36,35 +36,42 @@ We picked the **MongoDB-compatible in-memory document database** idea and built 
 | `stress_client.py` | Async stress/performance client (keep-alive via `httpconn.py`) |
 | `stress_customers.py` | 1M-customer scale test (dealership-faker shape, bulk insert) |
 | `httpconn.py` | Shared persistent-connection (keep-alive) HTTP helper |
-| `../../examples/http-serve-fibers.c` | Concurrent fiber HTTP core (one fiber per connection) |
-| `Makefile` | `core`, `server`, `test`, `stress`, `aot` targets |
+| `../../examples/http-serve-workers.cy` | Concurrent `-ffibers` `go` / `Chan<int>` HTTP worker pool |
+| `../../examples/http-serve-cchan.c` | Alternate pthread + `cchan_t` HTTP worker pool |
+| `Makefile` | `core`, `bench`, `server`, `test`, `stress`, `aot`, `aot-test` targets |
 | `README.md` | This file |
 
 ### Build / run
 
 ```sh
 # From examples/beyond-demo/
-make core        # standalone self-tests (incl. freeze/thaw round-trip)
+make core        # standalone self-tests (incl. freeze/thaw round-trip + 20k bench)
+make bench       # in-process 10k-doc engine micro-benchmark
 make server-test # HTTP API synthetic tests (no socket)
-make server      # start the FIBER HTTP server on port 7099
-make aot         # emit native binary ./classyc-db via classyc-aot.sh
+make server      # start the fiber worker-pool HTTP server on port 7099
+make aot         # emit native binary ./classyc-db via classyc-aot.sh (~488 KB)
 make aot-test    # build + run the synthetic suite on the AOT binary
 ```
 
-The server mode builds both HTTP cores with the app:
+The server links all three HTTP cores together and picks one from argv:
 
 ```sh
-# fiber server (default) — one minicoro fiber per connection
-../../bin/classyc -I ../../include -I ../../ext/ccchan \
-    ../../examples/http-serve.c ../../examples/http-serve-fibers.c \
-    classyc-db-server.cy -eg
+# fiber worker pool (default) — -ffibers go + Chan<int>
+../../bin/classyc -I ../../include -I ../../ext/ccchan -ffibers -w \
+    ../../examples/http-serve.c ../../examples/http-serve-workers.cy \
+    ../../examples/http-serve-cchan.c classyc-db-server.cy -eg
+
+# pthread + cchan_t worker pool
+../../bin/classyc -I ../../include -I ../../ext/ccchan -ffibers -w \
+    ../../examples/http-serve.c ../../examples/http-serve-workers.cy \
+    ../../examples/http-serve-cchan.c classyc-db-server.cy -eg cchan
 
 # serial fallback — one connection at a time
-../../bin/classyc -I ../../include -I ../../ext/ccchan \
-    ../../examples/http-serve.c ../../examples/http-serve-fibers.c \
-    classyc-db-server.cy -eg serial
+../../bin/classyc -I ../../include -I ../../ext/ccchan -ffibers -w \
+    ../../examples/http-serve.c ../../examples/http-serve-workers.cy \
+    ../../examples/http-serve-cchan.c classyc-db-server.cy -eg serial
 
-# AOT server (native binary — same fiber core, keep-alive, bulk, perfmon)
+# AOT server (native binary — same worker pool, keep-alive, bulk, perfmon)
 make aot
 ./classyc-db
 ```

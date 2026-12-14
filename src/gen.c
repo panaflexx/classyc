@@ -4017,7 +4017,7 @@ static op_t gen_dict_bind_collection_field (c2m_ctx_t c2m_ctx, struct type *cls_
     } else if (builtin_string_type_p (el_type)) {
       /* String element: a copy out of the dict (tracked; Add takes the
          collection's own reference). */
-      op_t unwrapped = gen_dict_unwrap (c2m_ctx, el_dv);
+      op_t unwrapped = gen_dict_unwrap_ptr (c2m_ctx, el_dv);
       string_ensure_imports (c2m_ctx);
       MIR_op_t own_arg = force_reg (c2m_ctx, unwrapped, MIR_T_I64).mir_op;
       el_arg = gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &own_arg);
@@ -4203,7 +4203,7 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
          was zero-initialized before the walk, so there is no old buffer to
          drop.  This is what makes typed JSON binding "just work" C#-style:
          the source dict can be deleted right after the bind. */
-      op_t unwrapped = gen_dict_unwrap (c2m_ctx, val_dv);
+      op_t unwrapped = gen_dict_unwrap_ptr (c2m_ctx, val_dv);
       string_ensure_imports (c2m_ctx);
       MIR_op_t own_arg = force_reg (c2m_ctx, unwrapped, MIR_T_I64).mir_op;
       /* a copy out of the dict, owned by the field */
@@ -4214,6 +4214,19 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
       emit2 (c2m_ctx, tp_mov (mir_t),
              MIR_new_alias_mem_op (ctx, mir_t, 0, field_addr.mir_op.u.reg, 0, 1, alias, 0),
              owned.mir_op);
+    } else if (builtin_string_type_p (mtype)) {
+      /* Plain struct with a String field: no destructor, so copy into a
+         scope-tracked headed String instead of borrowing raw dict bytes. */
+      op_t unwrapped = gen_dict_unwrap_ptr (c2m_ctx, val_dv);
+      string_ensure_imports (c2m_ctx);
+      MIR_op_t own_arg = force_reg (c2m_ctx, unwrapped, MIR_T_I64).mir_op;
+      op_t tracked = gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &own_arg);
+      tracked = force_reg (c2m_ctx, tracked, MIR_T_I64);
+      MIR_type_t mir_t = get_mir_type (c2m_ctx, mtype);
+      MIR_alias_t alias = get_type_alias (c2m_ctx, mtype);
+      emit2 (c2m_ctx, tp_mov (mir_t),
+             MIR_new_alias_mem_op (ctx, mir_t, 0, field_addr.mir_op.u.reg, 0, 1, alias, 0),
+             tracked.mir_op);
     } else if (mtype->mode == TM_PTR && mtype->u.ptr_type != NULL
                && mtype->u.ptr_type->mode == TM_CLASS) {
       /* Phase 2: pointer-to-collection field (List<T>* / Set<T>* / any class
@@ -4653,16 +4666,16 @@ static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target
     return gen_dict_unwrap_int (c2m_ctx, op);
   if (target != NULL && target->mode == TM_PTR)
     return gen_dict_unwrap_ptr (c2m_ctx, op);
-  op_t res = gen_dict_unwrap (c2m_ctx, op);
   if (target != NULL && builtin_string_type_p (target)) {
     MIR_op_t arg;
+    op_t res = gen_dict_unwrap_ptr (c2m_ctx, op);
     string_ensure_imports (c2m_ctx);
     arg = force_reg (c2m_ctx, res, MIR_T_I64).mir_op;
     /* the dict's bytes are not a String: a copy (tracked) */
-    res = force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &arg),
-                     MIR_T_I64);
+    return force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_from_proto, str_from_item, 1, &arg),
+                      MIR_T_I64);
   }
-  return res;
+  return gen_dict_unwrap (c2m_ctx, op);
 }
 
 /* A String read out of a collection by an open-coded accessor (Get, First,
@@ -5681,6 +5694,35 @@ static int subtree_allocates_string_p (node_t n) {
   if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
   /* N_CONCAT is the `String +` operator node -- always heap-allocates. */
   if (n->code == N_CONCAT) return TRUE;
+  /* Dict-to-String cast or dict-to-aggregate bind may allocate tracked Strings
+     via c2m_str_from (gen_dict_unwrap_for / gen_dict_bind_into). */
+  if (n->code == N_CAST) {
+    struct expr *ce = (struct expr *) n->attr;
+    if (ce != NULL && ce->bind_p) return TRUE;
+    if (ce != NULL && builtin_string_type_p (ce->type)) {
+      node_t src = NL_EL (n->u.ops, 1);
+      struct expr *se = src != NULL ? (struct expr *) src->attr : NULL;
+      if (se != NULL && se->type != NULL && se->type->mode == TM_DICT) return TRUE;
+    }
+  }
+  /* Implicit dict-to-String assignment / initialization allocates via c2m_str_from. */
+  if (n->code == N_ASSIGN) {
+    struct expr *ae = (struct expr *) n->attr;
+    node_t rhs = NL_EL (n->u.ops, 1);
+    struct expr *re = rhs != NULL ? (struct expr *) rhs->attr : NULL;
+    if (ae != NULL && builtin_string_type_p (ae->type) && re != NULL && re->type != NULL
+        && re->type->mode == TM_DICT)
+      return TRUE;
+  }
+  if (n->code == N_SPEC_DECL) {
+    decl_t d = (decl_t) n->attr;
+    if (d != NULL && builtin_string_type_p (d->decl_spec.type)) {
+      node_t init = SPEC_DECL_INIT (n);
+      struct expr *ie = (init != NULL && init->code != N_IGNORE)
+                          ? (struct expr *) init->attr : NULL;
+      if (ie != NULL && ie->type != NULL && ie->type->mode == TM_DICT) return TRUE;
+    }
+  }
   if (n->code == N_CALL) {
     /* General rule: any call returning a `String` produces a tracked
        allocation in the caller's scope (return values are protected by
@@ -5690,6 +5732,28 @@ static int subtree_allocates_string_p (node_t n) {
     struct expr *ce = (struct expr *) n->attr;
     if (ce != NULL && builtin_string_type_p (ce->type)) return TRUE;
     node_t f = NL_HEAD (n->u.ops);
+    node_t args = f != NULL ? NL_NEXT (f) : NULL;
+    if (args != NULL && args->code == N_LIST) {
+      for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a)) {
+        struct expr *ae = (struct expr *) a->attr;
+        if (ae != NULL && ae->type != NULL && ae->type->mode == TM_DICT) {
+          struct expr *fe = f->attr;
+          struct type *ft = fe != NULL ? fe->type : NULL;
+          if (ft != NULL && ft->mode == TM_PTR) ft = ft->u.ptr_type;
+          if (ft != NULL && ft->mode == TM_FUNC && ft->u.func_type != NULL
+              && ft->u.func_type->param_list != NULL) {
+            for (node_t p = NL_HEAD (ft->u.func_type->param_list->u.ops); p != NULL;
+                 p = NL_NEXT (p)) {
+              if (p->code == N_SPEC_DECL || p->code == N_TYPE) {
+                struct decl_spec *pds = get_param_decl_spec (p);
+                if (pds != NULL && builtin_string_type_p (pds->type)) return TRUE;
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
     /* A Func result may carry a fresh closure environment, tracked by the
        same arena (OOP 4b); conversions and method binders never do. */
     if (ce != NULL && func_class_type_p (ce->type)
@@ -6145,6 +6209,7 @@ static void gen_initializer (c2m_ctx_t c2m_ctx, size_t init_start, op_t var,
                                                     ? init_el.container_type
                                                     : init_el.el_type),
                                   0);
+        val = maybe_unwrap_dict_value (c2m_ctx, val, init_el.init, init_el.el_type);
         val = cast (c2m_ctx, val, get_mir_type (c2m_ctx, init_el.el_type), FALSE);
         emit_scalar_assign (c2m_ctx, new_op (init_el.member_decl, mem), &val, t,
                             i == init_start || rel_offset == init_el.offset);
@@ -10529,21 +10594,18 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       /* If source is a DictValue* (TM_DICT), unwrap the union payload first.
          This extracts int64_value for integer targets, string_value for pointer
-         targets.  Offset 8 in DictValue is the start of the value union. */
+         targets, and a tracked headed String copy via c2m_str_from for String
+         targets (bugs/050). */
       t = get_mir_type (c2m_ctx, type);
       {
         node_t src_node = NL_EL (r->u.ops, 1);
         struct expr *src_e = src_node ? (struct expr *) src_node->attr : NULL;
         if (src_e && src_e->type && src_e->type->mode == TM_DICT
             && type->mode != TM_DICT) {
-          if (floating_type_p (type)) {
-            op_t dval = gen_dict_unwrap_double (c2m_ctx, op1);
-            res = (t != MIR_T_D) ? cast (c2m_ctx, dval, t, TRUE) : dval;
-            break;
-          }
-          op1 = integer_type_p (type) ? gen_dict_unwrap_int (c2m_ctx, op1)
-                : type->mode == TM_PTR ? gen_dict_unwrap_ptr (c2m_ctx, op1)
-                                      : gen_dict_unwrap (c2m_ctx, op1);
+          res = gen_dict_unwrap_for (c2m_ctx, op1, type);
+          if (!floating_type_p (type) && !builtin_string_type_p (type))
+            res = cast (c2m_ctx, res, t, TRUE);
+          break;
         }
       }
       res = cast (c2m_ctx, op1, t, TRUE);

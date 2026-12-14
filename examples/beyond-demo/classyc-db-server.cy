@@ -71,7 +71,7 @@ Response* app_route(Request* req) {
 
     /* Performance monitor: HTTP method stats + engine op stats + per-
      * collection docs/indexes. */
-    if (req->IsGet() && strcmp((char*)path, "/perfmon") == 0) {
+    if (req->IsGet() && path == "/perfmon") {
         dict out = dict_create_object();
         out["uptime_s"] = dict_create_number((NowMs() - g_start_ms) / 1000.0);
         dict http = dict_create_object();
@@ -87,103 +87,103 @@ Response* app_route(Request* req) {
         return resp_ok(s);
     }
 
-    if (!path.starts_with("/api/")) return resp_not_found(path);
+    if (!path.StartsWith("/api/")) return resp_not_found(path);
 
-    String rest = path.substr(5, (int)path.length() - 5);
-    int slash = (int)rest.find("/");
+    String rest = path.Substr(5, path.Length() - 5);
+    int slash = rest.IndexOf("/");
     String collection, id;
     if (slash < 0) {
         collection = rest;
         id = "";
     } else {
-        collection = rest.substr(0, slash);
-        id = rest.substr(slash + 1, (int)rest.length() - slash - 1);
+        collection = rest.Substr(0, slash);
+        id = rest.Substr(slash + 1, rest.Length() - slash - 1);
     }
 
     Collection* coll = g_db->CollectionNamed(collection);
 
-    if (req->IsGet() && strcmp((char*)id, "") == 0) {
-        return resp_ok(coll->ToJsonArray());
-    }
-
-    /* GET /api/<coll>/index — list indexed fields (POST creates one). */
-    if (req->IsGet() && strcmp((char*)id, "index") == 0) {
-        return resp_ok(coll->IndexesJson());
-    }
-
     if (req->IsGet()) {
-        dict doc = coll->FindById(id);
-        if (!doc) return resp_not_found(id);
-        return resp_ok(json(doc));
-    }
-
-    if (req->IsPost() && strcmp((char*)id, "") == 0) {
-        dict body = req->body;
-        if (!body) return resp_bad_request("expected JSON body");
-        String newId = coll->Insert(body);
-        dict r = dict_create_object();
-        r["_id"] = newId;
-        String out = json(r);
-        dict_destroy(r);
-        return resp_created(out);
-    }
-
-    /* Bulk insert: body is a JSON array of documents, max 65536 rows.
-     * One connection, one parse, N inserts.  Client-provided _id values
-     * are honored; server-assigned ids are not returned (count only). */
-    if (req->IsPost() && strcmp((char*)id, "bulk") == 0) {
-        dict body = req->body;
-        if (!body || body.type() != DICT_ARRAY)
-            return resp_bad_request("expected JSON array body");
-        if ((int)body.length() > 65536)
-            return resp_bad_request("bulk limited to 65536 rows");
-        int done = 0;
-        for (auto i, doc in body) {
-            if (doc && doc.type() == DICT_OBJECT) {
-                coll->Insert(doc);
-                done++;
-            }
+        switch (id) {
+        case "":
+            return resp_ok(coll->ToJsonArray());
+        case "index":
+            return resp_ok(coll->IndexesJson());
+        default: {
+            dict doc = coll->FindById(id);
+            if (!doc) return resp_not_found(id);
+            return resp_ok(json(doc));
         }
-        dict r = dict_create_object();
-        r["inserted"] = dict_create_int64(done);
-        String out = json(r);
-        dict_destroy(r);
-        return resp_created(out);
+        }
     }
 
-    if (req->IsPost() && strcmp((char*)id, "query") == 0) {
-        dict filter = req->body;
-        if (!filter) filter = json("{}");
-        auto ids = coll->FindIds(filter);
-        defer delete ids;
-        auto arr = new List<String>();
-        ids->ForEach((String id) => {
-            dict d = coll->FindById(id);
-            if (d) arr->Add(json(d));
-        });
-        String joined = arr->join(",");
-        String out = f"[{joined}]";
-        delete arr;
-        return resp_ok(out);
-    }
-
-    if (req->IsPost() && strcmp((char*)id, "count") == 0) {
-        dict filter = req->body;
-        if (!filter) filter = json("{}");
-        auto ids = coll->FindIds(filter);
-        defer delete ids;
-        String out = f"{{\"count\":{ids->Count()}}}";
-        return resp_ok(out);
-    }
-
-    if (req->IsPost() && strcmp((char*)id, "index") == 0) {
-        dict body = req->body;
-        if (!body) return resp_bad_request("expected JSON body");
-        String field = (String)body[(char*)"field"];
-        if (!field || strlen((char*)field) == 0)
-            return resp_bad_request("expected 'field'");
-        coll->CreateIndex(field);
-        return resp_ok("{}");
+    if (req->IsPost()) {
+        switch (id) {
+        case "": {
+            dict body = req->body;
+            if (!body) return resp_bad_request("expected JSON body");
+            String newId = coll->Insert(body);
+            dict r = dict_create_object();
+            r["_id"] = newId;
+            String out = json(r);
+            dict_destroy(r);
+            return resp_created(out);
+        }
+        /* Bulk insert: body is a JSON array of documents, max 65536 rows. */
+        case "bulk": {
+            dict body = req->body;
+            if (!body || body.Type() != DICT_ARRAY)
+                return resp_bad_request("expected JSON array body");
+            if ((int)body.Length() > 65536)
+                return resp_bad_request("bulk limited to 65536 rows");
+            int done = 0;
+            for (auto i, doc in body) {
+                if (doc && doc.Type() == DICT_OBJECT) {
+                    coll->Insert(doc);
+                    done++;
+                }
+            }
+            dict r = dict_create_object();
+            r["inserted"] = dict_create_int64(done);
+            String out = json(r);
+            dict_destroy(r);
+            return resp_created(out);
+        }
+        case "query": {
+            dict filter = req->body;
+            if (!filter) filter = json("{}");
+            auto ids = coll->FindIds(filter);
+            defer delete ids;
+            auto arr = List<String>();
+            ids->ForEach((String docId) => {
+                dict d = coll->FindById(docId);
+                if (d) arr.Add(json(d));
+            });
+            String joined = arr.Join(",");
+            return resp_ok(f"[{joined}]");
+        }
+        case "count": {
+            dict filter = req->body;
+            if (!filter) filter = json("{}");
+            auto ids = coll->FindIds(filter);
+            defer delete ids;
+            return resp_ok(f"{{\"count\":{ids->Count()}}}");
+        }
+        case "index": {
+            dict body = req->body;
+            if (!body || body.Type() != DICT_OBJECT)
+                return resp_bad_request("expected JSON body");
+            dict fval = body[(char*)"field"];
+            if (!fval || fval.Type() != DICT_STRING)
+                return resp_bad_request("expected string 'field'");
+            String field = (String)fval;
+            if (field.Empty())
+                return resp_bad_request("expected non-empty 'field'");
+            coll->CreateIndex(field);
+            return resp_ok("{}");
+        }
+        default:
+            return resp_not_found(req->path);
+        }
     }
 
     if (req->IsPut()) {
@@ -273,7 +273,7 @@ int RunSyntheticTests() {
         owned Request* req = new Request("GET", "/api/users", "", "");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "GET /api/users -> 200");
-        check(r->body.contains("Ada") && r->body.contains("Grace"), "list contains seeded users");
+        check(r->body.Contains("Ada") && r->body.Contains("Grace"), "list contains seeded users");
     }
 
     /* Get by id */
@@ -281,7 +281,7 @@ int RunSyntheticTests() {
         owned Request* req = new Request("GET", "/api/users/doc-1", "", "");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "GET /api/users/doc-1 -> 200");
-        check(r->body.contains("Ada"), "doc-1 is Ada");
+        check(r->body.Contains("Ada"), "doc-1 is Ada");
     }
 
     /* Query */
@@ -290,7 +290,16 @@ int RunSyntheticTests() {
             "{\"age\":{\"$gte\":30}}");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "POST query -> 200");
-        check(r->body.contains("Ada") && r->body.contains("Grace"), "query returns adults");
+        check(r->body.Contains("Ada") && r->body.Contains("Grace"), "query returns adults");
+    }
+
+    /* Bounded range query via index */
+    {
+        owned Request* req = new Request("POST", "/api/users/query", "",
+            "{\"age\":{\"$gte\":35,\"$lt\":40}}");
+        owned Response* r = app_handle(req);
+        expect_status(r, 200, "POST bounded range query -> 200");
+        check(r->body.Contains("Ada") && !r->body.Contains("Grace"), "range 35<=age<40 returns only Ada");
     }
 
     /* Query with $and using index */
@@ -299,7 +308,7 @@ int RunSyntheticTests() {
             "{\"$and\":[{\"role\":\"admin\"},{\"salary\":{\"$gte\":200000}}]}");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "POST $and query -> 200");
-        check(r->body.contains("Grace"), "$and query returns Grace");
+        check(r->body.Contains("Grace"), "$and query returns Grace");
     }
 
     /* Count */
@@ -308,7 +317,7 @@ int RunSyntheticTests() {
             "{\"role\":\"admin\"}");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "POST count -> 200");
-        check(r->body.contains("\"count\":2"), "count returns 2 admins");
+        check(r->body.Contains("\"count\":2"), "count returns 2 admins");
     }
 
     /* Update */
@@ -321,7 +330,7 @@ int RunSyntheticTests() {
     {
         owned Request* req = new Request("GET", "/api/users/doc-1", "", "");
         owned Response* r = app_handle(req);
-        check(r->body.contains("superadmin"), "update persisted");
+        check(r->body.Contains("superadmin"), "update persisted");
     }
 
     /* Delete */
@@ -335,6 +344,12 @@ int RunSyntheticTests() {
         owned Response* r = app_handle(req);
         expect_status(r, 404, "deleted doc -> 404");
     }
+    {
+        owned Request* req = new Request("POST", "/api/users/count", "",
+            "{\"age\":41}");
+        owned Response* r = app_handle(req);
+        check(r->body.Contains("\"count\":0"), "deleted doc gone from age index");
+    }
 
     /* PUT on a missing doc -> 404 (no silent no-op) */
     {
@@ -342,6 +357,14 @@ int RunSyntheticTests() {
             "{\"$set\":{\"role\":\"ghost\"}}");
         owned Response* r = app_handle(req);
         expect_status(r, 404, "PUT missing doc -> 404");
+    }
+
+    /* Non-string index field -> 400 (no uncaught TypeException) */
+    {
+        owned Request* req = new Request("POST", "/api/users/index", "",
+            "{\"field\":123}");
+        owned Response* r = app_handle(req);
+        expect_status(r, 400, "POST non-string index field -> 400");
     }
 
     /* Bulk insert + 65536-row cap */
@@ -352,13 +375,13 @@ int RunSyntheticTests() {
             " {\"name\":\"Bulk3\",\"age\":22,\"role\":\"bulk\"}]");
         owned Response* r = app_handle(req);
         expect_status(r, 201, "POST bulk -> 201");
-        check(r->body.contains("\"inserted\":3"), "bulk inserted 3");
+        check(r->body.Contains("\"inserted\":3"), "bulk inserted 3");
     }
     {
         owned Request* req = new Request("POST", "/api/users/count", "",
             "{\"role\":\"bulk\"}");
         owned Response* r = app_handle(req);
-        check(r->body.contains("\"count\":3"), "count sees bulk docs");
+        check(r->body.Contains("\"count\":3"), "count sees bulk docs");
     }
     {
         /* 65537-row body, built in one raw buffer — a String-concat loop
@@ -384,7 +407,7 @@ int RunSyntheticTests() {
         owned Request* req = new Request("GET", "/api/users/index", "", "");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "GET index list -> 200");
-        check(r->body.contains("role") && r->body.contains("age"),
+        check(r->body.Contains("role") && r->body.Contains("age"),
               "index list has role+age");
     }
 
@@ -393,7 +416,7 @@ int RunSyntheticTests() {
         owned Request* req = new Request("GET", "/perfmon", "", "");
         owned Response* r = app_handle(req);
         expect_status(r, 200, "GET /perfmon -> 200");
-        check(r->body.contains("insert") && r->body.contains("query_index_hit"),
+        check(r->body.Contains("insert") && r->body.Contains("query_index_hit"),
               "perfmon shows engine stats");
     }
 

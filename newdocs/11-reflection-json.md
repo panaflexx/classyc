@@ -76,8 +76,9 @@ for (auto k in d) ...        // keys
 
 Pitfalls (`SHORTCOMINGS.md` gotchas 3, 4, 6):
 
-- Casting a *numeric* leaf to `char *` and printing it reads garbage; check
-  the shape or use `json()`.
+- Casting a *numeric* (or other non-string) leaf to `char *` throws
+  `TypeException: dict value is not a string` (under default `-fexceptions`);
+  use `(int)` / `(double)` for numbers, or `json()` to serialize any leaf.
 - Don't `#include "dict.h"` (it is the runtime's internal header and
   refuses to compile in user code).
 - `[a, b]` array literals work in an initializer, not in an assignment

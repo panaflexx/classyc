@@ -17,6 +17,7 @@ single-worker HTTP server with concurrent keepalive-less connections.
 import argparse
 import asyncio
 import json
+import os
 import random
 import statistics
 import subprocess
@@ -257,12 +258,14 @@ async def main():
                 "../../bin/classyc",
                 "-I", "../../include",
                 "-I", "../../ext/ccchan",
+                "-ffibers", "-w",
                 "../../examples/http-serve.c",
-                "../../examples/http-serve-fibers.c",
+                "../../examples/http-serve-workers.cy",
+                "../../examples/http-serve-cchan.c",
                 "classyc-db-server.cy",
                 "-eg",
             ],
-            cwd="/home/rdavenpo/src/MIR/classyc/examples/beyond-demo",
+            cwd=os.path.dirname(os.path.abspath(__file__)),
             # DEVNULL is load-bearing: the server logs one line per request,
             # and an undrained PIPE fills after ~64KB, blocking the server on
             # write() until the listen backlog overflows and clients reset.
