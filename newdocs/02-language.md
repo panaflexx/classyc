@@ -202,9 +202,11 @@ f"{n:04d}"   f"{mask:x}"   f"{pi:.2f}"   f"{name:-6s}"   f"{'Q':c}"
 
 The conversion letter is required: `{n:5}` and `{x:.2}` are errors, as is
 an argument of the wrong kind (`{n:s}`, `{s:d}`). A `:` that belongs to a
-`?:` inside the braces isn't a spec. `#define` macros are not expanded inside
-f-string braces (an f-string is a single token during C preprocessing; assign
-the macro result to a local first). See [03](03-strings.md).
+`?:` inside the braces isn't a spec. `#define` macros in scope (including
+standard macros like `atomic_load(&n)`) expand inside `{...}` braces, while
+literal text outside braces is untouched; a macro definition like
+`#define F(x) f"{x}"` still sees the f-string as one token and does not
+substitute parameter `x`. See [03](03-strings.md).
 
 ## Lambdas
 

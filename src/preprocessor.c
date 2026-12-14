@@ -82,6 +82,7 @@ struct pre_ctx {
   token_t pre_last_token;
   pos_t actual_pre_pos;
   unsigned long pptokens_num;
+  int fstring_expand_depth;
   void (*pre_out_token_func) (c2m_ctx_t c2m_ctx, token_t);
 };
 
@@ -106,6 +107,7 @@ struct pre_ctx {
 #define pre_last_token pre_ctx->pre_last_token
 #define actual_pre_pos pre_ctx->actual_pre_pos
 #define pptokens_num pre_ctx->pptokens_num
+#define fstring_expand_depth pre_ctx->fstring_expand_depth
 #define pre_out_token_func pre_ctx->pre_out_token_func
 
 static int include_guard_eq (include_guard_t a, include_guard_t b, void *arg MIR_UNUSED) {
@@ -350,6 +352,7 @@ static void pre_init (c2m_ctx_t c2m_ctx) {
   init_macros (c2m_ctx);
   VARR_CREATE (ifstate_t, ifs, alloc, 512);
   VARR_CREATE (macro_call_t, macro_call_stack, alloc, 512);
+  fstring_expand_depth = 0;
 }
 
 static void pre_finish (c2m_ctx_t c2m_ctx) {
@@ -959,8 +962,8 @@ static void find_args (c2m_ctx_t c2m_ctx, macro_call_t mc) { /* we have just rea
 #endif
       pop_macro_call (c2m_ctx);
     }
-    if (t->code == T_EOFILE || t->code == T_EOU || t->code == T_EOR || t->code == T_BOA
-        || t->code == T_EOA || (newln_p && t->code == '#'))
+    if (t->code == T_EOFILE || t->code == T_EOU || t->code == T_EOP || t->code == T_EOR
+        || t->code == T_BOA || t->code == T_EOA || (newln_p && t->code == '#'))
       break;
     if (level == 0 && t->code == ')') break;
     if (level == 0 && !va_p && t->code == ',') {
@@ -2431,15 +2434,108 @@ static void pre_text_out (c2m_ctx_t c2m_ctx, token_t t) { /* NULL means end of o
  *
  * Implementation: build the replacement as source text and re-lex it (the same
  * technique `token_concat` uses for `##`), recording the resulting parser tokens
- * in place of the single f-string token.  Note: macros are not expanded inside
- * `{ ... }` (the interpolated text is lexed directly, not run back through the
- * preprocessor). */
+ * in place of the single f-string token.  Macros in scope are expanded inside
+ * each `{ ... }` expression slice (never in the literal text or generated
+ * `((String)...)` wrapper). */
+
+static void pre_out (c2m_ctx_t c2m_ctx, token_t t);
 
 /* Append a NUL-terminated string's characters (without the terminator) to a
    VARR(char).  Shared by the source-text builders below (f-strings, Any class
    and thunk synthesis). */
 static void varr_str_push (VARR (char) * to, const char *s) {
   for (; *s != '\0'; s++) VARR_PUSH (char, to, *s);
+}
+
+/* Expand C preprocessor macros in the raw expression slice EXPR[0..EXPR_LEN)
+   of an f-string interpolation, appending the resulting source text to DST.
+   Only the expression slice is preprocessed; when no identifier in the slice
+   is a defined macro (the common case), EXPR is copied verbatim. */
+static void fstring_expand_expr_macros (c2m_ctx_t c2m_ctx, VARR (char) * dst,
+                                        const char *expr, size_t expr_len, pos_t pos) {
+  MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
+  pre_ctx_t pre_ctx = c2m_ctx->pre_ctx;
+  VARR (char) * src;
+  VARR (token_t) * raw_toks;
+  int has_macro = FALSE;
+
+  if (c2m_options->no_prepro_p || expr_len == 0 || cs == NULL || cs->fname == NULL) {
+    for (size_t i = 0; i < expr_len; i++) VARR_PUSH (char, dst, expr[i]);
+    return;
+  }
+
+  /* Drain the string stream into raw_toks so the stream pops back to the real
+     file stream (cs->fname != NULL) before processing() reads buffered_tokens. */
+  VARR_CREATE (char, src, alloc, expr_len + 1);
+  for (size_t i = 0; i < expr_len; i++) VARR_PUSH (char, src, expr[i]);
+  VARR_PUSH (char, src, '\0');
+  reverse (src);
+  VARR_CREATE (token_t, raw_toks, alloc, 16);
+  set_string_stream (c2m_ctx, VARR_ADDR (char, src), pos, NULL);
+  for (;;) {
+    token_t pt = get_next_pptoken (c2m_ctx);
+    if (pt->code == T_EOFILE || pt->code == T_EOU) break;
+    if (pt->code == T_ID && !has_macro) {
+      struct macro ms;
+      macro_t m;
+      ms.id = pt;
+      if (HTAB_DO (macro_t, macro_tab, &ms, HTAB_FIND, m)) has_macro = TRUE;
+    }
+    VARR_PUSH (token_t, raw_toks, pt);
+  }
+  VARR_DESTROY (char, src);
+
+  if (!has_macro) {
+    for (size_t i = 0; i < expr_len; i++) VARR_PUSH (char, dst, expr[i]);
+    VARR_DESTROY (token_t, raw_toks);
+    return;
+  }
+
+  /* Isolate output_buffer, buffered_tokens, and macro_call_stack: pre_out()
+     can run mid-flush_buffer() and outer lookahead may sit in buffered_tokens. */
+  {
+    VARR (token_t) * saved_out = output_buffer;
+    VARR (token_t) * saved_buf = buffered_tokens;
+    VARR (macro_call_t) * saved_mcs = macro_call_stack;
+    int saved_no_out = no_out_p;
+    int saved_skip = skip_if_part_p;
+    VARR (token_t) * local_out, *local_buf;
+    VARR (macro_call_t) * local_mcs;
+
+    VARR_CREATE (token_t, local_out, alloc, 64);
+    VARR_CREATE (token_t, local_buf, alloc, 64);
+    VARR_CREATE (macro_call_t, local_mcs, alloc, 16);
+    output_buffer = local_out;
+    buffered_tokens = local_buf;
+    macro_call_stack = local_mcs;
+    no_out_p = TRUE;
+    skip_if_part_p = FALSE;
+
+    unget_next_pptoken (c2m_ctx, new_token (c2m_ctx, pos, "", T_EOP, N_IGNORE));
+    push_back (c2m_ctx, raw_toks);
+    processing (c2m_ctx, TRUE);
+    while (VARR_LENGTH (macro_call_t, macro_call_stack) != 0) pop_macro_call (c2m_ctx);
+
+    output_buffer = saved_out;
+    buffered_tokens = saved_buf;
+    macro_call_stack = saved_mcs;
+    no_out_p = saved_no_out;
+    skip_if_part_p = saved_skip;
+
+    for (size_t i = 0; i < VARR_LENGTH (token_t, local_out); i++) {
+      token_t pt = VARR_GET (token_t, local_out, i);
+      if (pt->code == ' ' || pt->code == '\n') {
+        VARR_PUSH (char, dst, ' ');
+      } else if (pt->repr != NULL) {
+        if (i > 0) VARR_PUSH (char, dst, ' ');
+        varr_str_push (dst, pt->repr);
+      }
+    }
+    VARR_DESTROY (token_t, local_out);
+    VARR_DESTROY (token_t, local_buf);
+    VARR_DESTROY (macro_call_t, local_mcs);
+  }
+  VARR_DESTROY (token_t, raw_toks);
 }
 
 /* The format-spec colon of an f-string interpolation E ({expr:spec}): the
@@ -2480,7 +2576,7 @@ static void fstring_put_expr (c2m_ctx_t c2m_ctx, VARR (char) * exp, const char *
 
   if (colon == NULL) {
     varr_str_push (exp, "\"+(");
-    varr_str_push (exp, e);
+    fstring_expand_expr_macros (c2m_ctx, exp, e, strlen (e), pos);
     varr_str_push (exp, ")+\"");
     return;
   }
@@ -2519,16 +2615,23 @@ static void fstring_put_expr (c2m_ctx_t c2m_ctx, VARR (char) * exp, const char *
   varr_str_push (exp, "(\"");
   varr_str_push (exp, fmt);
   varr_str_push (exp, "\",(");
-  for (const char *p = e; p < colon; p++) VARR_PUSH (char, exp, *p);
+  fstring_expand_expr_macros (c2m_ctx, exp, e, (size_t) (colon - e), pos);
   varr_str_push (exp, "))+\"");
 }
 
 static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
   MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
+  pre_ctx_t pre_ctx = c2m_ctx->pre_ctx;
   const char *raw = fstr->repr; /* e.g.  f"hello {name}"  */
   size_t len = strlen (raw);
   VARR (char) * exp, *ebuf;
+  VARR (token_t) * exp_toks;
   size_t i, end;
+
+  if (fstring_expand_depth >= 16) {
+    error (c2m_ctx, fstr->pos, "nested f-string expansion limit exceeded (recursive macro?)");
+    return;
+  }
 
 #define FS_PUT_S(s) varr_str_push (exp, (s))
 #define FS_PUT_C(ch) VARR_PUSH (char, exp, (char) (ch))
@@ -2583,18 +2686,23 @@ static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
   FS_PUT_S ("\")");
   VARR_PUSH (char, exp, '\0');
 
-  /* Re-lex the replacement text.  The string-stream consumer reads characters
-     in reverse (see cs_get), so the buffer must be reversed first -- exactly as
-     token_concat does. */
+  /* Re-lex the replacement text into exp_toks FIRST so the string stream pops
+     back to the real file stream before pre_out() runs (in case a macro inside
+     {...} expanded to a nested f-string).  The string-stream consumer reads
+     characters in reverse (see cs_get), so exp must be reversed first. */
   reverse (exp);
+  VARR_CREATE (token_t, exp_toks, alloc, 32);
   set_string_stream (c2m_ctx, VARR_ADDR (char, exp), fstr->pos, NULL);
   for (;;) {
     token_t pt = get_next_pptoken (c2m_ctx);
-    token_t cv;
     if (pt->code == T_EOFILE || pt->code == T_EOU) break; /* string stream exhausted */
-    if ((cv = pptoken2token (c2m_ctx, pt, TRUE)) == NULL) continue; /* whitespace */
-    VARR_PUSH (token_t, recorded_tokens, cv);
+    VARR_PUSH (token_t, exp_toks, pt);
   }
+  fstring_expand_depth++;
+  for (size_t k = 0; k < VARR_LENGTH (token_t, exp_toks); k++)
+    pre_out (c2m_ctx, VARR_GET (token_t, exp_toks, k));
+  fstring_expand_depth--;
+  VARR_DESTROY (token_t, exp_toks);
   VARR_DESTROY (char, exp);
   VARR_DESTROY (char, ebuf);
 #undef FS_PUT_S

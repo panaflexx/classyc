@@ -4228,6 +4228,13 @@ static void midopt_seed_from_file_scope_inits (c2m_ctx_t c2m_ctx, node_t module)
     for (node_t d = first; d != NULL; d = it->code == N_LIST ? NL_NEXT (d) : NULL) {
       node_t init;
       if (d->code != N_SPEC_DECL) continue;
+      /* A file-scope class with no initializer runs its default constructor
+         from __classyc_static_init, which is not a source function.  The call
+         is the only reference to that constructor when no local uses it. */
+      if (d->attr != NULL && d->attr != (void *) ((intptr_t) -1)) {
+        decl_t dd = (decl_t) d->attr;
+        if (dd->ctor_call != NULL) midopt_collect_uses (c2m_ctx, dd->ctor_call, NULL);
+      }
       init = SPEC_DECL_INIT (d);
       if (init == NULL || init->code == N_IGNORE) continue;
       midopt_keep_funcs_in_init (init);

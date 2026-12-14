@@ -1,4 +1,5 @@
 strings-pitfalls.cy:9:27: warning -- string literal + number is pointer arithmetic, not concatenation; use f"...{n}" to build a String
+strings-pitfalls.cy:21:80: warning -- comparison of String and char * compares addresses; cast to String to compare text, or to char * to compare addresses
 [s: ] [rows: 3]
 contains hello: 1, index: 0, missing: -1
 == 1, equals 1, null 0, ptr 0

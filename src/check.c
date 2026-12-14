@@ -925,6 +925,12 @@ struct decl {
      value_idx: values.c's index for it while analyzing a function (+1). */
   unsigned moved_p : 1, goto_unwind_warned_p : 1;
   long drop_slot;
+  /* Uninitialized local `T arr[N]` (no element constructor): byte i in this
+     frame block is 1 after a value has been stored in arr[i].  -1 means the
+     array is not tracked (it was constructed, or it is not such an array).
+     A store destroys arr[i] only when the byte is already 1, so the first
+     store does not run ~T on memory that was never constructed. */
+  long elem_live_base;
   int value_idx;
   /* Auto-synthesized `free(p)` (or release-fn) N_CALL deferred at scope exit.
      Populated by src/ownership.c when -fauto-release proves the binding leaks
@@ -9986,6 +9992,7 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       decl->param_value_p = decl->borrowed_p = decl->param_copy_p = decl->moved_p = FALSE;
       decl->goto_unwind_warned_p = FALSE;
       decl->drop_slot = -1;
+      decl->elem_live_base = -1;
       decl->value_idx = 0;
       decl->auto_release_call = NULL;
       decl->auto_defer_p = FALSE;
@@ -10180,8 +10187,10 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
          the normal member-call machinery) and stash them on the decl; gen emits
          the ctor at the declaration point and registers the dtor with the defer
          machinery so it runs at every scope exit, in reverse declaration order.
-         Only plain class objects qualify (not pointers, params, members,
-         statics, or `new`-initialized declarations).
+         Only plain automatic class objects qualify (not pointers, params,
+         members, statics, or `new`-initialized declarations).  A global or
+         static with a default constructor gets the same call below; gen runs
+         it once, not as a stack defer.
 
          Stack-constructor syntax `C c = C(args);` is handled here too: the
          initializer is a call whose callee is the class name.  We lower it to
@@ -10383,11 +10392,127 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       }
       if (param_p && event_class_type_p (decl->decl_spec.type))
         error (c2m_ctx, POS (decl_node), "an Event can't be passed by value: pass a pointer to it");
-      /* A global or static class value with no initializer gets no
-         constructor call (only locals do): give it a static initializer
-         that sets its type header, and those of its by-value fields, so
-         virtual calls through it work (bugs/023).  Its constructor doesn't
-         run: there are no static constructors yet. */
+      /* A global, file-scope static, or function-local static with no
+         initializer runs the same default constructor a local `Tick t;`
+         does, when one exists (zero parameters, or every parameter has a
+         default) and its body is non-empty.  gen calls it once: file-scope
+         at the start of main, in definition order; a function-local static
+         the first time control reaches its declaration.  No such constructor:
+         no call, and no spurious "too few arguments".  Skip compiler-internal
+         TypeInfo descriptors (`__ti_*`). */
+      if (decl_node->code == N_SPEC_DECL && declarator->code == N_DECL && id != NULL
+          && id->code == N_ID && !param_p && !decl->decl_spec.typedef_p
+          && !decl->decl_spec.extern_p && !decl->decl_spec.thread_local_p
+          && (scope == top_scope || decl->decl_spec.static_p)
+          && decl->decl_spec.type->mode == TM_CLASS && decl->decl_spec.type->u.tag_type != NULL
+          && strncmp (id->u.s.s, "__ti_", 5) != 0) {
+        node_t tag = decl->decl_spec.type->u.tag_type;
+        node_t cid = NL_HEAD (tag->u.ops);
+        char nm[320];
+        if (cid != NULL && cid->code == N_ID
+            && class_abstract_why (c2m_ctx, tag, nm, sizeof (nm)) != NULL)
+          error (c2m_ctx, POS (id), "cannot create an instance of abstract class %s (%s)",
+                 cid->u.s.s, nm);
+      }
+      if (decl_node->code == N_SPEC_DECL && declarator->code == N_DECL && id != NULL
+          && id->code == N_ID && !param_p && !decl->decl_spec.typedef_p
+          && !decl->decl_spec.extern_p && !decl->decl_spec.thread_local_p
+          && (scope == top_scope || decl->decl_spec.static_p)
+          && decl->decl_spec.type->mode == TM_CLASS && decl->decl_spec.type->u.tag_type != NULL
+          && (initializer == NULL || initializer->code == N_IGNORE)
+          && strncmp (id->u.s.s, "__ti_", 5) != 0) {
+        node_t tag = decl->decl_spec.type->u.tag_type;
+        node_t cid = NL_HEAD (tag->u.ops);
+        char nm[320];
+        int has_default_ctor = FALSE;
+        node_t cdtor_id, call;
+        symbol_t ctor_sym;
+        unsigned saved_errs;
+
+        if (cid != NULL && cid->code == N_ID) {
+          if (class_vslots_of (c2m_ctx, tag) != NULL) inject_typeinfo (c2m_ctx, decl->decl_spec.type);
+          snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+          cdtor_id = build_id (c2m_ctx, nm, POS (id));
+          if (find_overload_sym (c2m_ctx, cdtor_id, scope, &ctor_sym)) {
+            for (size_t ci = 0; ci < VARR_LENGTH (node_t, ctor_sym.defs); ci++) {
+              node_t cand = VARR_GET (node_t, ctor_sym.defs, ci);
+              decl_t cd;
+              struct func_type *cft;
+              node_t cp, cblk;
+              if (cand == NULL || cand->code != N_FUNC_DEF) continue;
+              cd = cand->attr;
+              if (cd == NULL || cd->decl_spec.type == NULL || cd->decl_spec.type->mode != TM_FUNC)
+                continue;
+              cft = cd->decl_spec.type->u.func_type;
+              cp = NL_HEAD (cft->param_list->u.ops);
+              if (cp != NULL) cp = NL_NEXT (cp); /* skip implicit 'this' */
+              if (cp == NULL || param_has_default_p (cp)) {
+                /* Skip an empty synthesized default constructor (no statements
+                   or decls): there is nothing to run at startup. */
+                cblk = NL_EL (cand->u.ops, 3);
+                if (cblk != NULL && cblk->code == N_BLOCK
+                    && (NL_HEAD (NL_EL (cblk->u.ops, 0)->u.ops) != NULL
+                        || NL_HEAD (NL_EL (cblk->u.ops, 1)->u.ops) != NULL))
+                  has_default_ctor = TRUE;
+                break;
+              }
+            }
+          }
+          if (has_default_ctor) {
+            symbol_t isym;
+            int explicit_elsewhere = FALSE;
+            /* An earlier declaration may already be the defining one
+               (`static T x = { ... }; static T x;`).  Its initializer is the
+               initialization; a default constructor would overwrite it. */
+            if (symbol_find (c2m_ctx, S_REGULARS, id, scope, &isym)) {
+              for (size_t ii = 0; ii < VARR_LENGTH (node_t, isym.defs); ii++) {
+                node_t odn = VARR_GET (node_t, isym.defs, ii);
+                node_t oinit;
+                if (odn == NULL || odn == decl_node || odn->code != N_SPEC_DECL) continue;
+                oinit = SPEC_DECL_INIT (odn);
+                if (oinit != NULL && oinit->code != N_IGNORE) explicit_elsewhere = TRUE;
+              }
+            }
+            if (!explicit_elsewhere) {
+              snprintf (nm, sizeof (nm), "__ctor_%s", cid->u.s.s);
+              call = new_pos_node2 (c2m_ctx, N_CALL, POS (id),
+                                    new_pos_node2 (c2m_ctx, N_FIELD, POS (id), copy_node (c2m_ctx, id),
+                                                   build_id (c2m_ctx, nm, POS (id))),
+                                    new_node (c2m_ctx, N_LIST));
+              saved_errs = n_errors;
+              check (c2m_ctx, call, decl_node);
+              if (n_errors == saved_errs) decl->ctor_call = call;
+            }
+          }
+        }
+      }
+      /* The defining declaration may follow the tentative one
+         (`static TypeInfo __ti;` then `static TypeInfo __ti = { ... }`).
+         The brace initializer is the object's value; drop the default
+         constructor installed on the tentative declaration.  A type header
+         installed below is not an explicit initializer: it is applied only
+         while this declaration's initializer is still empty, and it must
+         leave the constructor call in place. */
+      if (decl_node->code == N_SPEC_DECL && declarator->code == N_DECL && id != NULL
+          && id->code == N_ID && initializer != NULL && initializer->code != N_IGNORE
+          && !param_p && !decl->decl_spec.typedef_p
+          && (scope == top_scope || decl->decl_spec.static_p)
+          && decl->decl_spec.type != NULL && decl->decl_spec.type->mode == TM_CLASS) {
+        symbol_t isym;
+        if (symbol_find (c2m_ctx, S_REGULARS, id, scope, &isym)) {
+          for (size_t ii = 0; ii < VARR_LENGTH (node_t, isym.defs); ii++) {
+            node_t odn = VARR_GET (node_t, isym.defs, ii);
+            if (odn == NULL || odn->code != N_SPEC_DECL || odn->attr == NULL
+                || odn->attr == (void *) (intptr_t) -1)
+              continue;
+            ((decl_t) odn->attr)->ctor_call = NULL;
+          }
+        }
+      }
+      /* A polymorphic global or static still gets a static initializer for
+         its type header (and nested ones), so a virtual call works when no
+         default constructor runs (bugs/023).  When the constructor does run,
+         its `if (this.__type == 0)` store leaves that header in place. */
       if ((initializer == NULL || initializer->code == N_IGNORE) && decl_node->code == N_SPEC_DECL
           && (scope == top_scope || decl->decl_spec.static_p) && !decl->decl_spec.extern_p
           && !decl->decl_spec.typedef_p && !param_p
@@ -11518,6 +11643,19 @@ static int char_ptr_string_p (struct type *t) {
              || t->u.ptr_type->u.basic_type == TP_UCHAR);
 }
 
+/* String compared with a char * variable compares addresses.  A string literal
+   is text (string_content_cmp_p).  (String) p is text.  (char *) s is addresses. */
+static void warn_string_char_cmp (c2m_ctx_t c2m_ctx, node_t r, node_t op1, node_t op2,
+                                  struct type *t1, struct type *t2) {
+  if (string_content_cmp_p (op1, op2, t1, t2)) return;
+  if (!((builtin_string_type_p (t1) && char_ptr_string_p (t2))
+        || (builtin_string_type_p (t2) && char_ptr_string_p (t1))))
+    return;
+  warning (c2m_ctx, POS (r),
+           "comparison of String and char * compares addresses; "
+           "cast to String to compare text, or to char * to compare addresses");
+}
+
 /* Does the constructor body assign the by-value field NAME?  A polymorphic
    field with no zero-argument constructor is an error unless the constructor
    that is running stores into it (`O = OnlyArg(4)`). */
@@ -12067,8 +12205,10 @@ static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
         } else if (builtin_string_type_p (t1) && t2->mode == TM_PTR) {
           /* String with char *.  A decayed string literal is content
              equality for == / !=; a char * variable stays pointer identity. */
+          warn_string_char_cmp (c2m_ctx, r, op1, op2, t1, t2);
         } else if (t1->mode == TM_PTR && builtin_string_type_p (t2)) {
           /* char * with String.  Same split as above. */
+          warn_string_char_cmp (c2m_ctx, r, op1, op2, t1, t2);
         } else if (string_content_cmp_p (op1, op2, t1, t2)) {
           /* String == "literal" (or < etc.): the literal is still an array
              here.  Lowered to c2m_str_equals / c2m_str_compare. */
@@ -12455,7 +12595,10 @@ static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
         /* Class values are values (gotcha 10): the target gets its own copy
            (or the moved / returned value) and destroys the value it had.
            A store through a pointer or an index destroys the live element
-           too.  `recv[k] = v` on a class with Set is that call, not a store. */
+           too.  `recv[k] = v` on a class with Set is that call, not a store.
+           A generic specialization (List / Map / Set) already frees the slot
+           with __destroy before `*(buf + i) = move v`; destroying again here
+           frees that String twice. */
         note_value_param_write (c2m_ctx, op1, PCW_ASSIGN);
         /* `recv[k] = v` on a class with Set (k, v) is that call (gen lowers it
            so).  For a class owning Strings, v is an argument the callee copies
@@ -12475,7 +12618,8 @@ static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
           e2 = op2->attr;
           if (class_value_destroy_p (c2m_ctx, t1, 0)
               && (lt->code == N_ID || lt->code == N_FIELD || lt->code == N_DEREF_FIELD
-                  || lt->code == N_DEREF || lt->code == N_IND))
+                  || ((lt->code == N_DEREF || lt->code == N_IND)
+                      && !in_generic_code_p (c2m_ctx))))
             e->destroy_old_p = TRUE;
         }
         /* local String = field / global: take a copy (the field's buffer is

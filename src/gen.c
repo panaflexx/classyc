@@ -110,6 +110,13 @@ struct gen_ctx {
   /* dict runtime helpers */
   MIR_item_t dict_init_funcs[64]; /* generated __dict_init_* funcs */
   int dict_init_func_count;
+  /* File-scope class values whose default constructor runs at the start of
+     main.  Filled while their storage is generated; the calls are emitted
+     after the module, so a global that appears after main is included. */
+  VARR (decl_t) * global_ctor_decls;
+  /* Last prologue instruction in main (after frame/params/dict_init_funcs,
+     before body/checkpoints) so global ctors run after dict initializers. */
+  MIR_insn_t main_init_anchor;
   MIR_item_t dict_create_object_proto, dict_create_object_item;
   MIR_item_t dict_create_bool_proto, dict_create_bool_item;
   MIR_item_t dict_create_int64_proto, dict_create_int64_item;
@@ -313,6 +320,8 @@ struct gen_ctx {
 #define new_proto_count gen_ctx->new_proto_count
 #define dict_init_funcs gen_ctx->dict_init_funcs
 #define dict_init_func_count gen_ctx->dict_init_func_count
+#define global_ctor_decls gen_ctx->global_ctor_decls
+#define main_init_anchor gen_ctx->main_init_anchor
 #define dict_create_object_proto gen_ctx->dict_create_object_proto
 #define dict_create_object_item gen_ctx->dict_create_object_item
 #define dict_create_bool_proto gen_ctx->dict_create_bool_proto
@@ -5012,8 +5021,47 @@ static void gen_call_dtor (c2m_ctx_t c2m_ctx, node_t dtor_def, MIR_op_t obj) {
    with the root object — a `String` on a nested class field is freed exactly
    once when the enclosing object is destroyed.  Class *pointer* members are
    NOT followed (they are separate objects with their own lifetime). */
-static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_op,
-                                           struct type *cls) {
+static int class_has_owned_fields_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
+  node_t member_list;
+  if (t == NULL || t->mode != TM_CLASS || t->u.tag_type == NULL || depth > 16) return FALSE;
+  member_list = TAG_MEMBER_LIST (t->u.tag_type);
+  if (member_list == NULL || member_list->code != N_LIST) return FALSE;
+  for (node_t m = NL_HEAD (member_list->u.ops); m != NULL; m = NL_NEXT (m)) {
+    decl_t md;
+    struct type *mt, *et;
+    if (m->code != N_MEMBER) continue;
+    md = (decl_t) m->attr;
+    if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
+    et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
+    if (et == NULL) continue;
+    if (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et))
+      return TRUE;
+    if (et->mode == TM_CLASS && class_has_owned_fields_p (c2m_ctx, et, depth + 1)) return TRUE;
+  }
+  return FALSE;
+}
+
+static int class_has_any_dtor_p (c2m_ctx_t c2m_ctx, struct type *t, int depth) {
+  node_t member_list;
+  if (t == NULL || t->mode != TM_CLASS || t->u.tag_type == NULL || depth > 16) return FALSE;
+  if (find_class_dtor_def (c2m_ctx, t->u.tag_type) != NULL) return TRUE;
+  member_list = TAG_MEMBER_LIST (t->u.tag_type);
+  if (member_list == NULL || member_list->code != N_LIST) return FALSE;
+  for (node_t m = NL_HEAD (member_list->u.ops); m != NULL; m = NL_NEXT (m)) {
+    decl_t md;
+    struct type *mt, *et;
+    if (m->code != N_MEMBER) continue;
+    md = (decl_t) m->attr;
+    if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
+    et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
+    if (et != NULL && et->mode == TM_CLASS && class_has_any_dtor_p (c2m_ctx, et, depth + 1))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static void gen_class_string_members_drop_1 (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_op,
+                                             struct type *cls, int run_dtors_p) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   node_t tag, member_list;
@@ -5095,14 +5143,17 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
       /* Its destructor first (a by-value List / Map frees its buffer, a user
          class releases what it holds), then its own String fields -- the same
          order `delete` uses for the object itself. */
-      gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, mt->u.tag_type), nested.mir_op);
-      gen_class_string_members_drop (c2m_ctx, nested.mir_op, mt);
+      if (run_dtors_p)
+        gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, mt->u.tag_type), nested.mir_op);
+      gen_class_string_members_drop_1 (c2m_ctx, nested.mir_op, mt, run_dtors_p);
     } else if (mt->mode == TM_ARR) {
       long long count = 0;
       struct type *et = fixed_array_leaf (mt, &count);
       if (et != NULL && count > 0
           && (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et)
-              || (et->mode == TM_CLASS && class_value_destroy_p (c2m_ctx, et, 0)))) {
+              || (et->mode == TM_CLASS
+                  && (run_dtors_p ? class_value_destroy_p (c2m_ctx, et, 0)
+                                  : class_has_owned_fields_p (c2m_ctx, et, 0))))) {
         mir_size_t esz = type_size (c2m_ctx, et);
         op_t cur = get_new_temp (c2m_ctx, MIR_T_I64);
         op_t end = get_new_temp (c2m_ctx, MIR_T_I64);
@@ -5145,8 +5196,9 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
             }
           }
         } else {
-          gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, et->u.tag_type), cur.mir_op);
-          gen_class_string_members_drop (c2m_ctx, cur.mir_op, et);
+          if (run_dtors_p)
+            gen_call_dtor (c2m_ctx, find_class_dtor_def (c2m_ctx, et->u.tag_type), cur.mir_op);
+          gen_class_string_members_drop_1 (c2m_ctx, cur.mir_op, et, run_dtors_p);
         }
         emit3 (c2m_ctx, MIR_ADD, cur.mir_op, cur.mir_op, MIR_new_int_op (ctx, (long) esz));
         emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, lp));
@@ -5154,6 +5206,11 @@ static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_o
       }
     }
   }
+}
+
+static void gen_class_string_members_drop (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr_op,
+                                           struct type *cls) {
+  gen_class_string_members_drop_1 (c2m_ctx, obj_ptr_op, cls, TRUE);
 }
 
 /* ── Class values are values (SHORTCOMINGS gotcha 10) ── */
@@ -5182,20 +5239,37 @@ static decl_t gen_value_decl (node_t n) {
 
 /* One new 8-byte slot at the end of the function frame.  The entry ALLOCA
    is created if the function had no frame yet.  Returns the FP displacement. */
+static void gen_frame_alloca_ensure (c2m_ctx_t c2m_ctx) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+
+  if (frame_alloca_insn != NULL) return;
+  MIR_reg_t fp_reg = MIR_new_func_reg (ctx, curr_func->u.func, MIR_T_I64, FP_NAME);
+  frame_alloca_insn = MIR_new_insn (ctx, MIR_ALLOCA, MIR_new_reg_op (ctx, fp_reg),
+                                    MIR_new_int_op (ctx, 0));
+  MIR_prepend_insn (ctx, curr_func, frame_alloca_insn);
+}
+
 static long gen_frame_flag_slot (c2m_ctx_t c2m_ctx) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   long disp;
 
-  if (frame_alloca_insn == NULL) {
-    MIR_reg_t fp_reg = MIR_new_func_reg (ctx, curr_func->u.func, MIR_T_I64, FP_NAME);
-
-    frame_alloca_insn = MIR_new_insn (ctx, MIR_ALLOCA, MIR_new_reg_op (ctx, fp_reg),
-                                      MIR_new_int_op (ctx, 0));
-    MIR_prepend_insn (ctx, curr_func, frame_alloca_insn);
-  }
+  gen_frame_alloca_ensure (c2m_ctx);
   disp = (frame_alloca_insn->ops[1].u.i + 7) & ~7L;
   frame_alloca_insn->ops[1].u.i = disp + 8;
+  return disp;
+}
+
+/* N bytes, 8-byte aligned, in the function frame.  The caller zeros them. */
+static long gen_frame_bytes (c2m_ctx_t c2m_ctx, long nbytes) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  long disp, n;
+
+  gen_frame_alloca_ensure (c2m_ctx);
+  disp = (frame_alloca_insn->ops[1].u.i + 7) & ~7L;
+  n = (nbytes + 7) & ~7L;
+  frame_alloca_insn->ops[1].u.i = disp + n;
   return disp;
 }
 
@@ -5240,6 +5314,86 @@ static void gen_value_destroy_flagged (c2m_ctx_t c2m_ctx, decl_t d, MIR_op_t add
   }
   gen_value_destroy (c2m_ctx, addr, t);
   if (skip != NULL) MIR_append_insn (ctx, curr_func, skip);
+}
+
+/* LHS of `arr[i] = v` when ARR is an uninitialized local array of class
+   values.  Its elements are not constructed, so the first store must not
+   run ~T on the zeroed slot.  Returns the array decl, or NULL. */
+static decl_t array_elem_live_decl (node_t lhs) {
+  struct expr *e;
+  decl_t d;
+  node_t base;
+  while (lhs != NULL && lhs->code == N_CAST) lhs = NL_EL (lhs->u.ops, 1);
+  if (lhs == NULL || lhs->code != N_IND) return NULL;
+  base = NL_HEAD (lhs->u.ops);
+  while (base != NULL && base->code == N_CAST) base = NL_EL (base->u.ops, 1);
+  if (base == NULL || base->code != N_ID || base->attr == NULL) return NULL;
+  e = base->attr;
+  if (e->u.lvalue_node == NULL || e->u.lvalue_node->code != N_SPEC_DECL) return NULL;
+  d = e->u.lvalue_node->attr;
+  if (d == NULL || d->elem_live_base < 0) return NULL;
+  return d;
+}
+
+/* Address of the live-byte for the element whose lvalue is ELEM. */
+static op_t array_elem_flag_addr (c2m_ctx_t c2m_ctx, decl_t d, op_t elem) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct type *el = d->decl_spec.type->u.arr_type->el_type;
+  mir_size_t esz = type_size (c2m_ctx, el);
+  op_t ea = mem_to_address (c2m_ctx, elem, TRUE);
+  op_t base = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t diff = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t idx = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t faddr = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_reg_t fp = MIR_reg (ctx, FP_NAME, curr_func->u.func);
+
+  if (esz == 0) esz = 1;
+  emit3 (c2m_ctx, MIR_ADD, base.mir_op, MIR_new_reg_op (ctx, fp),
+         MIR_new_int_op (ctx, (long) d->offset));
+  emit3 (c2m_ctx, MIR_SUB, diff.mir_op, ea.mir_op, base.mir_op);
+  emit3 (c2m_ctx, MIR_DIV, idx.mir_op, diff.mir_op, MIR_new_int_op (ctx, (long) esz));
+  emit3 (c2m_ctx, MIR_ADD, faddr.mir_op, frame_alloca_insn->ops[0],
+         MIR_new_int_op (ctx, d->elem_live_base));
+  emit3 (c2m_ctx, MIR_ADD, faddr.mir_op, faddr.mir_op, idx.mir_op);
+  return faddr;
+}
+
+/* Destroy the array element at ELEM_ADDR: when its live-byte at FADDR is 1,
+   run full destruction (~T + owned fields + nested dtors); when it is 0, skip
+   user destructors but still release any owned String/Func/Event fields (e.g.
+   from default member initializers or `arr[i].Name = ...` writes). */
+static void gen_array_elem_destroy_if_live_at (c2m_ctx_t c2m_ctx, op_t faddr, MIR_op_t elem_addr,
+                                               struct type *t) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t flag = get_new_temp (c2m_ctx, MIR_T_I64);
+  op_t raw = get_new_temp (c2m_ctx, MIR_T_I64);
+  int has_owned = class_has_owned_fields_p (c2m_ctx, t, 0);
+  MIR_label_t not_live = MIR_new_label (ctx);
+  MIR_label_t done = has_owned ? MIR_new_label (ctx) : not_live;
+
+  emit2 (c2m_ctx, MIR_MOV, raw.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_U8, 0, faddr.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_UEXT8, flag.mir_op, raw.mir_op);
+  emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, not_live), flag.mir_op);
+  gen_value_destroy (c2m_ctx, elem_addr, t);
+  if (has_owned) {
+    emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, done));
+    MIR_append_insn (ctx, curr_func, not_live);
+    gen_class_string_members_drop_1 (c2m_ctx, elem_addr, t, FALSE);
+  }
+  MIR_append_insn (ctx, curr_func, done);
+}
+
+/* Set the live-byte at FADDR to V (1 after a store, 0 after a move). */
+static void gen_array_elem_set_live_at (c2m_ctx_t c2m_ctx, op_t faddr, int v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  op_t val = get_new_temp (c2m_ctx, MIR_T_I64);
+
+  emit2 (c2m_ctx, MIR_MOV, val.mir_op, MIR_new_int_op (ctx, v));
+  emit2 (c2m_ctx, MIR_MOV, MIR_new_mem_op (ctx, MIR_T_U8, 0, faddr.mir_op.u.reg, 0, 1), val.mir_op);
 }
 
 /* The class value of type T at ADDR is a byte copy of another one: give it
@@ -8681,6 +8835,159 @@ static void gen_object_init_list (c2m_ctx_t c2m_ctx, struct type *class_type,
   }
 }
 
+/* Function-local `static C s;`: run the default constructor the first time
+   control reaches the declaration.  The guard is its own BSS byte, not a
+   stack local, so a later entry skips the call.  Set before the call so a
+   constructor that re-enters this function does not construct it again. */
+static void gen_func_static_ctor (c2m_ctx_t c2m_ctx, decl_t decl, const char *name) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  char once_name[1024];
+  const char *once_sym;
+  MIR_item_t guard, fwd;
+  MIR_label_t skip;
+  op_t addr, flag;
+  size_t tmark;
+
+  if (decl->ctor_call == NULL || decl->u.item == NULL || curr_func == NULL) return;
+  snprintf (once_name, sizeof once_name, "%s_once", name);
+  once_sym = uniq_cstr (c2m_ctx, once_name).s;
+  guard = MIR_new_bss (ctx, once_sym, 1);
+  /* Forward-declare the guard before curr_func so AOT/b2obj resolves the
+     reference inside curr_func before the trailing BSS item is read. */
+  fwd = MIR_new_forward (ctx, once_sym);
+  move_item_forward (c2m_ctx, fwd);
+  skip = MIR_new_label (ctx);
+  addr = get_new_temp (c2m_ctx, MIR_T_I64);
+  flag = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit2 (c2m_ctx, MIR_MOV, addr.mir_op, MIR_new_ref_op (ctx, guard));
+  emit2 (c2m_ctx, MIR_MOV, flag.mir_op,
+         MIR_new_mem_op (ctx, MIR_T_U8, 0, addr.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_UEXT8, flag.mir_op, flag.mir_op);
+  emit3 (c2m_ctx, MIR_BNE, MIR_new_label_op (ctx, skip), flag.mir_op, zero_op.mir_op);
+  emit2 (c2m_ctx, MIR_MOV, MIR_new_mem_op (ctx, MIR_T_U8, 0, addr.mir_op.u.reg, 0, 1),
+         MIR_new_int_op (ctx, 1));
+  tmark = VARR_LENGTH (node_t, value_temp_nodes);
+  gen (c2m_ctx, decl->ctor_call, NULL, NULL, FALSE, NULL, NULL);
+  gen_value_temps_flush (c2m_ctx, tmark);
+  emit_label_insn_opt (c2m_ctx, skip);
+}
+
+/* Names of the per-object init funcs.  Unique across modules in one process. */
+static int global_ctor_seq;
+
+/* Emit one function that runs every file-scope default constructor, in
+   definition order, and call it from main after prologue/dict_init_funcs and
+   before the body.  Built after the module is generated, so a global declared
+   after main is included and every object's storage already exists. */
+static void gen_finish_global_ctors (c2m_ctx_t c2m_ctx) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  check_ctx_t check_ctx = c2m_ctx->check_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  size_t n, i, trap_base;
+  MIR_module_t module;
+  MIR_item_t proto, init_func, init_fwd, main_item;
+  MIR_insn_t anchor, call;
+  MIR_op_t args[2];
+  char namebuf[64];
+  const char *init_sym;
+  int seq, any;
+
+  if (global_ctor_decls == NULL || curr_func != NULL) return;
+  n = VARR_LENGTH (decl_t, global_ctor_decls);
+  if (n == 0) return;
+  any = FALSE;
+  for (i = 0; i < n; i++) {
+    decl_t d = VARR_GET (decl_t, global_ctor_decls, i);
+    if (d != NULL && d->ctor_call != NULL && d->u.item != NULL) {
+      any = TRUE;
+      break;
+    }
+  }
+  if (!any) return;
+  module = DLIST_TAIL (MIR_module_t, *MIR_get_module_list (ctx));
+  if (module == NULL) return;
+  main_item = NULL;
+  for (MIR_item_t it = DLIST_HEAD (MIR_item_t, module->items); it != NULL;
+       it = DLIST_NEXT (MIR_item_t, it))
+    if (it->item_type == MIR_func_item && it->u.func != NULL && it->u.func->name != NULL
+        && strcmp (it->u.func->name, "main") == 0)
+      main_item = it;
+  if (main_item == NULL) return;
+  seq = global_ctor_seq++;
+  snprintf (namebuf, sizeof namebuf, "__cy_gctor_p%d", seq);
+  proto = MIR_new_proto_arr (ctx, uniq_cstr (c2m_ctx, namebuf).s, 0, NULL, 0, NULL);
+  move_item_to_module_start (module, proto);
+
+  snprintf (namebuf, sizeof namebuf, "__classyc_static_init_%d", seq);
+  init_sym = uniq_cstr (c2m_ctx, namebuf).s;
+  /* Forward-declare init_func at module start so main's call to it resolves
+     when b2obj / m2b reads the module sequentially. */
+  init_fwd = MIR_new_forward (ctx, init_sym);
+  move_item_to_module_start (module, init_fwd);
+
+  trap_base = cold_trap_base;
+  cold_trap_base = VARR_LENGTH (cold_trap_t, cold_traps);
+  curr_func = init_func = MIR_new_func (ctx, init_sym, 0, NULL, 0);
+  /* The previous function (often main) left its frame and labels here.
+     A constructor call must not allocate into that frame or branch to it.
+     N_CALL reads the current function's block scope for the arg area, so
+     this function gets its own empty block and a frame. */
+  {
+    node_t saved_func_def = curr_func_def;
+    node_t fake_block = new_node2 (c2m_ctx, N_BLOCK, new_node (c2m_ctx, N_LIST),
+                                   new_node (c2m_ctx, N_LIST));
+    struct node_scope *fns = reg_malloc (c2m_ctx, sizeof (struct node_scope));
+    MIR_reg_t fp_reg;
+
+    memset (fns, 0, sizeof (struct node_scope));
+    fns->stack_var_p = 1;
+    fns->size = 4096;
+    fns->call_arg_area_size = 4096;
+    fake_block->attr = fns;
+    curr_func_def = new_node4 (c2m_ctx, N_FUNC_DEF, new_node (c2m_ctx, N_LIST),
+                               new_node (c2m_ctx, N_LIST), new_node (c2m_ctx, N_LIST), fake_block);
+    reg_free_mark = 0;
+    frame_scratch_disp = -1;
+    curr_call_arg_area_offset = 0;
+    stmtexpr_last_expr = NULL;
+    continue_label = break_label = NULL;
+    fp_reg = MIR_new_func_reg (ctx, curr_func->u.func, MIR_T_I64, FP_NAME);
+    frame_alloca_insn = MIR_new_insn (ctx, MIR_ALLOCA, MIR_new_reg_op (ctx, fp_reg),
+                                      MIR_new_int_op (ctx, (long) fns->size));
+    MIR_append_insn (ctx, curr_func, frame_alloca_insn);
+    for (i = 0; i < n; i++) {
+      decl_t d = VARR_GET (decl_t, global_ctor_decls, i);
+      size_t tmark;
+
+      if (d == NULL || d->ctor_call == NULL || d->u.item == NULL) continue;
+      tmark = VARR_LENGTH (node_t, value_temp_nodes);
+      gen (c2m_ctx, d->ctor_call, NULL, NULL, FALSE, NULL, NULL);
+      gen_value_temps_flush (c2m_ctx, tmark);
+    }
+    curr_func_def = saved_func_def;
+  }
+  emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
+  flush_cold_traps (c2m_ctx, FALSE);
+  MIR_finish_func (ctx);
+  curr_func = NULL;
+  cold_trap_base = trap_base;
+  finish_curr_func_reg_vars (c2m_ctx);
+
+  args[0] = MIR_new_ref_op (ctx, proto);
+  args[1] = MIR_new_ref_op (ctx, init_func);
+  call = MIR_new_insn_arr (ctx, MIR_CALL, 2, args);
+  if (main_init_anchor != NULL) {
+    MIR_insert_insn_after (ctx, main_item, main_init_anchor, call);
+  } else {
+    anchor = DLIST_HEAD (MIR_insn_t, main_item->u.func->insns);
+    if (anchor != NULL && anchor->code == MIR_ALLOCA)
+      MIR_insert_insn_after (ctx, main_item, anchor, call);
+    else
+      MIR_prepend_insn (ctx, main_item, call);
+  }
+}
+
 static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_t false_label,
                  int val_p, op_t *desirable_dest, int *expect_res) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
@@ -9429,11 +9736,25 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          plain block_move as List does internally. */
       if (((struct expr *) r->attr)->destroy_old_p) {
         /* Class value assignment (gotcha 10): the right side is already an
-           owned value (a copy, a move, a call result); destroy the old one. */
-        decl_t ld = gen_value_decl (NL_HEAD (r->u.ops));
-        gen_value_destroy_flagged (c2m_ctx, ld, mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
+           owned value (a copy, a move, a call result); destroy the old one.
+           An uninitialized local array element is not live yet: the first
+           store marks it, and only a later store destroys. */
+        decl_t ad = array_elem_live_decl (NL_HEAD (r->u.ops));
+        decl_t ld = NULL;
+        op_t faddr = zero_op;
+        if (ad != NULL) {
+          faddr = array_elem_flag_addr (c2m_ctx, ad, var);
+          gen_array_elem_destroy_if_live_at (c2m_ctx, faddr,
+                                             mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
+        } else {
+          ld = gen_value_decl (NL_HEAD (r->u.ops));
+          gen_value_destroy_flagged (c2m_ctx, ld, mem_to_address (c2m_ctx, var, TRUE).mir_op, at);
+        }
         block_move_type (c2m_ctx, var, val, at);
-        gen_drop_flag_set (c2m_ctx, ld, 1);
+        if (ad != NULL)
+          gen_array_elem_set_live_at (c2m_ctx, faddr, 1);
+        else
+          gen_drop_flag_set (c2m_ctx, ld, 1);
         break;
       } else if (class_is_move_only_collection_p (c2m_ctx, at)
           && NL_EL (r->u.ops, 1) != NULL
@@ -10640,8 +10961,15 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       if (class_value_destroy_p (c2m_ctx, ct, 0)) {
         op_t lv = gen (c2m_ctx, carg, NULL, NULL, FALSE, NULL, NULL);
-        gen_value_destroy_flagged (c2m_ctx, gen_value_decl (carg),
-                                   mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
+        decl_t ad = array_elem_live_decl (carg);
+        if (ad != NULL) {
+          op_t faddr = array_elem_flag_addr (c2m_ctx, ad, lv);
+          gen_array_elem_destroy_if_live_at (c2m_ctx, faddr,
+                                             mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
+        } else {
+          gen_value_destroy_flagged (c2m_ctx, gen_value_decl (carg),
+                                     mem_to_address (c2m_ctx, lv, TRUE).mir_op, ct);
+        }
         break;
       }
     }
@@ -11890,7 +12218,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
              above) and register the destructor to run at scope exit via the
              defer machinery (LIFO, also unwound on return/break/continue).
              Both calls were synthesized and type-checked in create_decl. */
-          if (decl->ctor_call != NULL)
+          if (decl->ctor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p)
             gen (c2m_ctx, decl->ctor_call, NULL, NULL, FALSE, NULL, NULL);
           /* Null-initialize uninitialized local String variables, so that
              `String x;` is a well-defined null String (x == null is true and
@@ -12097,12 +12425,46 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             gen_value_copy_fields (c2m_ctx, mem_to_address (c2m_ctx, var, TRUE).mir_op,
                                    decl->decl_spec.type);
         }
+        /* A function-local static runs its constructor the first time this
+           declaration is reached.  A file-scope object is recorded and run
+           from main after the module is generated (its item exists now). */
+        if (decl->ctor_call != NULL && decl->decl_spec.static_p && decl->scope != top_scope
+            && !decl->decl_spec.thread_local_p)
+          gen_func_static_ctor (c2m_ctx, decl, name);
+        else if (decl->ctor_call != NULL && decl->scope == top_scope && decl->u.item != NULL
+                 && !decl->decl_spec.extern_p && !decl->decl_spec.thread_local_p
+                 && global_ctor_decls != NULL)
+          VARR_PUSH (decl_t, global_ctor_decls, decl);
         /* Scope-exit destruction of a stack class value (create_decl built
            the call: `__destroy (x)`, a user destructor, or per-element calls
            for an array), after the initializer ran -- LIFO with the other
            defers, and also unwound on return / break / continue. */
         gen_value_temps_flush (c2m_ctx, decl_tmark);
         if (decl->dtor_call != NULL && decl->scope != top_scope && !decl->decl_spec.static_p) {
+          /* `T arr[N];` with no initializer: when T (or a nested field) has a
+             user destructor, keep one live-byte per element (all clear) so
+             neither the first store nor scope-exit __destroy runs ~T on a slot
+             that was never constructed.  Arrays whose elements only own
+             Strings/Funcs/Events don't need live bytes: dropping NULL is a
+             no-op and dropping populated fields prevents leaks. */
+          if (decl->elem_live_base < 0 && decl->dtor_call->code == N_LIST
+              && initializer->code == N_IGNORE
+              && !decl->decl_spec.thread_local_p
+              && decl->decl_spec.type->mode == TM_ARR
+              && decl->decl_spec.type->u.arr_type != NULL
+              && decl->decl_spec.type->u.arr_type->size != NULL
+              && decl->decl_spec.type->u.arr_type->size->attr != NULL
+              && class_has_any_dtor_p (c2m_ctx, decl->decl_spec.type->u.arr_type->el_type, 0)) {
+            struct expr *asz = decl->decl_spec.type->u.arr_type->size->attr;
+            if (asz->const_p && asz->c.i_val > 0 && asz->c.i_val <= 4096) {
+              long nb = (long) asz->c.i_val;
+              op_t zaddr = get_new_temp (c2m_ctx, MIR_T_I64);
+              decl->elem_live_base = gen_frame_bytes (c2m_ctx, nb);
+              emit3 (c2m_ctx, MIR_ADD, zaddr.mir_op, frame_alloca_insn->ops[0],
+                     MIR_new_int_op (ctx, decl->elem_live_base));
+              gen_memset (c2m_ctx, 0, zaddr.mir_op.u.reg, (mir_size_t) nb);
+            }
+          }
           gen_drop_flag_init (c2m_ctx, decl);
           /* The drop flag lives in the frame, so the pad may run for a value
              the compiler may move out: __destroy skips it when the slot is 0. */
@@ -12333,6 +12695,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       dict_init_func_count = 0; /* consumed */
     }
+    if (strcmp (name, "main") == 0)
+      main_init_anchor = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
     /* Automatic String scope reclamation: if the body allocates Strings
        (substr/replace), take an allocation checkpoint here and release back to
        it at every exit so per-call temporaries don't accumulate.  Returned
@@ -13883,6 +14247,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           gen_memset (c2m_ctx, 0, saddr.mir_op.u.reg, csize);
         }
         gen_drop_flag_set (c2m_ctx, gen_value_decl (inner), 0);
+        {
+          decl_t ad = array_elem_live_decl (inner);
+          if (ad != NULL)
+            gen_array_elem_set_live_at (c2m_ctx, array_elem_flag_addr (c2m_ctx, ad, src_lv), 0);
+        }
       }
       break;
     }
@@ -14440,6 +14809,7 @@ static void gen_finish (c2m_ctx_t c2m_ctx) {
   if (init_els != NULL) VARR_DESTROY (init_el_t, init_els);
   if (node_stack != NULL) VARR_DESTROY (node_t, node_stack);
   if (defer_stmts != NULL) VARR_DESTROY (node_t, defer_stmts);
+  if (global_ctor_decls != NULL) VARR_DESTROY (decl_t, global_ctor_decls);
   if (value_temp_ops != NULL) VARR_DESTROY (MIR_op_t, value_temp_ops);
   if (value_temp_nodes != NULL) VARR_DESTROY (node_t, value_temp_nodes);
   if (union_alias_done != NULL) VARR_DESTROY (MIR_alias_t, union_alias_done);
@@ -14965,6 +15335,8 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (init_el_t, init_els, alloc, 128);
   VARR_CREATE (node_t, node_stack, alloc, 8);
   VARR_CREATE (node_t, defer_stmts, alloc, 16);
+  VARR_CREATE (decl_t, global_ctor_decls, alloc, 16);
+  main_init_anchor = NULL;
   cleanup_block_items = NULL;
   VARR_CREATE (MIR_op_t, value_temp_ops, alloc, 16);
   VARR_CREATE (node_t, value_temp_nodes, alloc, 8);
@@ -14980,6 +15352,7 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
      functions still follow C11 "declare before use" rules. */
   gen_forward_class_methods (c2m_ctx, r);
   top_gen (c2m_ctx, r, NULL, NULL, NULL);
+  gen_finish_global_ctors (c2m_ctx);
   gen_finish (c2m_ctx);
 }
 

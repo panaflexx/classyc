@@ -1,4 +1,4 @@
-/* String pitfalls. The literal-plus-number line warns; the rest compile quietly. */
+/* String pitfalls. The literal-plus-number line and the String/char * compare warn. */
 #include <stdio.h>
 #include <string.h>
 
@@ -15,7 +15,7 @@ int main() {
            s.Contains("hello"), s.IndexOf("hello"), s.IndexOf("zzz"));
 
     /* 3. == compares text.  s == 0 is a null test, not a comparison with "".
-          A String compared with a char * variable compares addresses. */
+          A String compared with a char * variable compares addresses and warns. */
     String a = (String) "x" + 1, b = (String) "x" + 1;
     char *p = (char *) b;
     printf("== %d, equals %d, null %d, ptr %d\n", a == b, a.Equals(b), a == 0, a == p);

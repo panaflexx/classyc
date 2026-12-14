@@ -38,9 +38,9 @@ The `8def1cc` batch closes several items this review originally raised: naming i
    - Documented and the same rule as C++/C#, but still surprising: with `Base::Size(int n = 1)` and `Big::Size(int n = 100)`, `g->Size()` is 200 through `Big *` and 2 through `Base *` (`sketch/review-probe/virt-defaults.cy`).
    - *Recommendation:* warn when an `override` declares a default different from the one it overrides.
 
-3. **`T?` and C's null conventions** ([02-language.md](02-language.md))
-   - `int? z = 0` is a non-null zero while `int? n = NULL` is null. C programmers treat `0` and `NULL` as interchangeable, so this is easy to get backwards. Testing a `T?` in `if (opt)` is a compile error, which is the right call.
-   - `String?` is `String`. A null pointer means no value (`HasValue`, `Value`, `??`). A real `""` is a value. `==` still treats the null as `""`, and an f-string of it is empty text. `int? x = 0` is still a non-null zero.
+3. **`T?` and C's null conventions** ([02-language.md](02-language.md)) — completed
+   - `int? z = 0` has a value. `int? n = NULL` is null. Testing a `T?` in `if (opt)` is a compile error.
+   - `String?` is `String`. A null pointer means no value (`HasValue`, `Value`, `??`). A real `""` is a value. A null `String` compares equal to `""`, an f-string of it is empty text, and `printf` / `strlen` still see `NULL`. That keeps C11 and the presence flag.
 
 4. **Doc/test drift on the new features**
    - The `8def1cc` commit message says both `.Name = val` and `Name = val` are accepted in object initializers; the compiler accepts only the dotted form, which is what [05-classes.md](05-classes.md) documents.
@@ -90,13 +90,10 @@ ClassyC's intended voice — clean value-first C with C# OOP and Go `defer`/inte
 
 These compile cleanly (or with no warning) and produce surprising behavior or memory errors at runtime:
 
-1. **Null `String` vs `""` equivalence breaks at the C boundary** ([03-strings.md](03-strings.md))
-   - When `String s = 0;` (or `= null`), `s == 0`, `s == ""`, `s.Equals("")`, and `switch (s) { case "": }` are all true — yet `s` is still `NULL` if passed to `printf("%s", s)`, `strlen(s)`, or `strcmp`.
-   - *Fix idea:* Either initialize default `String` to `""` (static empty literal) so null Strings are rare, or separate `null` from `""` in equality/switch. `String?` is this same `String`: `HasValue` is false for the null pointer, and `== ""` is still true.
+1. ~~**Null `String` vs `""` at the C boundary**~~ Completed ([03-strings.md](03-strings.md)). A null `String` compares equal to `""` (`==`, `Equals`, `switch`), and `printf("%s", s)` / `strlen` / `strcmp` still see `NULL`. `String?` is that same `String`: `HasValue` is false for the null pointer. Kept so C11 and the presence flag both stay.
 
-2. **`String` compared with a `char *` is still an address compare** ([03-strings.md](03-strings.md))
-   - `==`, `!=`, and `< <= > >=` on two Strings compare text. `string-cmp.cy`: two heap copies of `"a"` compare equal while their pointers differ, and `a < b` is true when `a`'s pointer is greater than `b`'s. `"Z" < "a"` and `"z" < "é"` hold. A String compared with a `char *` variable or a `char[]` still compares addresses (`hi == buf` is 0 for the same bytes). `"hi" == "hi"` is pointer identity and was 0 for the two literals in that file.
-   - *Fix idea:* compare `String` with `char *` by text, or reject it with a warning.
+2. **`String` compared with a `char *` compares addresses, and warns** ([03-strings.md](03-strings.md))
+   - `==`, `!=`, and `< <= > >=` on two Strings compare text. `string-cmp.cy`: two heap copies of `"a"` compare equal while their pointers differ, and `a < b` is true when `a`'s pointer is greater than `b`'s. `"Z" < "a"` and `"z" < "é"` hold. A String compared with a `char *` variable or a `char[]` still compares addresses (`hi == buf` is 0 for the same bytes) and the compiler warns. `(String) p` compares text. `(char *) s` compares addresses. `"hi" == "hi"` is pointer identity and was 0 for the two literals in that file.
 
 3. **`goto` disables throw-time cleanup for the whole function** ([08-exceptions.md](08-exceptions.md))
    - Adding a C-style `goto` to a function that uses `defer` or stack `List<T>` still skips that cleanup on a throw. The compiler warns once: "goto in this function disables destructor and defer cleanup when a throw unwinds it" (`throw-goto.cy`).
@@ -175,8 +172,8 @@ ClassyC shines wherever you want **native C library access + fast script-like JI
 
 ## 5. Suggested Next-Step Priorities
 
-1. **Quick safety & ergonomics wins:** `String` vs `char *` is still an address compare. *(Done in the working tree after `2238be4`: assignment-argument warning, `classyc-aot.sh` flag forwarding, `(char *)` on a numeric dict leaf throws `TypeException`, `String.IndexOf` returns an `int` or `-1` (`String.Find` is gone), `goto` + unwind warning, `"literal" + int` warning when the result stays `char *`. Earlier: built-in `true`/`false`/`null` in `8def1cc`; `String?` from a variable in `bugs/025`; text ordering of two Strings; numeric `dict` casts in `bugs/038`.)*
+1. **Quick safety & ergonomics wins:** `String` vs `char *` compares addresses and warns. *(Done: assignment-argument warning, `classyc-aot.sh` flag forwarding, `(char *)` on a numeric dict leaf throws `TypeException`, `String.IndexOf` returns an `int` or `-1` (`String.Find` is gone), `goto` + unwind warning, `"literal" + int` warning when the result stays `char *`. Earlier: built-in `true`/`false`/`null` in `8def1cc`; `String?` from a variable in `bugs/025`; text ordering of two Strings; numeric `dict` casts in `bugs/038`.)*
 2. **Stdlib modernization pass:** *(PascalCase naming and `.` standardization in compiler, headers, and `newdocs/` completed 2026-12-12, commit `8def1cc`.)* Next: return `String` from `file.h`, return by-value `List` from `String.Split()` and `Sqlite.Query()`. The root README sentences checked on 2026-12-13 were updated; example comments and `SHORTCOMINGS.md` gotcha 8 are still behind.
-3. **Nullable story:** `String?` is `String` (the pointer is the presence flag; `==` still treats null as `""`). `int? x = 0` remains a non-null zero.
+3. ~~**Nullable story.**~~ Completed. `String?` is `String` (the pointer is the presence flag; a null `String` compares equal to `""`, and `printf` / `strlen` still see `NULL`). `int? x = 0` has a value; `int? x = NULL` is null.
 4. **Value-semantics polish:** infer read-only methods (or add `const` methods) to eliminate unnecessary by-value parameter copies. *(Done in the working tree: `*p = v` / `arr[i] = v` destroy the old value; a by-value polymorphic field with no callable default constructor is a compile error.)*
 5. **Dogfood with one real app:** pick one project from Section 4 (e.g., a SQLite/JSONL TUI explorer or a Raylib hot-reload prototype) to pressure-test ergonomics end to end.

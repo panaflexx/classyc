@@ -127,8 +127,9 @@ UTF-8 is code point order (`"Z" < "a"`, `"z" < "é"`); a null String is
 `""`, and no locale rules apply.
 
 `s == 0`, `s == NULL`, and `s == (String) 0` are still null tests, not
-comparisons with `""`. `char *` compared with `char *`, and a `String`
-compared with a `char *` variable, still compare addresses.
+comparisons with `""`. `char *` compared with `char *` still compares
+addresses. A `String` compared with a `char *` variable compares addresses
+and warns. `(String) p` compares text. `(char *) s` compares addresses.
 
 `List` / `Set` / `Map` compare String elements by content (`Contains`,
 `IndexOf`, keys), same as `==`.
@@ -186,7 +187,8 @@ From [`strings-pitfalls.cy`](snippets/strings-pitfalls.cy).
    `i < 0`. There is no `String.Find`. `List.Find` still returns the element.
 3. **`s == 0` is a null test**, not `s == ""`. A null String and `""` are
    `==` to each other (both empty text) and a null String is `== 0`.
-   Comparing a String with a `char *` variable compares addresses.
+   A `String` compared with a `char *` variable compares addresses and
+   warns. Cast to `String` for text, or to `char *` for the addresses.
 4. **`Upper` / `Lower` map one character to one:** `"ß".Upper()` stays
    `"ß"` (its uppercase is two letters, `"SS"`), and there are no
    language-specific rules (Turkish dotless `ı`).

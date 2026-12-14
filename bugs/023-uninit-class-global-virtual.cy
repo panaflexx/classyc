@@ -7,8 +7,8 @@
  *
  * Expected output: Base Leaf.   Found 2026-12-11.
  * Fixed 2026-12-11 (src/check.c: a global or static class value with no
- * initializer gets a static one that sets its type headers; its constructor
- * still doesn't run -- there are no static constructors).
+ * initializer gets a static one that sets its type headers).  A default
+ * constructor, when the class has one, also runs at the start of main.
  */
 #include <stdio.h>
 #include <string.h>

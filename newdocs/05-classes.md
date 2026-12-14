@@ -127,8 +127,14 @@ That includes a constructor whose parameters all have defaults. If the field's
 class needs that construction and has no such constructor, and the enclosing
 constructor does not assign the field, the compiler errors ("field 'B'
 requires a constructor call"). Other fields start zero-filled. A global or
-`static` `Base g;` gets its type header, so virtual calls work, but its
-constructor doesn't run (there are no static constructors).
+`static` `Base g;` runs that same default constructor when it exists: file-scope
+objects (in the translation unit defining `main`) run at the start of `main`, in
+definition order and after global `dict` initializers, and a function-local
+`static` runs the first time control reaches it. A polymorphic object with no
+such constructor still gets its type header, so virtual calls work. Destructors
+of globals and `static`s do not run at process exit. A local `C arr[N];` does
+not construct its elements; a slot's destructor runs only after a value is
+stored into it (and is skipped again after `move arr[i]`).
 
 `-Wcopy` reports each copy that remains and why:
 

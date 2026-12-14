@@ -1,5 +1,5 @@
 /* EXPECT run
- * Text == / != / ordering, and the compares that stay addresses.
+ * Text == / != / ordering. String compared with char * warns and stays addresses.
  */
 #include <stdio.h>
 

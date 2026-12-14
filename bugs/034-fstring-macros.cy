@@ -8,12 +8,14 @@
  * with a warning and fails at run time ("can not load symbol atomic_load").
  * Workaround: compute the value into a local first.
  *
- * Status: NOFIX / WONTFIX (2026-12-13).  By design, C preprocessing runs
- * before f-string interpolation braces are lexed, so macros inside f"..."
- * literals are not expanded.  Bind macro expressions to a local before
- * interpolating them.  Found 2026-12-12.
+ * Expected output: every line PASS, exit 0.   Found 2026-12-12.
+ * Fixed 2026-12-13 (src/preprocessor.c: fstring_expand_expr_macros runs macro
+ * expansion on each `{expr}` slice in isolation before re-lexing; literal text
+ * outside braces is untouched, and `#define F(x) f"{x}"` still does not
+ * substitute macro parameter `x`).
  */
 #include <stdio.h>
+#include <stdatomic.h>
 
 int passed = 0, failed = 0;
 void check(int ok, const char *what) {
@@ -25,8 +27,11 @@ void check(int ok, const char *what) {
 #define LIMIT 10
 
 int main() {
+    _Atomic int n = 42;
     check(f"{SQ(3)}" == "9", "function-like macro in f-string braces");
     check(f"{LIMIT}" == "10", "object-like macro in f-string braces");
+    check(f"LIMIT={LIMIT:04d}" == "LIMIT=0010", "macro with format spec; literal text untouched");
+    check(f"{atomic_load(&n)}" == "42", "standard atomic_load macro in f-string braces");
 
     printf("\n%d passed, %d failed\n", passed, failed);
     return failed;

@@ -4,20 +4,29 @@ Rechecked on 2026-12-13 (`oop` branch, commit `2238be4`) with the programs
 in [`sketch/issues-check/`](../sketch/issues-check/). The fixes described
 below are in the working tree after that recheck. Bugs with a
 self-checking program are in [`bugs/`](../bugs/); each exits 0 once fixed
-(`sh bugs/run-bugs.sh`: 46 exit 0, and `034` exits 1 because it is
-`WONTFIX`).
+(`sh bugs/run-bugs.sh`: all 47 exit 0).
 
 ## Compiler and runtime bugs
 
-Open in [`bugs/`](../bugs/): none (`034` is marked `WONTFIX` — see below).
+Open in [`bugs/`](../bugs/): none.
 
 Known gaps:
 
-- Globals, file-scope `static`s, and function-local `static`s of class
-  type get a type header, so a virtual call returns the zeroed fields
-  (`Kind()` is 0) instead of crashing. The constructor does not run
-  (`global-ctor.cy`: a counter in the constructor stays 0 until a local
-  is declared). There are no static constructors.
+- A local `T arr[N];` does not run `T()` on each element (elements with user
+  destructors are tracked per slot so `~T()` runs only after a store, and not
+  after `move arr[i]`). `thread_local` class objects are not constructed. A
+  global or `static` class value's destructor does not run at process exit.
+  File-scope constructors run only in the translation unit that defines `main`.
+
+Completed. A global, a file-scope `static`, and a function-local `static`
+of class type run the same default constructor a local `Tick t;` runs,
+when that constructor exists (no parameters, or every parameter has a
+default). File-scope objects run at the start of `main` (after global `dict`
+initializers), in definition order, including one declared after `main`. A
+function-local `static` runs the first time control reaches it, and not again
+(`global-ctor.cy`). A polymorphic object with no such constructor still
+gets only its type header, so a virtual call returns the zeroed fields
+instead of crashing (`bugs/023`).
 
 A by-value field of a polymorphic class that has only parameterized
 constructors is a compile error (`poly-field-onlyarg.cy`: "field 'O'
@@ -41,6 +50,12 @@ and `LastIndexOf` is the same search from the end. `Contains` is
 `IndexOf >= 0` (`string-indexof.cy`). `List.Find` still returns the
 element.
 
+Completed. `String?` is `String`: a null pointer has no value
+(`HasValue`, `??`), and a real `""` does. A null `String` compares equal
+to `""`, and `printf` / `strlen` still see `NULL`, so C11 and that
+presence flag both stay. `int? x = 0` has a value; `int? x = NULL` is
+null ([02](02-language.md)).
+
 ## Gaps that warn, and still behave the same way
 
 - `"literal" + int` is pointer arithmetic. It is an error where the result
@@ -58,19 +73,18 @@ element.
 - A throw runs no cleanup in a function that contains a `goto`. The
   compiler warns once in that function (`throw-goto.cy`: the `goto` path
   still prints `deaths=0 defs=0`).
+- A `String` compared with a `char *` variable compares addresses. The
+  compiler warns (`string-cmp.cy`: `hi == buf` is 0 for the same bytes).
+  `(String) p` compares text. `(char *) s` compares addresses. Two
+  `String`s compare text. `char *` compared with `char *` does not warn.
 
 ## Gaps with no warning
 
-- `int? x = 0` has a value; `int? x = NULL` is null ([02](02-language.md)).
-  `String?` is `String`: a null pointer has no value (`HasValue`, `??`),
-  and it still compares equal to `""`.
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).
 - A read through an alias after `delete` isn't caught statically, or by
   `-fobject-guards` (`alias-delete.cy` prints the freed object's `1`
   under `-fobject-guards`, and a garbage value without it).
-- A String compared with a `char *` variable compares addresses
-  (`string-cmp.cy`). Two Strings compare text.
 
 ## Diagnostics
 
@@ -90,9 +104,11 @@ element.
   conversion letter, no `,` grouping, no C#-style `{x:N2}`.
 - A string literal inside f-string braces is a syntax error:
   `f"{tls ? "https" : "http"}"` doesn't parse. Put it in a local first.
-- `#define` macros are not expanded inside f-string braces (`WONTFIX`,
-  `bugs/034-fstring-macros.cy`): an f-string is a single token during C
-  preprocessing. Compute the macro expression into a local first.
+- `#define` macros in scope expand inside f-string `{...}` braces
+  (`bugs/034-fstring-macros.cy`), including standard macros like `atomic_load`,
+  while literal text outside braces is untouched. Because `#define` still
+  tokenizes `f"..."` as a single literal, macro parameter substitution inside a
+  macro body (`#define F(x) f"{x}"`) is not supported.
 - Named arguments only in `new T(...)`: not in value constructor calls
   (`T(port = 1)`), functions or methods. Those forms are C assignments and
   warn (see above).
