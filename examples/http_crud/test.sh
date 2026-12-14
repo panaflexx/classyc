@@ -10,7 +10,7 @@ PORT="${2:-8080}"
 NWORKERS="${3:-4}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-CLASSYC="$ROOT/build/bin/classyc"
+CLASSYC="$ROOT/bin/classyc"
 LOG="/tmp/http_crud-$MODE-$PORT.log"
 BASE="http://127.0.0.1:$PORT"
 

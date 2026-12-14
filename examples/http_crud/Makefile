@@ -18,8 +18,8 @@
 #   PORT=9090 WORKERS=8 make test-workers
 
 ROOT    := $(abspath ../..)
-CLASSYC := $(ROOT)/build/bin/classyc
-B2OBJ   := $(ROOT)/build/bin/b2obj
+CLASSYC := $(ROOT)/bin/classyc
+B2OBJ   := $(ROOT)/bin/b2obj
 AOT_SH  := $(ROOT)/classyc-aot.sh
 # -ffibers: go / Chan / cy_sched (workers mode).  Always on so one binary
 # covers blocking + fibers + workers without a rebuild.
