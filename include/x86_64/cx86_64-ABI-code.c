@@ -242,9 +242,17 @@ static int target_add_call_res_op (c2m_ctx_t c2m_ctx, struct type *ret_type,
               || ret_type->mode == TM_CLASS) { /* return by reference */
     arg_info->n_iregs++;
     temp = get_new_temp (c2m_ctx, MIR_T_I64);
-    emit3 (c2m_ctx, MIR_ADD, temp.mir_op,
-           MIR_new_reg_op (ctx, MIR_reg (ctx, FP_NAME, curr_func->u.func)),
-           MIR_new_int_op (ctx, call_arg_area_offset));
+    if (ret_type->mode == TM_CLASS) {
+      /* Class returns get a dedicated frame slot (mirrors simple_add_call_res_op):
+         the caller does not reserve call-arg-area for TM_CLASS, so nested
+         by-value class returns (a.Filter(p).Map(f)) would otherwise share one
+         slot and the outer result would clobber the inner temp. */
+      gen_frame_temp (c2m_ctx, temp, type_size (c2m_ctx, ret_type));
+    } else {
+      emit3 (c2m_ctx, MIR_ADD, temp.mir_op,
+             MIR_new_reg_op (ctx, MIR_reg (ctx, FP_NAME, curr_func->u.func)),
+             MIR_new_int_op (ctx, call_arg_area_offset));
+    }
     temp.mir_op
       = MIR_new_mem_op (ctx, MIR_T_RBLK, type_size (c2m_ctx, ret_type), temp.mir_op.u.reg, 0, 1);
     VARR_PUSH (MIR_op_t, call_ops, temp.mir_op);
