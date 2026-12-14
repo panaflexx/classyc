@@ -43,6 +43,8 @@ shows up too.
 | [Known issues](known-issues.md) | every defect and doc mismatch found while writing these pages |
 | [Status](status.md) | test-suite, example and benchmark results for this snapshot |
 | [Language review](CLASSYC_LANGUAGE_REVIEW.md) | design review: strengths, footguns, suggested next steps |
+| [Cyborg design](cyborg-design.md) | planned TOML project manifest (`cyproj`) and `cyborg` build/fetch tool |
+| [Strict memory design](strict-memory-design.md) | planned `-fstrict-memory` three-tier move/copy/borrow checker via `midopt` + `[[unsafe]]` |
 
 ## Thirty-second tour
 
