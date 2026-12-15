@@ -36,6 +36,7 @@ int main (void) {
         counts[t.artist] = counts.GetOr (t.artist, 0) + 1;
 
     dict night = { "mood": "late", "volume": 7 };
+    defer delete night;
     puts (f"mood={(char *) night.mood}  artists={counts.Count ()}  vol={(int) night.volume:02d}");
     return 0;
 }

@@ -84,6 +84,7 @@ int main() {
     /* 6. response builder: status line + JSON body */
     int status = 201;
     dict created = { "id": 4, "name": "Dave", "email": "dave@example.com", "role": "viewer" };
+    defer delete created;
     printf("\nHTTP/1.1 %d Created\n", status);
     printf("Content-Type: application/json\n\n%s\n", created.Json());
 

@@ -193,6 +193,7 @@ int main() {
         "pole_ms": 62000,
         "powers": [1, 2, 3, 4]
     };
+    defer delete cfg_json;
     GridConfig cfg = (GridConfig) cfg_json;
     GridConfig soft = (GridConfig)? { "event_name": "warmup" };
     printf("   config: %s  ace≥%d  pole<%dms  powers[0]=%d  (lenient name=%s thr=%d)\n",
@@ -471,6 +472,7 @@ int main() {
             "tier": nameof<EloTier>()
         }
     };
+    defer delete uplink;
     printf("  payload: %s\n", uplink.Json());
     printf("  feed:    %s\n",
            f"{cfg.event_name} · {grid.Count()} pilots · {aces.Count()} aces · pole {polesitter}");

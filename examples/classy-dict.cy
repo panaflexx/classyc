@@ -170,6 +170,7 @@ int main() {
             "inner": 42
         }
     };
+    defer delete nested;
     check(nested != 0,              "15a nested local dict is non-null");
     check(nested.outer != 0,        "15b nested.outer is non-null");
     check(nested.outer.inner != 0,  "15c nested.outer.inner is non-null");
@@ -193,7 +194,9 @@ int main() {
 
     /* 19. Multiple local dicts in one function */
     dict a = { "id": 1 };
+    defer delete a;
     dict b = { "id": 2 };
+    defer delete b;
     check(a != 0, "19a first of two locals is non-null");
     check(b != 0, "19b second of two locals is non-null");
     check(a.id != 0, "19c a.id readable");
@@ -325,6 +328,7 @@ int main() {
             arr_sum = arr_sum + x;
 
         dict dd = { "a": 1 };
+        defer delete dd;
         int dict_keys = 0;
         for (auto k in dd)
             dict_keys = dict_keys + 1;
@@ -359,6 +363,7 @@ int main() {
             }
         }
     };
+    defer delete deep;
     check(deep != 0,                   "21a deep dict is non-null");
     check(deep.l1 != 0,               "21b deep.l1 is non-null");
     check(deep.l1.l2 != 0,            "21c deep.l1.l2 is non-null");
@@ -370,6 +375,7 @@ int main() {
 
     /* 38. json(string) -> dict  (parse JSON) */
     dict parsed = json("{\"x\":10,\"y\":20,\"label\":\"hi\"}");
+    defer delete parsed;
     check(parsed != 0,            "38a json(string) returns non-null");
     check("x" in parsed,          "38b parsed dict has key x");
     check("y" in parsed,          "38c parsed dict has key y");
@@ -378,6 +384,7 @@ int main() {
 
     /* 39. json(dict) -> string  (serialize) */
     dict ser = { "a": 1, "b": 2 };
+    defer delete ser;
     char *j1 = json(ser);
     check(j1 != 0,                "39a json(dict) returns non-null string");
     check((int)strlen(j1) > 5,    "39b serialized string has content");
@@ -391,15 +398,18 @@ int main() {
 
     /* 41. Round-trip: parse then serialize preserves content */
     dict rt = json("{\"name\":\"bob\",\"age\":42}");
+    defer delete rt;
     char *rt_json = json(rt);
     printf("    round-trip = %s\n", rt_json);
     /* re-parse the serialized string */
     dict rt2 = json(rt_json);
+    defer delete rt2;
     check("name" in rt2,          "41a round-trip preserved key name");
     check("age" in rt2,           "41b round-trip preserved key age");
 
     /* 42. Mutate a parsed dict then re-serialize */
     dict md = json("{\"color\":\"red\"}");
+    defer delete md;
     md.size = 42;
     md.color = "blue";
     printf("    mutated = %s\n", md.Json());
@@ -408,6 +418,7 @@ int main() {
     /* 43. for-in over a parsed dict */
     {
         dict fd = json("{\"p\":1,\"q\":2,\"r\":3}");
+        defer delete fd;
         int count = 0;
         for (auto k in fd)
             count = count + 1;

@@ -169,6 +169,7 @@ main() {
         "max_wing": 3,
         "sectors": [0, 1, 2]
     };
+    defer delete cfg_json;
     OpsConfig cfg = (OpsConfig) cfg_json;
     OpsConfig soft = (OpsConfig) ? { "board_name": "warmup" };
     printf("   config: %s  hot≥%d  wing≤%d  (lenient name=%s thr=%d)\n",
@@ -428,6 +429,7 @@ main() {
         },
 		"doom": [1,3,5,7,13,17,21,27]
     };
+    defer delete uplink;
     printf("  payload: %s\n", uplink.Json());
     printf("  feed:    %s\n",
            f"{cfg.board_name} · {fleet.Count()} ships · {hot.Count()} hot · scout {scout}");

@@ -228,6 +228,7 @@ int main() {
 
     /* Coexistence check: lenient dict bind `(BindCfg)? d` must still parse! */
     dict cfg_d = { "Host": "localhost" };
+    defer delete cfg_d;
     BindCfg bc = (BindCfg)? cfg_d;
     check(bc.Host == "localhost" && bc.Port == 0, "lenient dict bind (T)? d still works");
 

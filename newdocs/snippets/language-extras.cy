@@ -41,6 +41,7 @@ int main() {
 
     /* "key" in dict */
     dict cfg = { "host": "x", "port": 80 };
+    defer delete cfg;
     printf("host in cfg %d, nope in cfg %d\n", "host" in cfg, "nope" in cfg);
     return 0;
 }

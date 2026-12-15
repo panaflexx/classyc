@@ -223,7 +223,26 @@ static const char *release_fn_for_acquire (const char *acquire) {
      transfer_delete handles the actual state transition, and the auto-
      release synthesizer builds an N_DELETE node rather than an N_CALL. */
   if (strcmp (acquire, "new")     == 0) return "delete";
+  /* A dict a brace literal or json (text) made: the binding owns the tree
+     and releases it with `delete d;` (dict_destroy). */
+  if (strcmp (acquire, "{...}")   == 0) return "delete";
+  if (strcmp (acquire, "json")    == 0) return "delete";
   return NULL;
+}
+
+/* How a leak message names the acquire: `new T(...)`, a dict literal,
+   `json(...)`, or the call `fn(...)`. */
+static const char *acquire_desc (const char *acquire, char *buf, size_t n) {
+  if (acquire != NULL && strcmp (acquire, "new") == 0) return "`new T(...)`";
+  if (acquire != NULL && strcmp (acquire, "{...}") == 0) return "a dict literal";
+  snprintf (buf, n, "`%s(...)`", acquire != NULL ? acquire : "?");
+  return buf;
+}
+
+/* TRUE when the expression's checked type is a dict. */
+static int ow_expr_dict_p (node_t e) {
+  struct expr *x = e != NULL ? (struct expr *) e->attr : NULL;
+  return x != NULL && x->type != NULL && x->type->mode == TM_DICT;
 }
 
 /* If `init` is a C-runtime acquire call (e.g. `malloc(n)` or the cast form
@@ -242,9 +261,15 @@ static const char *acquire_fn_name_of_init (node_t init) {
      owns a fresh heap object that must be `delete`d.  We return the
      sentinel "new" so release_fn_for_acquire maps it to "delete". */
   if (init->code == N_NEW) return "new";
+  /* A dict brace literal (the check pass marks only dict bindings with one:
+     is_dict_acquire in check.c). */
+  if (init->code == N_LIST) return "{...}";
   if (init->code != N_CALL) return NULL;
   callee = NL_HEAD (init->u.ops);
   if (callee == NULL || callee->code != N_ID || callee->u.s.s == NULL) return NULL;
+  /* json (x) acquires only when it parses into a dict; json (obj) that
+     serializes to a String owns nothing here. */
+  if (strcmp (callee->u.s.s, "json") == 0 && !ow_expr_dict_p (init)) return NULL;
   return callee->u.s.s;
 }
 
@@ -304,6 +329,9 @@ static int is_non_retaining_consumer (const char *fn) {
   if (strcmp (fn, "perror")     == 0) return 1;
   /* A char * made a String (check inserts it): the bytes are copied. */
   if (strcmp (fn, "__str_from") == 0) return 1;
+  /* json (d) serializes a dict into a new String: it reads the tree and
+     keeps nothing. */
+  if (strcmp (fn, "json")       == 0) return 1;
   /* String inspection / measurement. */
   if (strcmp (fn, "strlen")     == 0) return 1;
   if (strcmp (fn, "strnlen")    == 0) return 1;
@@ -752,6 +780,14 @@ static da_state_t da_meet (da_state_t a, da_state_t b) {
   return DA_MAYBE;   /* INIT ⊓ UNINIT = MAYBE */
 }
 
+/* One key on a path into a dict tree: cfg.tags["a"][2] is "tags", "a", 2. */
+#define OW_DPATH_MAX 8
+typedef struct {
+  int kind;        /* 0: string key  1: integer index  2: not a constant */
+  const char *s;
+  long i;
+} ow_dkey_t;
+
 /* A tracked binding being analysed.  One slot per candidate per function. */
 typedef struct candidate {
   node_t      decl;          /* SPEC_DECL node (identity key) */
@@ -840,7 +876,101 @@ typedef struct candidate {
      state transitions must leave these alone — they only participate in
      the DA lattice and the uninit-use warning. */
   int         da_only_p;
+  /* A `defer delete x;` / `defer free (x);` that is a direct statement of
+     the block declaring x has run: it releases whatever x holds when that
+     block ends, which is the end of x's life.  A value assigned to x after
+     x was released is therefore covered too (see transfer_assign). */
+  int         deferred_release_p;
+  /* Where a value x still held was overwritten after such a defer (the
+     defer frees only the last value): the leak is reported here. */
+  int         overwrite_p;
+  pos_t       overwrite_pos;
+  /* A dict view: `dict t = cfg.tags;` / `dict b = a;` names part (or all)
+     of a tree another tracked dict owns.  view_owner is the owner's
+     N_SPEC_DECL and view_path the keys from the owner's root.  A view is a
+     da_only candidate (it releases nothing); deleting the owner, or storing
+     over a key on its path, makes its state OS_RELEASED, so a later use is
+     the ordinary use-after-free error (worded by inval_kind). */
+  int         view_p;
+  node_t      view_owner;
+  int         view_len;
+  ow_dkey_t   view_path[OW_DPATH_MAX];
+  int         inval_kind;   /* 1: owner deleted  2: subtree replaced */
+  pos_t       inval_pos;
 } candidate_t;
+
+/* If E is a dict path, `root`, `root.k`, `root["k"]`, `root[2]`, ... with
+   every step on a dict, return root's declaration (an N_SPEC_DECL or
+   parameter) and fill KEYS / *LEN with the steps from the root.  Steps past
+   OW_DPATH_MAX are dropped and *TRUNC_P is set.  NULL when E is not one. */
+static node_t ow_dict_path (node_t e, ow_dkey_t *keys, int *len, int *trunc_p) {
+  ow_dkey_t rev[32];
+  int n = 0;
+  *len = 0;
+  *trunc_p = 0;
+  for (;;) {
+    while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+    if (e == NULL) return NULL;
+    if (e->code == N_ID) break;
+    if ((e->code == N_FIELD || e->code == N_DEREF_FIELD || e->code == N_IND)
+        && ow_expr_dict_p (NL_HEAD (e->u.ops))) {
+      node_t k = NL_NEXT (NL_HEAD (e->u.ops));
+      ow_dkey_t key = {2, NULL, 0};
+      struct expr *ke = k != NULL ? (struct expr *) k->attr : NULL;
+      if (e->code != N_IND) {
+        if (k != NULL && k->code == N_ID) key.kind = 0, key.s = k->u.s.s;
+      } else if (k != NULL && k->code == N_STR) {
+        key.kind = 0, key.s = k->u.s.s;
+      } else if (ke != NULL && ke->const_p && ke->type != NULL && integer_type_p (ke->type)) {
+        key.kind = 1, key.i = (long) ke->c.i_val;
+      }
+      if (n == (int) (sizeof (rev) / sizeof (rev[0]))) return NULL;
+      rev[n++] = key;
+      e = NL_HEAD (e->u.ops);
+      continue;
+    }
+    return NULL;
+  }
+  for (int i = 0; i < n; i++) {
+    if (*len == OW_DPATH_MAX) { *trunc_p = 1; break; }
+    keys[(*len)++] = rev[n - 1 - i];
+  }
+  return id_resolves_to_decl (e);
+}
+
+/* Two path keys that certainly name the same slot (both constant). */
+static int ow_dkey_same_p (const ow_dkey_t *a, const ow_dkey_t *b) {
+  if (a->kind != b->kind || a->kind == 2) return 0;
+  return a->kind == 0 ? strcmp (a->s, b->s) == 0 : a->i == b->i;
+}
+
+/* TRUE for a candidate that owns a dict tree (a brace literal, json (text)
+   or new dict): views of it are tracked. */
+static int ow_dict_owner_p (const candidate_t *c) {
+  node_t d = c->decl;
+  decl_t dd = d != NULL ? (decl_t) d->attr : NULL;
+  return !c->view_p && !c->da_only_p && c->release_fn != NULL
+         && strcmp (c->release_fn, "delete") == 0 && dd != NULL
+         && dd->decl_spec.type != NULL && dd->decl_spec.type->mode == TM_DICT;
+}
+
+/* Resolve a dict path's root to the owning tree: ROOT is an owner (path
+   unchanged) or a view (its path goes in front).  Returns the owner's decl,
+   or NULL when the root is untracked or the path doesn't fit. */
+static node_t ow_dict_resolve (candidate_t *a, size_t n, node_t root,
+                               ow_dkey_t *keys, int *len, int *trunc_p) {
+  for (size_t i = 0; i < n; i++) {
+    if (a[i].decl != root) continue;
+    if (ow_dict_owner_p (&a[i])) return root;
+    if (!a[i].view_p || a[i].view_owner == NULL) return NULL;
+    if (a[i].view_len + *len > OW_DPATH_MAX) { *trunc_p = 1; return NULL; }
+    memmove (keys + a[i].view_len, keys, (size_t) *len * sizeof (*keys));
+    memcpy (keys, a[i].view_path, (size_t) a[i].view_len * sizeof (*keys));
+    *len += a[i].view_len;
+    return a[i].view_owner;
+  }
+  return NULL;
+}
 
 DEF_VARR (candidate_t);
 
@@ -1083,6 +1213,38 @@ static void collect_candidates (c2m_ctx_t c2m_ctx, node_t n, VARR (candidate_t) 
         collected = 1;
       }
     }
+    /* Dict view: a dict local initialized from a path into a tracked tree
+       (`dict t = cfg.tags;`, `dict b = a;`, `dict r = t.rows[0];`). */
+    if (!collected && d != NULL && !d->unowned_p
+        && d->scope != NULL && d->scope != top_scope
+        && d->decl_spec.type != NULL && d->decl_spec.type->mode == TM_DICT
+        && !d->decl_spec.static_p && !d->decl_spec.thread_local_p) {
+      ow_dkey_t keys[OW_DPATH_MAX];
+      int len, trunc_p;
+      const char *name = ownership_spec_decl_name (n);
+      node_t root = ow_dict_path (SPEC_DECL_INIT (n), keys, &len, &trunc_p);
+      node_t owner = root == NULL ? NULL
+                     : ow_dict_resolve (VARR_ADDR (candidate_t, out), VARR_LENGTH (candidate_t, out),
+                                        root, keys, &len, &trunc_p);
+      if (owner != NULL && name != NULL) {
+        candidate_t c;
+        memset (&c, 0, sizeof (c));
+        c.decl        = n;
+        c.name        = name;
+        c.acquire_fn  = "<view>";
+        c.release_fn  = NULL;
+        c.acquire_pos = POS (n);
+        c.state       = OS_UNOWNED;
+        c.da_state    = DA_INIT;
+        c.da_only_p   = 1;
+        c.view_p      = 1;
+        c.view_owner  = owner;
+        c.view_len    = len;
+        memcpy (c.view_path, keys, (size_t) len * sizeof (keys[0]));
+        VARR_PUSH (candidate_t, out, c);
+        collected = 1;
+      }
+    }
     /* Definite-assignment path: track local pointer bindings that are not
        already ownership candidates.  This is how `int *p;` without an
        initializer is recognised so a later `*p` can warn (and gen can
@@ -1159,7 +1321,11 @@ static void collect_param_candidates (c2m_ctx_t c2m_ctx, node_t func_def,
     if (p->code != N_SPEC_DECL) continue;
     decl_t pd = (decl_t) p->attr;
     if (pd == NULL) continue;
-    if (pd->decl_spec.type == NULL || pd->decl_spec.type->mode != TM_PTR) continue;
+    /* A dict parameter is a pointer to a tree: a callee that deletes it
+       releases the caller's dict, the same as a pointer parameter. */
+    if (pd->decl_spec.type == NULL
+        || (pd->decl_spec.type->mode != TM_PTR && pd->decl_spec.type->mode != TM_DICT))
+      continue;
     /* Skip the implicit `this` receiver of class methods. */
     node_t declr = SPEC_DECL_DECL (p);
     if (declr == NULL || declr->code != N_DECL) continue;
@@ -1172,8 +1338,10 @@ static void collect_param_candidates (c2m_ctx_t c2m_ctx, node_t func_def,
     c.decl         = p;
     c.name         = id->u.s.s != NULL ? id->u.s.s : "<param>";
     c.acquire_fn   = "<param>";
-    c.release_fn   = "free";   /* assume free for diag strings; actual release
-                                  is inferred from how the body treats it */
+    c.release_fn   = pd->decl_spec.type->mode == TM_DICT
+                     ? "delete"  /* a dict is released by `delete` */
+                     : "free";   /* assume free for diag strings; actual release
+                                    is inferred from how the body treats it */
     c.acquire_pos  = POS (p);
     c.state        = OS_OWNED; /* assume caller passed ownership */
     c.param_p      = 1;
@@ -1219,23 +1387,28 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
     /* `delete` is a statement keyword (`delete p;`), not a function call,
        so don't render it with the function-call parens that suit `free(p)`. */
     int delete_p = (c->release_fn != NULL && strcmp (c->release_fn, "delete") == 0);
-    /* `new T(...)` is the literal-acquire form; for IP-discovered wrappers
-       (acquire_fn is the wrapper's name like "spawn"), use the call-style
-       rendering instead so the message reads correctly. */
-    int literal_new_p = (c->acquire_fn != NULL && strcmp (c->acquire_fn, "new") == 0);
-    if (c->state == OS_OWNED) {
+    /* Name the acquire as the user wrote it: `new T(...)`, a dict literal,
+       `json(...)`, or an IP-discovered wrapper's call (`spawn(...)`). */
+    char acq_buf[128];
+    const char *acq_desc = acquire_desc (c->acquire_fn, acq_buf, sizeof (acq_buf));
+    if (c->state == OS_OWNED && c->overwrite_p) {
+      char rel[160];
+      if (delete_p) snprintf (rel, sizeof (rel), "delete %s;", c->name);
+      else snprintf (rel, sizeof (rel), "%s(%s);", c->release_fn, c->name);
+      warning (ctx->c2m_ctx, c->overwrite_pos,
+               "leak: this assignment replaces the value `%s` still holds, and "
+               "the deferred release frees only the last one\n"
+               "  hint: add `%s` before the assignment, or use another variable",
+               c->name, rel);
+      diag_mark_warned (ctx, c);
+    } else if (c->state == OS_OWNED) {
       if (delete_p)
         warning (ctx->c2m_ctx, c->acquire_pos,
-                 literal_new_p
-                   ? "leak: `%s` allocated by `%s T(...)` is still owned at %s "
-                     "but never `delete`d, returned, or stored elsewhere\n"
-                     "  hint: add `defer delete %s;` right after this declaration, "
-                     "or mark the binding `unowned` to silence this check"
-                   : "leak: `%s` allocated by `%s(...)` is still owned at %s "
-                     "but never `delete`d, returned, or stored elsewhere\n"
-                     "  hint: add `defer delete %s;` right after this declaration, "
-                     "or mark the binding `unowned` to silence this check",
-                 c->name, c->acquire_fn, exit_kind, c->name);
+                 "leak: `%s` allocated by %s is still owned at %s "
+                 "but never `delete`d, returned, or stored elsewhere\n"
+                 "  hint: add `defer delete %s;` right after this declaration, "
+                 "or mark the binding `unowned` to silence this check",
+                 c->name, acq_desc, exit_kind, c->name);
       else
         warning (ctx->c2m_ctx, c->acquire_pos,
                  "leak: `%s` allocated by `%s()` is still owned at %s but "
@@ -1248,18 +1421,12 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
     } else if (c->state == OS_MAYBE_OWNED) {
       if (delete_p)
         warning (ctx->c2m_ctx, c->acquire_pos,
-                 literal_new_p
-                   ? "potential leak: `%s` allocated by `%s T(...)` may be owned on "
-                     "some path reaching %s (some branches `delete` or escape it, "
-                     "others do not)\n"
-                     "  hint: add `delete %s;` on the branch that misses it, or mark "
-                     "the binding `unowned`"
-                   : "potential leak: `%s` allocated by `%s(...)` may be owned on "
-                     "some path reaching %s (some branches `delete` or escape it, "
-                     "others do not)\n"
-                     "  hint: add `delete %s;` on the branch that misses it, or mark "
-                     "the binding `unowned`",
-                 c->name, c->acquire_fn, exit_kind, c->name);
+                 "potential leak: `%s` allocated by %s may be owned on "
+                 "some path reaching %s (some branches `delete` or escape it, "
+                 "others do not)\n"
+                 "  hint: add `delete %s;` on the branch that misses it, or mark "
+                 "the binding `unowned`",
+                 c->name, acq_desc, exit_kind, c->name);
       else
         warning (ctx->c2m_ctx, c->acquire_pos,
                  "potential leak: `%s` allocated by `%s()` may be owned on "
@@ -1761,6 +1928,75 @@ static node_t peel_casts (node_t n) {
  *    already Owned, it's been overwritten without an intervening release
  *    — widen to MaybeOwned so a later release in either direction is
  *    flagged. */
+/* The tree OWNER owns lost the subtree at KEYS (all of it when LEN is 0):
+   every view whose path starts with KEYS now dangles on this path. */
+static void ow_invalidate_views (flowctx_t *ctx, node_t owner, const ow_dkey_t *keys, int len,
+                                 int kind, pos_t pos) {
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands);
+  for (size_t i = 0; i < n; i++) {
+    int k;
+    if (!a[i].view_p || a[i].view_owner != owner || a[i].view_len < len) continue;
+    for (k = 0; k < len; k++)
+      if (!ow_dkey_same_p (&a[i].view_path[k], &keys[k])) break;
+    if (k < len) continue;
+    a[i].state = OS_RELEASED;
+    a[i].inval_kind = kind;
+    a[i].inval_pos = pos;
+  }
+}
+
+/* A store into a dict path (`cfg.tags = x;`, `cfg["a"][1] = y;`) replaces
+   the value at that key, freeing what was there: views below it dangle.  A
+   key that isn't a constant could be any key, so nothing is assumed. */
+static void ow_dict_store (flowctx_t *ctx, node_t lhs) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
+  ow_dkey_t keys[OW_DPATH_MAX];
+  int len, trunc_p;
+  node_t root = ow_dict_path (lhs, keys, &len, &trunc_p), owner;
+  if (root == NULL || len == 0 || trunc_p) return;
+  owner = ow_dict_resolve (VARR_ADDR (candidate_t, ctx->cands),
+                           VARR_LENGTH (candidate_t, ctx->cands), root, keys, &len, &trunc_p);
+  if (owner == NULL || trunc_p) return;
+  for (int k = 0; k < len; k++)
+    if (keys[k].kind == 2) return;
+  ow_invalidate_views (ctx, owner, keys, len, 2, POS (lhs));
+}
+
+/* `t = <expr>;` for a view t: it now names whatever the new value is, a
+   path into a tracked tree (tracked again from here) or anything else
+   (no longer followed). */
+static void ow_view_rebind (flowctx_t *ctx, candidate_t *c, node_t rhs) {
+  ow_dkey_t keys[OW_DPATH_MAX];
+  int len, trunc_p;
+  node_t root = ow_dict_path (rhs, keys, &len, &trunc_p), owner = NULL;
+  if (root != NULL)
+    owner = ow_dict_resolve (VARR_ADDR (candidate_t, ctx->cands),
+                             VARR_LENGTH (candidate_t, ctx->cands), root, keys, &len, &trunc_p);
+  c->state = OS_DETACHED; /* live (see the N_SPEC_DECL case) */
+  c->view_owner = owner;
+  c->view_len = owner != NULL ? len : 0;
+  if (owner != NULL) memcpy (c->view_path, keys, (size_t) len * sizeof (keys[0]));
+}
+
+/* Use of C, released on this path.  A view says what released it. */
+static void ow_report_uaf (flowctx_t *ctx, pos_t pos, candidate_t *c) {
+  if (c->view_p && c->view_owner != NULL && c->inval_kind != 0) {
+    const char *owner = ownership_spec_decl_name (c->view_owner);
+    if (c->inval_kind == 1)
+      error (ctx->c2m_ctx, pos,
+             "use-after-free: `%s` is a view into the tree `%s` owns, and `%s` "
+             "was deleted at line %d", c->name, owner, owner, c->inval_pos.lno);
+    else
+      error (ctx->c2m_ctx, pos,
+             "use-after-free: `%s` points into `%s`, and the store at line %d "
+             "replaced (and freed) the value it points to", c->name, owner,
+             c->inval_pos.lno);
+    return;
+  }
+  error (ctx->c2m_ctx, pos, "use-after-free: `%s` was released earlier on this path", c->name);
+}
+
 static void transfer_assign (flowctx_t *ctx, node_t assign) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
   (void) c2m_ctx;
@@ -1776,6 +2012,15 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
   if (rhs_peeled != NULL && rhs_peeled->code == N_ID)
     rhs_idx = cand_lookup (ctx, id_resolves_to_decl (rhs_peeled));
 
+  /* Dict views: a store into a tracked tree may free what views point at;
+     assigning to a view re-points it. */
+  ow_dict_store (ctx, lhs);
+  if (lhs_idx >= 0 && a[lhs_idx].view_p) {
+    ow_view_rebind (ctx, &a[lhs_idx], rhs);
+    a[lhs_idx].da_state = DA_INIT;
+    return;
+  }
+
   /* --- Case A: LHS is tracked, RHS is a recognised acquire call ---
      Re-acquisition: lhs becomes Owned.  Whatever it was before is
      overwritten; if it was still Owned that's a real leak the user
@@ -1783,6 +2028,20 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
   if (lhs_idx >= 0) {
     const char *acq = acquire_fn_name_of_init (rhs);
     if (acq != NULL && release_fn_for_acquire (acq) != NULL) {
+      /* `defer delete x;` in x's own block will release this value at the
+         end of x's life; when the old value was already released, nothing
+         is lost.  (Overwriting a value still held is a leak: fall through
+         to OWNED so the exit check reports it.) */
+      if (a[lhs_idx].deferred_release_p
+          && (a[lhs_idx].state == OS_RELEASED || a[lhs_idx].state == OS_UNOWNED)) {
+        a[lhs_idx].state = OS_DETACHED;
+        a[lhs_idx].da_state = DA_INIT;
+        return;
+      }
+      if (a[lhs_idx].deferred_release_p && !a[lhs_idx].overwrite_p) {
+        a[lhs_idx].overwrite_p = 1;
+        a[lhs_idx].overwrite_pos = POS (assign);
+      }
       a[lhs_idx].state = OS_OWNED;
       a[lhs_idx].da_state = DA_INIT; /* writing a freshly acquired value */
       return;
@@ -1987,9 +2246,7 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
       } else {
         /* Non-release call carrying the candidate by N_ID. */
         if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
-          error (ctx->c2m_ctx, POS (arg),
-                 "use-after-free: `%s` was released earlier on this path",
-                 c->name);
+          ow_report_uaf (ctx, POS (arg), c);
           diag_mark_warned (ctx, c);
         } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
           error (ctx->c2m_ctx, POS (arg),
@@ -2139,6 +2396,20 @@ static const char *readonly_view_owner (flowctx_t *ctx, node_t expr) {
   }
 }
 
+/* TRUE when DEFER_STMT is a direct statement of the block that declares
+   DECL_NODE (an N_SPEC_DECL): the deferred release then runs at the end of
+   the variable's life, after every later assignment to it. */
+static int defer_in_decl_block_p (node_t decl_node, node_t defer_stmt) {
+  decl_t d = decl_node != NULL ? (decl_t) decl_node->attr : NULL;
+  node_t block = d != NULL ? d->scope : NULL, list;
+  if (block == NULL || block->code != N_BLOCK) return 0;
+  list = NL_EL (block->u.ops, 1);
+  if (list == NULL) return 0;
+  for (node_t c = NL_HEAD (list->u.ops); c != NULL; c = NL_NEXT (c))
+    if (c == defer_stmt) return 1;
+  return 0;
+}
+
 static void transfer_delete (flowctx_t *ctx, node_t del) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() macro hygiene */
   (void) c2m_ctx;
@@ -2169,6 +2440,22 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
        into the expression for nested UAF checks but don't release anything. */
     return;
   }
+  for (size_t i = 0; i < n; i++)
+    if (a[i].decl == target_decl && a[i].view_p && a[i].view_owner != NULL) {
+      if (diag_active_p (ctx) && !a[i].warned_p) {
+        error (ctx->c2m_ctx, POS (del),
+               "`delete` of a dict view: `%s` names %s the tree `%s` owns, which "
+               "deleting `%s` releases",
+               a[i].name, a[i].view_len == 0 ? "all of" : "part of",
+               ownership_spec_decl_name (a[i].view_owner),
+               ownership_spec_decl_name (a[i].view_owner));
+        diag_mark_warned (ctx, &a[i]);
+      }
+      return;
+    }
+  for (size_t i = 0; i < n; i++)
+    if (a[i].decl == target_decl && ow_dict_owner_p (&a[i]))
+      ow_invalidate_views (ctx, target_decl, NULL, 0, 1, POS (del));
   for (size_t i = 0; i < n; i++)
     if (a[i].decl == target_decl) {
       if (a[i].state == OS_RELEASED && !a[i].warned_p && diag_active_p (ctx)) {
@@ -2265,8 +2552,7 @@ static void transfer_move (flowctx_t *ctx, node_t mov) {
              "out on this path and cannot be moved again", c->name);
       diag_mark_warned (ctx, c);
     } else if (c->state == OS_RELEASED) {
-      error (ctx->c2m_ctx, POS (mov),
-             "use-after-free: `%s` was released earlier on this path", c->name);
+      ow_report_uaf (ctx, POS (mov), c);
       diag_mark_warned (ctx, c);
     }
   }
@@ -2413,6 +2699,11 @@ static void analyze (flowctx_t *ctx, node_t n) {
            real write — the `has_init` gate keeps uninit from looking live. */
         if (has_init || c->managed_p)
           c->state = OS_OWNED;
+      } else if (c->view_p && has_init) {
+        /* A live dict view.  DETACHED, not UNOWNED: at a join, UNOWNED
+           means "not bound yet" and would let one path's RELEASED win;
+           DETACHED meets RELEASED as DETACHED (maybe dangling: no report). */
+        c->state = OS_DETACHED;
       } else if (has_init && (c->state == OS_RELEASED || c->state == OS_MOVED)) {
         /* Reached again (a loop's next iteration): the declaration binds a
            fresh value, so last iteration's delete / move no longer applies. */
@@ -2509,8 +2800,18 @@ static void analyze (flowctx_t *ctx, node_t n) {
     const char *release_kind_str = "deferred release";
     if (body->code == N_DELETE) {
       node_t expr = NL_EL (body->u.ops, 1);
+      int vi;
       target_decl = id_resolves_to_decl (expr);
       release_kind_str = "deferred delete";
+      vi = target_decl != NULL ? cand_lookup (ctx, target_decl) : -1;
+      if (vi >= 0) {
+        candidate_t *v = &VARR_ADDR (candidate_t, ctx->cands)[vi];
+        if (v->view_p && v->view_owner != NULL) {
+          /* `defer delete view;` frees part of another tree: same error. */
+          transfer_delete (ctx, body);
+          return;
+        }
+      }
     } else if (body->code == N_CALL) {
       node_t callee_n = NL_HEAD (body->u.ops);
       node_t args = callee_n != NULL ? NL_NEXT (callee_n) : NULL;
@@ -2538,6 +2839,9 @@ static void analyze (flowctx_t *ctx, node_t n) {
     if (target_decl != NULL) {
       candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
       size_t cn = VARR_LENGTH (candidate_t, ctx->cands);
+      for (size_t i = 0; i < cn; i++)
+        if (a[i].decl == target_decl && defer_in_decl_block_p (target_decl, n))
+          a[i].deferred_release_p = 1;
       for (size_t i = 0; i < cn; i++)
         if (a[i].decl == target_decl
             && (a[i].state == OS_OWNED || a[i].state == OS_MAYBE_OWNED)) {
@@ -2715,9 +3019,7 @@ static void analyze (flowctx_t *ctx, node_t n) {
       if (ctx->null_test_p) {
         /* a null test of a deleted / moved-from variable: it is null */
       } else if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
-        error (ctx->c2m_ctx, POS (n),
-               "use-after-free: `%s` was released earlier on this path",
-               c->name);
+        ow_report_uaf (ctx, POS (n), c);
         diag_mark_warned (ctx, c);
       } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
         /* Consumed-move: the moved-from binding is dead, so reading it is an

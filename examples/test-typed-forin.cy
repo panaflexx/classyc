@@ -22,6 +22,7 @@ int main() {
 
     /* ── dict string array: `for (String s in ...)` ─────────────────────── */
     dict d = json("{\"tags\":[\"fever\",\"cough\",\"fatigue\"]}");
+    defer delete d;
     int hits = 0, total_len = 0;
     for (String s in d.tags) {
         if (strcmp((char*)s, "cough") == 0) hits++;
@@ -32,6 +33,7 @@ int main() {
 
     /* ── dict int array: `for (int n in ...)` ───────────────────────────── */
     dict nums = json("{\"xs\":[10,20,30]}");
+    defer delete nums;
     int sum = 0;
     for (int n in nums.xs) sum += n;
     check(sum == 60,            "int n in dict array: elements unwrap to int");
@@ -44,6 +46,7 @@ int main() {
 
     /* ── object two-var typed key: `for (String k, auto v in obj)` ──────── */
     dict obj = json("{\"a\":1,\"b\":2}");
+    defer delete obj;
     int keymask = 0;
     for (String k, auto v in obj) {
         if (strcmp((char*)k, "a") == 0) keymask |= 1;

@@ -61,6 +61,7 @@ A dynamic JSON value:
 
 ```c
 dict cfg = { "host": "localhost", "port": 8080, "tags": ["a", "b"] };
+defer delete cfg;            // see Lifetime below
 cfg["debug"] = 1;
 cfg.host                     // a dict; cast leaves to read them
 (char *) cfg.host            // "localhost"
@@ -73,6 +74,30 @@ json(cfg)                    // {"host":"localhost","port":8080,"tags":["a","b"]
 dict d = json(text);         // parse
 for (auto k in d) ...        // keys
 ```
+
+`json(text)` gives a null dict (`d == 0`) when the text isn't valid JSON or
+nests arrays/objects more than 512 deep. The reason isn't reported.
+
+### Lifetime
+
+A dict is freed by hand. The one that a brace literal, `json(text)` or
+`new dict(N)` made is yours: `defer delete d;`. The ownership analyzer
+warns when such a local is never deleted, returned or stored, and a use
+after `delete d` is an error ([12](12-memory.md)).
+
+```c
+dict cfg = { "host": "localhost" };
+defer delete cfg;
+dict tags = cfg.tags;        // a view into cfg: never delete it
+dict same = cfg;             // the same tree, not a copy
+cfg["backup"] = other;       // stores a copy of other
+```
+
+A view (`cfg.tags`) dangles once `cfg` is deleted or `cfg["tags"]` is
+overwritten. The analyzer reports a use after either as use-after-free,
+and `delete tags;` as an error (`cfg` releases it). It can't follow a
+replacement on only some paths, a non-constant key (`cfg[k] = x`), or a
+view of a dict parameter or field.
 
 Pitfalls (`SHORTCOMINGS.md` gotchas 3, 4, 6):
 

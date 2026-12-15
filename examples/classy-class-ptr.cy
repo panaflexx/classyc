@@ -28,7 +28,9 @@ class Foo {
 int main() {
     printf("=== classy-class-ptr ===\n");
     Bar *b = new Bar(42);
+    defer delete b;              /* Foo only points at b; main owns it */
     Foo *f = new Foo(b);
+    defer delete f;
     f.show();
 	printf("Success: class pointer passed and used.\n");
 	//by_value_test();

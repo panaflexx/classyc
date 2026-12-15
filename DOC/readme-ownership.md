@@ -7,7 +7,7 @@ heap resource is released exactly once.
 
 The guiding rule: **you opt into as much automation as you want.** Plain C11 and
 raw pointers always work as an escape hatch; on top of that sit arena-managed
-`String`/`dict`, owning collections, and finally a single-owner `owned` / `move`
+`String`, explicitly freed `dict`, owning collections, and finally a single-owner `owned` / `move`
 / `readonly` layer that behaves like C#/Java references — but checked at compile
 time, freed deterministically, and with zero GC.
 
@@ -20,7 +20,7 @@ time, freed deterministically, and with zero GC.
 | **C11** | `malloc`/`free`, raw pointers | you call `free` | always available |
 | **String arena** | heap `String`s (`+`, `substr`, helper results) | automatically at scope/loop exit | on by default for `String` |
 | **Value-semantic String fields** | a `String` stored in a **class field** | with the object (destructor) | automatic for class fields |
-| **dict arena** | `dict` objects | `delete d` (one shot) | explicit |
+| **dict** | `dict` trees | `delete d` (whole tree) | explicit |
 | **Collections** | `List`/`Map`/`Set` + their elements | `delete` (+ `.owns()` for pointer elements) | explicit |
 | **Objects** | `new T(...)` instances | `delete`, destructor cascade | explicit, or `owned` |
 | **Managed ownership** | single-owner heap objects | auto at scope exit (no `defer delete`) | `owned` keyword |
@@ -140,25 +140,58 @@ literal used as a String is emitted with a static one, and a `char *` or
 
 ---
 
-## 3. dict — arena-backed JSON-like maps
+## 3. dict — JSON-like trees, freed explicitly
 
-A `dict` is a heterogeneous, string-keyed object backed by its own arena.
-`dict` lifetime is **explicit**:
+A `dict` is a heterogeneous, string-keyed tree. A `dict` variable holds a
+pointer to its root. Its lifetime is **explicit**: whoever makes a tree
+deletes it.
 
 ```c
 dict cfg = { "host": "localhost", "port": 8080 };   // brace literal
-defer delete cfg;                                    // frees the whole arena
+defer delete cfg;                                    // frees the whole tree
 
-auto big = new dict(256 * 1024);    // pre-sized arena
+dict p = json(text);                 // a parse makes a tree too
+defer delete p;
+
+auto big = new dict(256 * 1024);     // root node in a pre-sized block
 defer delete big;
 ```
 
-`delete d` frees the dict and everything inside it in one shot. (Forgetting it
-leaks the dict — the analyzer and valgrind will tell you.)
+`delete d` frees the dict and everything inside it, node by node. Only the
+`new dict(N)` root sits in a pre-allocated block; keys, values and nested
+nodes are separate allocations in every form.
+
+The analyzer tracks a local that a brace literal, `json(text)` or
+`new dict(N)` initializes, the same way it tracks `new`:
+
+- a **leak** warning when it is never deleted, returned or stored
+  (`-fauto-release` inserts the `delete`);
+- a **use-after-free** error for a use after `delete d` on the same path.
+
+`json(d)` (serialize) only reads the tree. A function that deletes its
+`dict` parameter releases the caller's dict, so a use afterwards is an
+error too. Passing the dict to a function the analyzer can't see, storing
+it in a field, or returning it hands it on, and ends the tracking.
+
+**Views.** `dict t = cfg.tags;` is a view of a subtree `cfg` owns, and
+`dict b = a;` is a second name for the same tree. Neither is a copy. The
+analyzer follows a view of a tracked dict (or of another view) and reports:
+
+- `delete t;` or `defer delete t;` — an error: `cfg` releases that tree;
+- a use of `t` after `delete cfg;` — use-after-free;
+- a use of `t` after a store replaced the value it points into
+  (`cfg.tags = 5;`, `cfg["tags"] = x;`, or `db.opts = 0;` through another
+  view) — use-after-free. A store to another key leaves it alone.
+
+It stays quiet when the store happened on only some paths, when the key
+isn't a constant (`cfg[k] = x`), and for views of a dict it doesn't track
+(a parameter, a field, a function's result).
+
+`d["k"] = other;` stores a **copy** of `other`, which you still delete.
 
 > Note: a `String` read out of a dict (`String n = d["name"];`, a typed bind)
 > is a copy, so it outlives the dict. A `char *` read keeps pointing into the
-> dict's arena.
+> dict's nodes.
 
 ---
 
@@ -359,7 +392,7 @@ expressions.
   dead; use the new owner.
 - **Read without taking ownership?** `auto v = readonly x;`.
 - **Collection of pointers you own?** `new List<T*>().owns();`.
-- **A `dict`?** `delete d;` (or `defer delete d;`).
+- **A `dict`?** `defer delete d;` after a brace literal, `json(text)` or `new dict(N)`; never delete a view (`cfg.tags`).
 - **Going fully manual?** `unowned` + raw `malloc`/`free`.
 
 Run `-fownership-report` to see exactly what the analyzer proved, and build

@@ -81,6 +81,7 @@ int main() {
 
     /* 3. dict.Length() / Count() / Type() / Json() */
     dict cfg = { "type": "web", "length": 42, "items": [10, 20, 30] };
+    defer delete cfg;
     check(cfg.Length() == 3 && cfg.Count() == 3, "dict.Length() / Count()");
     check(cfg.items.Length() == 3, "dict array Length()");
     check(cfg.Type() == DICT_OBJECT && cfg.items.Type() == DICT_ARRAY, "dict.Type()");
@@ -88,6 +89,7 @@ int main() {
           "bare dict key 'type' unaffected by .Type()");
     check((int)cfg.length == 42, "bare dict key 'length' unaffected by .Length()");
     dict tiny = { "a": 1 };
+    defer delete tiny;
     check(tiny.Json() == "{\"a\":1}", "dict.Json()");
 
     /* 4. List / Map / Set Owns() / OwnsValues() / OwnsKeys() */

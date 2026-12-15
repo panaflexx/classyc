@@ -72,6 +72,7 @@ int main() {
     printf("\n-- 3. String set --\n");
 
     auto names = new Set<String>{"alice", "bob", "alice"};
+    defer delete names;
 
     check(names->Count() == 2,              "3a  String set Count");
     check(names->Contains("bob") == 1,      "3b  Contains String");
@@ -101,6 +102,7 @@ int main() {
     check(b->IsSubsetOf(&inter) == 0,       "4h  IsSubsetOf false");
 
     auto a2 = new Set<int>{1, 2, 3, 4};
+    defer delete a2;
     check(a->Equals(a2) == 1,               "4i  Equals true");
     check(a->Equals(b) == 0,                "4j  Equals false");
 
@@ -118,6 +120,7 @@ int main() {
     printf("\n-- 6. Capacity ctor & growth --\n");
 
     auto big = new Set<int>(128);
+    defer delete big;
     check(big->Capacity() >= 4,             "6a  capacity ctor");
 
     for (int i = 0; i < 100; i++) big->Add(i);

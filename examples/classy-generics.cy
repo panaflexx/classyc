@@ -508,6 +508,7 @@ int main() {
     List<int>* src = new List<int>{ 10, 20, 30, 40, 50, 60 };
 
     auto sl1 = src->Slice(1, 3);     /* [20, 30, 40] */
+    defer delete sl1;
     check(sl1.Count() == 3,   "10a  Slice(1,3): Count==3");
     check(sl1.Get(0)  == 20,  "10b  Slice: Get(0)==20");
     check(sl1.Get(2)  == 40,  "10c  Slice: Get(2)==40");
@@ -516,16 +517,19 @@ int main() {
     check(sl1.Get(0)  == 20,  "10d  Slice is a copy (independent of source)");
 
     auto sl2 = src->Slice(0, 1);    /* single element */
+    defer delete sl2;
     check(sl2.Count() == 1,   "10e  Slice single element");
 
     auto sl3 = src->Slice(100, 3);  /* OOB start → empty */
+    defer delete sl3;
     check(sl3.Count() == 0,   "10f  Slice OOB start → empty");
 
     delete src; /* ── 11. Copy ────────────────────────────────────────────────────────── */
     printf("\n-- 11. Copy --\n");
 
     List<int>* orig = new List<int>{ 7, 8, 9 };
-    auto cpy = orig->Copy();   /* by-value List shell */
+    auto cpy = orig->Copy();   /* a new heap List */
+    defer delete cpy;
     check(cpy.Count()   == 3,  "11a  Copy: Count==3");
     check(cpy.Get(0)    == 7,  "11b  Copy: Get(0)==7");
     check(orig->Count() == cpy.Count() && orig->Get(0) == cpy.Get(0)
@@ -572,20 +576,24 @@ int main() {
     List<int>* nums = new List<int>{ 1, 2, 3, 4, 5, 6, 7, 8 };
 
     auto evens = nums->Filter((int x) => x % 2 == 0);
+    defer delete evens;
     check(evens.Count() == 4,  "14a  Filter evens: Count==4");
     check(evens.Get(0)  == 2,  "14b  Filter evens: Get(0)==2");
     check(evens.Get(3)  == 8,  "14c  Filter evens: Get(3)==8");
 
     auto big = nums->Filter((int x) => x > 5);
+    defer delete big;
     check(big.Count() == 3,    "14d  Filter >5: Count==3");
     check(big.Get(0)  == 6,    "14e  Filter >5: Get(0)==6");
 
     auto none = nums->Filter((int x) => x > 100);
+    defer delete none;
     check(none.Count() == 0,   "14f  Filter no-match: Count==0");
 
     delete nums; /* String Filter: keep words starting with 'a' */
     List<String>* fruit = new List<String>{ "apple", "banana", "avocado", "cherry", "apricot" };
     auto awords = fruit->Filter((String s) => ((char*)s)[0] == 'a');
+    defer delete awords;
     check(awords.Count() == 3,                   "14g  String filter 'a*': Count==3");
     check(strcmp(awords.Get(0), "apple")   == 0, "14h  String filter: Get(0)=='apple'");
     check(strcmp(awords.Get(2), "apricot") == 0, "14i  String filter: Get(2)=='apricot'");
@@ -597,12 +605,14 @@ int main() {
     comp->Sort((int a, int b) => a < b ? -1 : a > b ? 1 : 0);  /* 1..9 */
     comp->Reverse();                                              /* 9..1 */
     auto top3 = comp->Slice(0, 3);                         /* 9,8,7 */
+    defer delete top3;
     check(top3.Count() == 3,  "15a  Sort→Reverse→Slice: Count==3");
     check(top3.Get(0)  == 9,  "15b  top3: Get(0)==9");
     check(top3.Get(2)  == 7,  "15c  top3: Get(2)==7");
     delete comp; /* Filter → Sort → ForEach */
     List<int>* mixed = new List<int>{ -2, 5, -8, 3, -1, 9, 4 };
     auto pos = mixed->Filter((int x) => x > 0);  /* 5,3,9,4 */
+    defer delete pos;
     pos.Sort((int a, int b) => a < b ? -1 : a > b ? 1 : 0);
     g_sum = 0;
     pos.ForEach(int_accum);
@@ -613,6 +623,7 @@ int main() {
     List<int>* base = new List<int>{ 1, 2, 3 };
     List<int>* ext  = new List<int>{ 4, 5, 6 };
     auto full = base->Copy();
+    defer delete full;
     full.Concat(ext);
     full.TrimExcess();
     List<int>* expected = new List<int>{ 1, 2, 3, 4, 5, 6 };

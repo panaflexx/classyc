@@ -10065,6 +10065,23 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
       return FALSE;
     }
 
+    /* A dict initializer that makes a fresh tree the binding owns: a brace
+       literal (`dict d = { ... };`) or a parse (`dict d = json (text);`).
+       Any other dict initializer (`dict t = cfg.tags;`, `dict b = a;`) is a
+       view of a tree someone else owns.  Keep in lockstep with
+       acquire_fn_name_of_init in src/ownership.c. */
+    static int is_dict_acquire (node_t init) {
+      while (init != NULL && init->code == N_CAST) init = NL_EL (init->u.ops, 1);
+      if (init == NULL) return FALSE;
+      if (init->code == N_LIST) return TRUE;
+      if (init->code == N_CALL) {
+        node_t callee = NL_HEAD (init->u.ops);
+        return callee != NULL && callee->code == N_ID && callee->u.s.s != NULL
+               && strcmp (callee->u.s.s, "json") == 0;
+      }
+      return FALSE;
+    }
+
     static void create_decl (c2m_ctx_t c2m_ctx, node_t scope, node_t decl_node,
                              struct decl_spec decl_spec, node_t initializer, int param_p) {
       check_ctx_t check_ctx = c2m_ctx->check_ctx;
@@ -17509,7 +17526,8 @@ if (base != NULL && base->code == N_ID) {
           && !decl->decl_spec.static_p && !decl->decl_spec.thread_local_p
           && (decl->decl_spec.type->mode == TM_PTR
               || decl->decl_spec.type->mode == TM_DICT)
-          && is_resource_acquire (initializer)) {
+          && (is_resource_acquire (initializer)
+              || (decl->decl_spec.type->mode == TM_DICT && is_dict_acquire (initializer)))) {
         node_t spec_id = NL_HEAD (declarator->u.ops);
         if (spec_id != NULL && spec_id->code == N_ID)
           decl->auto_defer_p = TRUE;

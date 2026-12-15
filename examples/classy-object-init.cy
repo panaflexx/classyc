@@ -98,6 +98,7 @@ int main() {
         "priority": 1,
         "tags": ["ui", "hero"],
     };
+    defer delete hero_meta;
     printf("1. C11 struct:   (%d, %d, %d, %d)\n",
            hero_rect.origin.x, hero_rect.origin.y, hero_rect.w, hero_rect.h);
     printf("   dict JSON:    %s\n", hero_meta.Json());

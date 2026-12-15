@@ -97,7 +97,7 @@ String make_term(const char* s, int len) {
     for (int i = 0; i < len; i++)
         w[i] = (char)tolower((unsigned char)s[i]);
     w[len] = 0;
-    return (String)w;
+    return String.Attach(w);   /* adopts w: (String) w would copy it and leak w */
 }
 
 /* Tokenise body → add unique terms into `vocab` Set and bump df in `df`. */
@@ -326,7 +326,7 @@ void bench_map_string_keys(int N) {
         /* strdup into arena-tracked String */
         char* s = (char*)malloc(strlen(buf) + 1);
         strcpy(s, buf);
-        m.Set((String)s, i);
+        m.Set(String.Attach(s), i);
     }
     t1 = now_us();
     report("Map<String>.Set fill", t1 - t0, N);
@@ -385,7 +385,7 @@ void bench_corpus(int fill_target) {
         for (int i = 0; i < 16; i++) {
             char* s = (char*)malloc(strlen(seeds[i]) + 1);
             strcpy(s, seeds[i]);
-            String t = (String)s;
+            String t = String.Attach(s);
             vocab.Add(t);
             df.Set(t, 1 + (i % 5));
         }
@@ -415,7 +415,7 @@ void bench_corpus(int fill_target) {
             snprintf(buf, sizeof(buf), "syn%06d", i % 10000);
             char* s = (char*)malloc(strlen(buf) + 1);
             strcpy(s, buf);
-            postings_term.Add((String)s);
+            postings_term.Add(String.Attach(s));
         }
         postings_doc.Add(i % 10000);
     }

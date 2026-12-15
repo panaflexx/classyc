@@ -83,6 +83,7 @@ int main() {
         "host": "localhost",
         "port": 8080
     };
+    defer delete cfg;
     check(cfg != 0,         "3a  auto dict is non-null");
     check(cfg.host != 0,    "3b  cfg.host present");
     check(cfg.port != 0,    "3c  cfg.port present");
@@ -99,6 +100,7 @@ int main() {
             "inner": 42
         }
     };
+    defer delete deep;
     check(deep.outer != 0,        "3f  nested auto dict outer");
     check(deep.outer.inner != 0,  "3g  nested auto dict inner");
 
@@ -109,12 +111,14 @@ int main() {
     printf("\n-- explicit dict coexistence --\n");
 
     dict explicit = { "a": 1, "b": 2 };
+    defer delete explicit;
     check(explicit.a != 0, "4a  explicit dict.a");
     check(explicit.b != 0, "4b  explicit dict.b");
 
     /* mix: auto array of ints and a dict in the same scope */
     auto ids = {10, 20, 30};
     dict reg = { "count": 3 };
+    defer delete reg;
     check(ids[2] == 30,    "4c  auto array next to dict");
     check(reg.count != 0,  "4d  dict next to auto array");
 

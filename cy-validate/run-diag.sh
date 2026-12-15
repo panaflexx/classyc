@@ -24,9 +24,10 @@ for f in "$DIR"/*.c "$DIR"/*.cy; do
     name=$(basename "$f")
     base=$(basename "$f" | sed 's/\.[^.]*$//')
     $CLASSYC -I include "$f" -S -o "$TMP/out.mir" > "$TMP/diag.txt" 2>&1
-    grep -n 'WARN \*/' "$f" | cut -d: -f1 | sort -n > "$TMP/want.txt"
+    # comm needs lexical order (sort -n breaks it once lines pass 99)
+    grep -n 'WARN \*/' "$f" | cut -d: -f1 | sort -u > "$TMP/want.txt"
     grep -E "^[^:]*$base\.[a-z]+:[0-9]+:[0-9]+: (warning|error) --" "$TMP/diag.txt" \
-        | cut -d: -f2 | sort -nu > "$TMP/got.txt"
+        | cut -d: -f2 | sort -u > "$TMP/got.txt"
     if cmp -s "$TMP/want.txt" "$TMP/got.txt"; then
         printf "  PASS  %s\n" "$name"
         PASS=$((PASS + 1))

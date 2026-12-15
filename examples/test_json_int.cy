@@ -3,6 +3,7 @@
 
 int main() {
     dict msg = json("{\"seq\":1,\"value\":42,\"neg\":-7,\"zero\":0,\"big\":999}");
+    defer delete msg;
     
     int seq = (int)(long)msg.seq;
     int val = (int)(long)msg.value;

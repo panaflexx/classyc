@@ -10,6 +10,7 @@ side; the details are in the chapters linked.
 | class values (stack, fields, elements) | scope exit / owner; copies, compiler moves, `move` | `move` | [05](05-classes.md) |
 | collections held by value | scope exit | `move`, or hold a pointer | [04](04-collections.md) |
 | objects a collection points to | the collection, after `Owns()` | don't call `Owns()` | [04](04-collections.md) |
+| `dict` trees (brace literal, `json(text)`, `new dict(N)`) | you: `delete d` / `defer delete d` | — | [11](11-reflection-json.md) |
 | `new` objects | you: `delete`, `defer delete`, or an `owned` binding | — | below |
 | Func / Event environments | their owner, like Strings | — | [09](09-funcs-events.md) |
 | exception objects | the handler that catches them | `throw e;` / `Inner` hand them on | [08](08-exceptions.md) |
@@ -27,7 +28,8 @@ There is no user API for the arena (gotcha 1).
 ## new / delete and the ownership analyzer
 
 Between type checking and code generation, a flow analysis follows each
-`new` / `malloc` binding. Snippets:
+`new` / `malloc` binding, and each `dict` local made by a brace literal,
+`json(text)` or `new dict(N)`. Snippets:
 [`ownership.cy`](snippets/ownership.cy),
 [`ownership-errors.cy`](snippets/ownership-errors.cy).
 
@@ -55,7 +57,14 @@ and releases it"). After `delete p` (or `move p`) the variable is null: testing 
 
 What it misses or gets wrong (all verified):
 
-- **Aliases:** `Box *alias = a; delete a; alias.V` isn't reported.
+- **Aliases:** `Box *alias = a; delete a; alias.V` isn't reported. Dicts
+  are the exception: `dict b = a;` and `dict t = cfg.tags;` are tracked as
+  views of `cfg`'s tree ([11](11-reflection-json.md)). Deleting a view is an
+  error, and so is using one after `delete cfg` or after a store replaced
+  the value it points into. A replacement on only some paths, or through a
+  non-constant key (`cfg[k] = x`), isn't reported.
+- A dict a function returns (`dict m = make();`) isn't tracked; only the
+  three forms above are.
 - The leak warning also fires for `new` inside a `try` whose constructor
   always throws, and for a pointer list whose elements you delete by hand.
 

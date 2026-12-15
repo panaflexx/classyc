@@ -228,6 +228,7 @@ class UsersController {
                 "limit": limit,
                 "data":  data.ToDict()
             };
+            defer delete env;
             return resp_ok(env.Json());
         }
         catch (Exception e) {
@@ -288,6 +289,7 @@ class UsersController {
             "i", (int)new_id);
         if (!fresh) {
             dict created = { "id": (int)new_id };
+            defer delete created;
             return resp_created(created.Json());
         }
         return resp_created(fresh->Get(0).Json());

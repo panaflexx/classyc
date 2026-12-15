@@ -41,6 +41,7 @@ int main() {
 
     /* auto disambiguation: key:value literal -> dict */
     auto d = {"name": "ada", "age": 36};
+    defer delete d;
     check(d != 0 && "name" in d && (int)d.age == 36, "auto d = {k:v} -> dict");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);

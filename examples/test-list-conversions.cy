@@ -35,10 +35,12 @@ int main() {
 
     /* ── IntsToJsonArray() ────────────────────────────────────────────── */
     dict ints = { "items": nums->IntsToJsonArray() };
+    defer delete ints;
     printf("ints:    %s\n", ints.Json());
 
     /* ── ToJsonArrayBy(): project each element (square it) ────────────── */
     dict squares = { "items": nums->ToJsonArrayBy(squareAsNum) };
+    defer delete squares;
     printf("squares: %s\n", squares.Json());
 
     /* ── ToDictBy(): build an object keyed by element ─────────────────── */
@@ -50,6 +52,7 @@ int main() {
     String csv = "fever,cough,fatigue";
     List<String>* parts = csv.Split(",");
     dict out = { "symptomList": parts->StringsToJsonArray() };
+    defer delete out;
     printf("strings: %s\n", out.Json());
 
     /* ── ToJsonArray(): automagical, type-dispatched conversion ───────── */
@@ -60,6 +63,7 @@ int main() {
         "doubles": ad->ToJsonArray(),
         "strings": parts->ToJsonArray()
     };
+    defer delete autos;
     printf("auto:    %s\n", autos.Json());
     delete ai; delete ad; delete parts;
 

@@ -27,6 +27,7 @@ int main() {
         "debug": 1,
         "timeout": 30.5
     };
+    defer delete cfg;
     check(cfg != 0,              "object literal creates non-null dict");
     check(cfg.server != 0,       "nested object present");
     check("server" in cfg,       "\"server\" in cfg");
@@ -64,19 +65,23 @@ int main() {
 
     /* json() parse + round-trip */
     dict parsed = json("{\"name\":\"bob\",\"age\":42}");
+    defer delete parsed;
     check(parsed != 0 && "name" in parsed && "age" in parsed, "json(str) parses object");
     char *ser = json(parsed);
     dict reparsed = json(ser);
+    defer delete reparsed;
     check("name" in reparsed && "age" in reparsed, "json round-trip preserves keys");
 
     /* d.json() serialize method (not a key — keys use bare d.json) */
     dict tiny = { "a": 1, "b": 2 };
+    defer delete tiny;
     char *j = tiny.Json();
     check(j != 0 && strlen(j) > 5, "d.json() serializes");
     printf("  tiny.json() = %s\n", j);
 
     /* Bare d.json is a field named "json", not serialization */
     dict mixed = { "a": 1, "json": "payload" };
+    defer delete mixed;
     check(strcmp((char*)mixed.json, "payload") == 0, "bare d.json is key access");
     check(strstr(mixed.Json(), "payload") != 0, "d.Json() still serializes whole object");
 

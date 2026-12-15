@@ -563,7 +563,7 @@ String man_title_from_base(const char* base) {
     char* s = (char*)malloc(strlen(buf) + 1);
     if (!s) return (String)"";
     strcpy(s, buf);
-    return (String)s;
+    return String.Attach(s);   /* adopts s: no copy, no leak */
 }
 
 String str_dup_c(const char* p) {
@@ -571,7 +571,7 @@ String str_dup_c(const char* p) {
     char* s = (char*)malloc(strlen(p) + 1);
     if (!s) return (String)"";
     strcpy(s, p);
-    return (String)s;
+    return String.Attach(s);   /* adopts s: no copy, no leak */
 }
 
 /* ───────────────────────── tokenisation / invert ───────────────────────── */
@@ -583,7 +583,7 @@ String intern_word(const char* s, int len) {
     if (!w) return (String)"";
     for (int i = 0; i < len; i++) w[i] = (char)tolower((unsigned char)s[i]);
     w[len] = 0;
-    return (String)w;
+    return String.Attach(w);   /* adopts w */
 }
 
 /* Index every alphanumeric token in plain body into inv (owns Term*). */

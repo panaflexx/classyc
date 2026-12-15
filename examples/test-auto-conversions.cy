@@ -15,12 +15,15 @@ int main() {
 
     /* ── List<T>.FromJson(dict array) — reverse of ToJsonArray ──────────── */
     dict d = json("{\"xs\":[10,20,30],\"tags\":[\"a\",\"bb\",\"ccc\"]}");
+    defer delete d;
 
     auto xs = List<int>.FromJson(d.xs);
+    defer delete xs;
     check(xs->Count() == 3 && xs->Get(0) == 10 && xs->Get(2) == 30,
           "List<int>.FromJson(dict array)");
 
     auto tags = List<String>.FromJson(d.tags);
+    defer delete tags;
     check(tags->Count() == 3 && strcmp(tags->Get(1), "bb") == 0,
           "List<String>.FromJson(dict array)");
 
@@ -29,6 +32,7 @@ int main() {
     check(strcmp(tags->ToJson(), "[\"a\",\"bb\",\"ccc\"]") == 0, "List<String>.ToJson()");
 
     auto ds = new List<double>{ 1.5, 2.5 };
+    defer delete ds;
     check(strcmp(ds->ToJson(), "[1.5,2.5]") == 0, "List<double>.ToJson()");
 
     /* ── Map<String,V> conversions ──────────────────────────────────────── */

@@ -129,6 +129,7 @@ int main() {
     printf("\n-- 6. dict with Strings --\n");
 
     dict d = { "name": "alice", "city": "paris" };
+    defer delete d;
     check(d != 0,             "6a  dict with string values created");
     check(d.name != 0,        "6b  d.name is non-null");
     check(d.city != 0,        "6c  d.city is non-null");

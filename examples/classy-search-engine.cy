@@ -69,7 +69,7 @@ String intern_word(const char* s, int len) {
     char* w = (char*) malloc(len + 1);
     for (int i = 0; i < len; i++) w[i] = (char) tolower((unsigned char) s[i]);
     w[len] = 0;
-    return (String) w;
+    return String.Attach(w);   /* adopts w: (String) w would copy it and leak w */
 }
 
 /* MAP: scan a document body and emit (term, docId) for every word. */

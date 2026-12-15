@@ -39,6 +39,7 @@ int main() {
     dict d_full = json(
         "{\"name\":\"Ada\",\"age\":36,"
         " \"addr\":{\"city\":\"London\",\"zip\":12345}}");
+    defer delete d_full;
 
     User u = (User) d_full;
     check(strcmp((char*)u.name, "Ada") == 0,            "strict: String field bound");
@@ -53,6 +54,7 @@ int main() {
 
     /* --- Strict cast, missing field --- */
     dict d_missing = json("{\"name\":\"Bob\"}");
+    defer delete d_missing;
     int caught_key = 0;
     String caught_msg = "";
     try {
@@ -78,6 +80,7 @@ int main() {
     /* --- Lenient propagates: present nested object but missing inner field --- */
     dict d_partial_nested = json(
         "{\"name\":\"Cy\",\"age\":1,\"addr\":{\"city\":\"NYC\"}}");
+    defer delete d_partial_nested;
     User u4 = (User)? d_partial_nested;
     check(strcmp((char*)u4.name, "Cy") == 0,            "lenient: top-level fields populated");
     check(u4.age == 1,                                  "lenient: top-level int populated");
@@ -86,12 +89,14 @@ int main() {
 
     /* --- Plain C struct cast --- */
     dict d_pt = json("{\"x\":3,\"y\":4}");
+    defer delete d_pt;
     struct Point p = (struct Point) d_pt;
     check(p.x == 3,                                     "struct: scalar x bound");
     check(p.y == 4,                                     "struct: scalar y bound");
 
     /* --- struct with nested struct field --- */
     dict d_pix = json("{\"pos\":{\"x\":10,\"y\":20},\"rgba\":255}");
+    defer delete d_pix;
     struct Pixel px = (struct Pixel) d_pix;
     check(px.pos.x == 10,                               "struct: nested struct.x bound");
     check(px.pos.y == 20,                               "struct: nested struct.y bound");
@@ -101,6 +106,7 @@ int main() {
     dict d_spr = json(
         "{\"name\":\"ship\","
         " \"pixel\":{\"pos\":{\"x\":1,\"y\":2},\"rgba\":42}}");
+    defer delete d_spr;
     Sprite s = (Sprite) d_spr;
     check(strcmp((char*)s.name, "ship") == 0,           "class+struct: String at top level");
     check(s.pixel.pos.x == 1 && s.pixel.pos.y == 2,     "class+struct: doubly-nested struct fields");
@@ -108,6 +114,7 @@ int main() {
 
     /* --- Lenient struct cast: same defaults as for classes --- */
     dict d_partial_pt = json("{\"x\":7}");
+    defer delete d_partial_pt;
     struct Point p2 = (struct Point)? d_partial_pt;
     check(p2.x == 7,                                    "lenient struct: present scalar bound");
     check(p2.y == 0,                                    "lenient struct: missing scalar -> 0");

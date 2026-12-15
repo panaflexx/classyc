@@ -229,6 +229,7 @@ class UsersController {
                 "limit": limit,
                 "data":  data.ToDict()
             };
+            defer delete env;
             return resp_ok(env.Json());
         }
         catch (Exception e) {
@@ -296,6 +297,7 @@ class UsersController {
             "i", (int)new_id);
         if (!fresh) {
             dict created = { "id": (int)new_id };
+            defer delete created;
             return resp_created(created.Json());
         }
         defer delete fresh;
@@ -309,7 +311,9 @@ class UsersController {
         /* Iterate body dict, collecting only the non-null fields.
            Parallel lists keep keys and values in the same insertion order. */
         auto keys = new List<String>();
+        defer delete keys;
         auto vals = new List<dict>();
+        defer delete vals;
         for (auto k, v in req->body)
             if (v != 0) { keys->Add(k); vals->Add(v); }
         if (keys->IsEmpty()) return resp_bad("no fields to update");

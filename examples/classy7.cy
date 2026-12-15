@@ -96,6 +96,7 @@ int main() {
 
     /* Still fully dynamic because it's just a dict */
     dict live = json(Fruit.variants.Json());
+    defer delete live;
     live.Peach = { "value": 99, "desc": "Furry peach." };
     printf("\nAfter runtime addition of Peach:\n%s\n", live.Json());
 

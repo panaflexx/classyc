@@ -45,6 +45,13 @@ leaf throws `TypeException: dict value is not a string`
 (`dict-ptr-cast.cy`). `(double)` and `(int)` casts still convert, and a
 string leaf still yields the string.
 
+`json(text)` no longer crashes on bad input. Invalid JSON, and JSON nested
+deeper than 512 arrays/objects (`DICT_MAX_DEPTH`), give a null dict
+(`sketch/memdesign/own/badjson2.cy`, `depth-edge.cy`). Freeing a dict no
+longer recurses. Before, any parse error wrote through an uninitialized
+pointer (gen passed one of the parser's three arguments), and a
+1,000,000-deep `[[[...]]]` overflowed the stack.
+
 `String.Find` is gone. `IndexOf` returns the code-point index, or `-1`,
 and `LastIndexOf` is the same search from the end. `Contains` is
 `IndexOf >= 0` (`string-indexof.cy`). `List.Find` still returns the
@@ -79,6 +86,14 @@ null ([02](02-language.md)).
   `String`s compare text. `char *` compared with `char *` does not warn.
 
 ## Gaps with no warning
+
+- A `dict` view can still dangle unreported where the analyzer can't
+  follow it: a store on only some paths, a non-constant key
+  (`cfg[k] = x`), or a view of a dict parameter, field or function result.
+  The cases it does follow are errors now
+  (`cy-validate/diag/dict-ownership.cy`): a use after `delete cfg` or after
+  `cfg["tags"] = 5`, `delete` of a view (`dict b = a; delete b;`), and a
+  use after a callee deleted the dict.
 
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).
