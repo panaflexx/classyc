@@ -296,26 +296,60 @@ C2M_DICT_API int dict_array_append(DictValue *array_val, DictValue *new_val) {
     return 1;
 }
 
-/* Free a DictValue recursively */
+/* Free what a DictValue holds (its string, items or pairs, and every node
+   below it); VAL itself stays for the caller to free.  Iterative, with an
+   explicit stack, so a deep tree can't overflow the C stack. */
 C2M_DICT_API void dict_value_free(DictValue *val) {
+    DictValue **stk = NULL, *cur = val;
+    size_t n = 0, cap = 0;
     if (!val) return;
-    switch (val->type) {
-        case DICT_STRING:
-            free(val->string_value);
-            break;
-        case DICT_ARRAY:
-            for (size_t i = 0; i < val->array_value.length; i++) {
-                dict_value_free(val->array_value.items[i]);
-                free(val->array_value.items[i]);
-            }
-            free(val->array_value.items);
-            break;
-        case DICT_OBJECT:
-            dict_object_clear(&val->object_value);
-            break;
-        default:
-            break;
+    for (;;) {
+        size_t nkids = 0, i;
+        if (cur->type == DICT_ARRAY) nkids = cur->array_value.length;
+        else if (cur->type == DICT_OBJECT) nkids = cur->object_value.count;
+        if (n + nkids > cap) {
+            size_t ncap = cap == 0 ? 64 : cap;
+            while (ncap < n + nkids) ncap *= 2;
+            DictValue **ns = (DictValue **)realloc(stk, ncap * sizeof(*ns));
+            if (ns != NULL) { stk = ns; cap = ncap; }
+        }
+        switch (cur->type) {
+            case DICT_STRING:
+                free(cur->string_value);
+                cur->string_value = NULL;
+                break;
+            case DICT_ARRAY:
+                for (i = 0; i < cur->array_value.length; i++) {
+                    DictValue *kid = cur->array_value.items[i];
+                    if (kid == NULL) continue;
+                    if (n < cap) stk[n++] = kid;
+                    else { dict_value_free(kid); free(kid); } /* out of memory: recurse */
+                }
+                free(cur->array_value.items);
+                cur->array_value.items = NULL;
+                cur->array_value.length = 0;
+                break;
+            case DICT_OBJECT:
+                for (i = 0; i < cur->object_value.count; i++) {
+                    DictValue *kid = cur->object_value.pairs[i].value;
+                    free(cur->object_value.pairs[i].key);
+                    if (kid == NULL) continue;
+                    if (n < cap) stk[n++] = kid;
+                    else { dict_value_free(kid); free(kid); }
+                }
+                free(cur->object_value.pairs);
+                cur->object_value.pairs = NULL;
+                cur->object_value.count = 0;
+                cur->object_value.capacity = 0;
+                break;
+            default:
+                break;
+        }
+        if (cur != val) free(cur);
+        if (n == 0) break;
+        cur = stk[--n];
     }
+    free(stk);
 }
 
 /* Find key index in object */
@@ -749,12 +783,21 @@ C2M_DICT_API DictValue *dict_value_copy(const DictValue *src) {
 }
 
 /* JSON parser (unchanged from original for brevity, but arena variants could be added similarly) */
+
+/* Deepest array/object nesting json() accepts.  The parser, copy and
+   serializer recurse once per level; deeper input is rejected as an error
+   instead of overflowing the stack on hostile JSON. */
+#ifndef DICT_MAX_DEPTH
+#define DICT_MAX_DEPTH 512
+#endif
+
 typedef struct {
     const char *buffer;
     size_t buffer_len;
     size_t pos;
     char *error_str;
     size_t error_str_len;
+    int depth;               /* open arrays/objects around the current value */
 } DictJsonParser;
 
 C2M_DICT_API DictValue *dict_parse_value(DictJsonParser *p);
@@ -998,10 +1041,16 @@ C2M_DICT_API DictValue *dict_parse_value(DictJsonParser *p) {
         DictValue *val = dict_create_string(str);
         free(str);
         return val;
-    } else if (c == '{') {
-        return dict_parse_object(p);
-    } else if (c == '[') {
-        return dict_parse_array(p);
+    } else if (c == '{' || c == '[') {
+        DictValue *v;
+        if (p->depth >= DICT_MAX_DEPTH) {
+            dict_parser_error(p, "JSON nested too deeply");
+            return NULL;
+        }
+        p->depth++;
+        v = c == '{' ? dict_parse_object(p) : dict_parse_array(p);
+        p->depth--;
+        return v;
     } else if ((c == '-') || (c >= '0' && c <= '9')) {
         double num;
         int64_t inum;
@@ -1169,7 +1218,7 @@ C2M_DICT_API DictValue *dict_deserialize_json_len(const char *json, size_t len, 
 
 C2M_DICT_API DictValue *dict_deserialize_json_len(const char *json, size_t len, char *err_buf, size_t err_len) {
     if (json == NULL || len == 0) return dict_create_object();
-    DictJsonParser parser = {json, len, 0, err_buf, err_len};
+    DictJsonParser parser = {json, len, 0, err_buf, err_len, 0};
     DictValue *result = dict_parse_value(&parser);
     dict_parser_skip_whitespace(&parser);
     if (parser.pos != parser.buffer_len) {

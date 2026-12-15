@@ -2973,8 +2973,11 @@ static void dict_ensure_imports (c2m_ctx_t c2m_ctx) {
              &dict_create_array_item, 1, "");
   rt_import (c2m_ctx, "dict_array_append", NULL, &dict_array_append_proto,
              &dict_array_append_item, 0, "arr val");
+  /* dict_deserialize_json (json, err_buf, err_len): json() passes no error
+     buffer (NULL, 0).  Passing only `json` left the other two as whatever
+     the registers held, and a parse error wrote its message through them. */
   rt_import (c2m_ctx, "dict_deserialize_json", NULL, &dict_deserialize_json_proto,
-             &dict_deserialize_json_item, 1, "json");
+             &dict_deserialize_json_item, 1, "json err_buf err_len");
   rt_import (c2m_ctx, "dict_serialize_json", NULL, &dict_serialize_json_proto,
              &dict_serialize_json_item, 1, "val buf len pretty");
   /* dict_serialize_json_heap: heap-allocating, right-sized variant used by the
@@ -11369,13 +11372,15 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         res = gen_dict_serialize_to_tracked_string (c2m_ctx, op1.mir_op);
       } else {
         /* Deserialize: call dict_deserialize_json */
-        MIR_op_t call_args[4];
+        MIR_op_t call_args[6];
         res = get_new_temp (c2m_ctx, MIR_T_I64);
         call_args[0] = MIR_new_ref_op (ctx, dict_deserialize_json_proto);
         call_args[1] = MIR_new_ref_op (ctx, dict_deserialize_json_item);
         call_args[2] = res.mir_op;  /* result: dict */
         call_args[3] = op1.mir_op;  /* json string */
-        emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 4, call_args));
+        call_args[4] = MIR_new_int_op (ctx, 0); /* err_buf: none */
+        call_args[5] = MIR_new_int_op (ctx, 0); /* err_len */
+        emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 6, call_args));
       }
       break;
     }
