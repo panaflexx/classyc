@@ -1,0 +1,9 @@
+== -O2 rc=124
+1d0
+< checksum = 11481BA4
+== -O3 rc=124
+1d0
+< checksum = 11481BA4
+== -O2 -fmidopt-audit rc=124
+1d0
+< checksum = 11481BA4

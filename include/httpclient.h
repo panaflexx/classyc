@@ -994,12 +994,11 @@ class Url {
         this->port   = 80;
         this->secure = 0;
 
-        /* Strings stored in this object must outlive the constructor's scope,
-           so each one is .Detach()'d from the automatic String arena. */
+        /* The object holds its own reference to each String field. */
         String rest;
         int sep = s.IndexOf("://");
         if (sep >= 0) {
-            this->scheme = s.Substr(0, sep).Lower().Detach();
+            this->scheme = s.Substr(0, sep).Lower();
             rest = s.Substr(sep + 3, (int)s.Length() - sep - 3);
         } else {
             rest = s;
@@ -1014,7 +1013,7 @@ class Url {
         int slash = rest.IndexOf("/");
         if (slash >= 0) {
             hostport   = rest.Substr(0, slash);
-            this->path = rest.Substr(slash, (int)rest.Length() - slash).Detach();
+            this->path = rest.Substr(slash, (int)rest.Length() - slash);
         } else {
             hostport   = rest;
             this->path = "/";
@@ -1023,11 +1022,11 @@ class Url {
         /* optional :port */
         int colon = hostport.IndexOf(":");
         if (colon >= 0) {
-            this->host = hostport.Substr(0, colon).Detach();
+            this->host = hostport.Substr(0, colon);
             String ps  = hostport.Substr(colon + 1, (int)hostport.Length() - colon - 1);
             this->port = atoi((char *)ps);
         } else {
-            this->host = hostport.Detach();
+            this->host = hostport;
         }
     }
     ~Url() {}
@@ -1085,7 +1084,7 @@ class HttpResponse {
     }
 
     /* Parse a complete, malloc'd response buffer.  Takes ownership of `buf`. */
-    void Ingest(char *buf, long len) {
+    void Ingest(owned char *buf, long len) {
         this->raw = buf;
         if (buf == NULL || len <= 0) { this->error = "empty response"; return; }
 
@@ -1243,7 +1242,7 @@ class Http {
             return r;
         }
 
-        r->Ingest(raw, rawlen);
+        r->Ingest(move raw, rawlen);
         return r;
     }
 
@@ -1311,7 +1310,7 @@ class Http {
             return r;
         }
 
-        r->Ingest(hdr, hlen);
+        r->Ingest(move hdr, hlen);
         r->downloaded = blen;
         return r;
     }

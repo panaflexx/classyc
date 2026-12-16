@@ -146,8 +146,7 @@ int main() {
     printf("\n-- 7. owns + value views (no double free) --\n");
     {
         int before = box_dtors;
-        auto src = List<Box*>();
-        src.Owns();
+        auto src = List<owned Box*>();
         src.Add(new Box(1));
         src.Add(new Box(2));
         src.Add(new Box(3));

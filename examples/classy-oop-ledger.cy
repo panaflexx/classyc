@@ -64,9 +64,9 @@ class Account {
 typedef Account *AccountP;
 
 class Bank {
-    List<AccountP> *Accounts;
+    List<owned AccountP> *Accounts;
     int Applied, Skipped, RolledBack;
-    Bank() { Accounts = new List<AccountP>(); Accounts.Owns(); }
+    Bank() { Accounts = new List<owned AccountP>(); }
     Account *Find(String id) {
         for (AccountP a in Accounts) if (strcmp(a.Id, id) == 0) return a;
         throw new KeyException("no account '" + id + "'");

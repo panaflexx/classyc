@@ -1,0 +1,18 @@
+== -O2 rc=0
+1c1
+< checksum = 55D8F582
+---
+> checksum = C4645ACC
+== -O3 rc=0
+  [mir-gen] func_20: 92 ms, 5232 insns
+1c1
+< checksum = 55D8F582
+---
+> checksum = D2407B83
+== -O2 -fmidopt-audit rc=0
+  [mir-gen] func_20: 60 ms, 4282 insns
+  [mir-gen] main: 58 ms, 4063 insns
+1c1
+< checksum = 55D8F582
+---
+> checksum = C4645ACC

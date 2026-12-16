@@ -1,0 +1,18 @@
+== -O2 rc=139
+  [mir-gen] func_1: 123 ms, 10848 insns
+timeout: the monitored command dumped core
+1d0
+< checksum = 5C31AF81
+== -O3 rc=134
+  [mir-gen] func_1: 173 ms, 10848 insns
+  [mir-gen] func_19: 58 ms, 4540 insns
+double free or corruption (!prev)
+timeout: the monitored command dumped core
+1d0
+< checksum = 5C31AF81
+== -O2 -fmidopt-audit rc=134
+  [mir-gen] func_1: 151 ms, 11578 insns
+double free or corruption (!prev)
+timeout: the monitored command dumped core
+1d0
+< checksum = 5C31AF81

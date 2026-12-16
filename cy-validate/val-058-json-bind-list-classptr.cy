@@ -31,7 +31,8 @@ class User {
 };
 
 class Config {
-    List<User*> *users;
+    List<owned User*> *users;   /* the bound Users belong to the list */
+    ~Config() { delete users; }
 };
 
 /* Two-level nesting: a class holding a List<ClassPtr>* whose element class
@@ -45,7 +46,8 @@ class Employee {
     Address addr;
 };
 class Company {
-    List<Employee*> *staff;
+    List<owned Employee*> *staff;
+    ~Company() { delete staff; }
 };
 
 int main() {
@@ -53,7 +55,6 @@ int main() {
 
     {
         dict d = json("{\"users\":[{\"name\":\"alice\",\"age\":30},{\"name\":\"bob\",\"age\":25}]}");
-        defer delete d;
         Config c = (Config) d;
         check(c.users != 0, "bind produced a non-NULL List<User*>*");
         check(c.users->Count() == 2, "Count() == 2");
@@ -79,7 +80,6 @@ int main() {
     /* Lenient (T)? with a missing key: field stays NULL, no throw. */
     {
         dict e = json("{}");
-        defer delete e;
         Config c2 = (Config)? e;
         check(c2.users == 0, "lenient bind with missing key leaves List<User*>* NULL");
     }
@@ -87,7 +87,6 @@ int main() {
     /* Strict (T) with a missing key: throws KeyException, does not corrupt. */
     {
         dict e = json("{}");
-        defer delete e;
         int caught = 0;
         try {
             Config c3 = (Config) e;
@@ -101,7 +100,6 @@ int main() {
        by-value nested Address. */
     {
         dict d = json("{\"staff\":[{\"name\":\"cy\",\"addr\":{\"city\":\"nyc\",\"zip\":10001}}]}");
-        defer delete d;
         Company co = (Company) d;
         check(co.staff != 0 && co.staff->Count() == 1, "nested List<Employee*>* bound, Count() == 1");
         Employee *e0 = co.staff->Get(0);

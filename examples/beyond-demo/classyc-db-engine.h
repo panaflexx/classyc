@@ -281,12 +281,11 @@ int IndexEntryCompare(IndexEntry* a, IndexEntry* b) {
 
 class Index {
     String field;
-    List<IndexEntry*> entries;
+    List<owned IndexEntry*> entries;
 
     Index(String field) {
         this.field = field;
-        this.entries = List<IndexEntry*>();
-        this.entries.Owns();
+        this.entries = List<owned IndexEntry*>();
     }
     ~Index() {}
 
@@ -446,13 +445,12 @@ class Index {
 class Collection {
     String name;
     Map<String, dict> docs;
-    Map<String, Index*> indexes;
+    Map<String, owned Index*> indexes;
 
     Collection(String name) {
         this.name = name;
         this.docs = Map<String, dict>();
-        this.indexes = Map<String, Index*>();
-        this.indexes.OwnsValues();
+        this.indexes = Map<String, owned Index*>();
     }
 
     ~Collection() {
@@ -678,8 +676,7 @@ class Collection {
      * index-answered the intersection is exact and skips DocMatches entirely;
      * otherwise the (already tiny) intersection is re-checked once. */
     List<String>* _FindIdsIndexedAnd(dict filter, dict conjuncts) {
-        auto cands = List<List<String>*>();
-        cands.Owns();   /* ~cands releases every candidate/intermediate list */
+        auto cands = List<owned List<String>*>();   /* ~cands releases every candidate/intermediate list */
         int indexable = 0;
         for (auto i, c in conjuncts) {
             if (c.Type() != DICT_OBJECT || (int)c.Length() != 1) continue;
@@ -817,11 +814,10 @@ class Collection {
 int _DbThawLine(char* line, int lineno, void* ctx);
 
 class Database {
-    Map<String, Collection*> collections;
+    Map<String, owned Collection*> collections;
 
     Database() {
-        this.collections = Map<String, Collection*>();
-        this.collections.OwnsValues();
+        this.collections = Map<String, owned Collection*>();
     }
 
     ~Database() {}

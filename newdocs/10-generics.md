@@ -44,7 +44,7 @@ n.Len();                                 // now an error: int has no Length
 So an error inside a method nothing calls isn't reported. Always checked:
 constructors, destructors, the methods the compiler calls for you (indexers
 `Get`/`GetMut`/`Set`, `Add` for initializers and JSON binding, `Count`,
-`First`/`Last`, `Owns`, and the collection helpers behind them), and every
+`First`/`Last`, and the collection helpers behind them), and every
 method of a class with virtual methods or `[[reflect]]`. This is also what
 keeps compiles fast: `List<T>` has about 90 methods and a program typically
 uses a handful.

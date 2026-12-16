@@ -61,12 +61,14 @@ class List<T> {
         this.capacity    = 4;
         this.data        = (T*) malloc(sizeof(T) * this.capacity);
         this.data[0]     = firstItem;
+        __adopt(this.data[0]);       /* a String / dict element: the list holds a reference */
         this.length      = 1;
     }
 
     /* ═══════════════════════════ Destructor ════════════════════════════ */
 
     ~List() {
+        for (int i = 0; i < this.length; i++) __destroy(this.data[i]);
         if (this.data) free((void*) this.data);
     }
 
@@ -77,11 +79,11 @@ class List<T> {
     int IsEmpty()  { return this.length == 0; }
 
     /* Indexed access — caller must ensure 0 <= index < Count(). */
-    T Get(int index) { return this.data[index]; }
+    T Get(int index) { return __share(this.data[index]); }   /* the caller's own reference */
 
     /* Convenience aliases — undefined for empty list. */
-    T First() { return this.data[0]; }
-    T Last()  { return this.data[this.length - 1]; }
+    T First() { return __share(this.data[0]); }
+    T Last()  { return __share(this.data[this.length - 1]); }
 
     /* ═════════════════════════ Capacity management ══════════════════════ */
 
@@ -93,7 +95,7 @@ class List<T> {
         int newCap = this.capacity;
         while (newCap < min) newCap = newCap * 2;
         T* newData = (T*) malloc(sizeof(T) * newCap);
-        for (int i = 0; i < this.length; i++) newData[i] = this.data[i];
+        for (int i = 0; i < this.length; i++) newData[i] = move this.data[i];
         free((void*) this.data);
         this.data     = newData;
         this.capacity = newCap;
@@ -105,7 +107,7 @@ class List<T> {
         int target = this.length > 0 ? this.length : 1;
         if (target == this.capacity) return;
         T* newData = (T*) malloc(sizeof(T) * target);
-        for (int i = 0; i < this.length; i++) newData[i] = this.data[i];
+        for (int i = 0; i < this.length; i++) newData[i] = move this.data[i];
         free((void*) this.data);
         this.data     = newData;
         this.capacity = target;
@@ -140,13 +142,18 @@ class List<T> {
 
     /* Replace the element at `index`.  No-op if out of range. */
     void Set(int index, T item) {
-        if (index >= 0 && index < this.length) this.data[index] = item;
+        if (index >= 0 && index < this.length) {
+            __destroy(this.data[index]);
+            this.data[index] = item;
+            __adopt(this.data[index]);
+        }
     }
 
     /* Append `item` to the end.  Grows capacity as needed. */
     void Add(T item) {
         this->EnsureCapacity(this.length + 1);
         this.data[this.length] = item;
+        __adopt(this.data[this.length]);
         this.length++;
     }
 
@@ -157,22 +164,26 @@ class List<T> {
         if (index < 0)           index = 0;
         if (index > this.length) index = this.length;
         this->EnsureCapacity(this.length + 1);
-        for (int i = this.length; i > index; i--) this.data[i] = this.data[i - 1];
+        for (int i = this.length; i > index; i--) this.data[i] = move this.data[i - 1];
         this.data[index] = item;
+        __adopt(this.data[index]);
         this.length++;
     }
 
     /* Remove and return the last element.  Undefined for empty list. */
     T Pop() {
         this.length--;
-        return this.data[this.length];
+        T item = move this.data[this.length];
+        __take(item);                /* the list's reference passes to the caller */
+        return move item;
     }
 
     /* Remove the element at `index`, shifting later elements left.
        No-op if `index` is out of range. */
     void RemoveAt(int index) {
         if (index < 0 || index >= this.length) return;
-        for (int i = index; i < this.length - 1; i++) this.data[i] = this.data[i + 1];
+        __destroy(this.data[index]);
+        for (int i = index; i < this.length - 1; i++) this.data[i] = move this.data[i + 1];
         this.length--;
     }
 
@@ -188,7 +199,10 @@ class List<T> {
     }
 
     /* Remove all elements; backing capacity is retained. */
-    void Clear() { this.length = 0; }
+    void Clear() {
+        for (int i = 0; i < this.length; i++) __destroy(this.data[i]);
+        this.length = 0;
+    }
 
     /* ══════════════════════════ Transformations ═════════════════════════ */
 
@@ -196,9 +210,9 @@ class List<T> {
     void Reverse() {
         int lo = 0, hi = this.length - 1;
         while (lo < hi) {
-            T tmp = this.data[lo];
-            this.data[lo] = this.data[hi];
-            this.data[hi] = tmp;
+            T tmp = move this.data[lo];
+            this.data[lo] = move this.data[hi];
+            this.data[hi] = move tmp;
             lo++;
             hi--;
         }
@@ -211,13 +225,13 @@ class List<T> {
         int gap = this.length / 2;
         while (gap > 0) {
             for (int i = gap; i < this.length; i++) {
-                T   tmp = this.data[i];
+                T   tmp = move this.data[i];
                 int j   = i;
                 while (j >= gap && cmp(this.data[j - gap], tmp) > 0) {
-                    this.data[j] = this.data[j - gap];
+                    this.data[j] = move this.data[j - gap];
                     j = j - gap;
                 }
-                this.data[j] = tmp;
+                this.data[j] = move tmp;
             }
             gap = gap / 2;
         }

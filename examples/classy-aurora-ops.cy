@@ -169,7 +169,6 @@ main() {
         "max_wing": 3,
         "sectors": [0, 1, 2]
     };
-    defer delete cfg_json;
     OpsConfig cfg = (OpsConfig) cfg_json;
     OpsConfig soft = (OpsConfig) ? { "board_name": "warmup" };
     printf("   config: %s  hot≥%d  wing≤%d  (lenient name=%s thr=%d)\n",
@@ -218,8 +217,9 @@ main() {
            sample.Contains("ORA") ? "true" : "false");
 
     String tag = "VEIL-RUN";
-    auto bits = tag.Split("-");     /* String.split still heap List* */
+    auto bits = tag.Split("-");     /* Split returns a heap List*: delete it */
     printf("  split/join: %s → %s\n", tag, bits.Join("/"));
+    delete bits;
 
     auto heats = roster.Select((Ship s) => s.heat);
     heats.Sort(ByIntAsc);
@@ -429,7 +429,6 @@ main() {
         },
 		"doom": [1,3,5,7,13,17,21,27]
     };
-    defer delete uplink;
     printf("  payload: %s\n", uplink.Json());
     printf("  feed:    %s\n",
            f"{cfg.board_name} · {fleet.Count()} ships · {hot.Count()} hot · scout {scout}");

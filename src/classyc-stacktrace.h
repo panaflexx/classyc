@@ -433,6 +433,24 @@ static void cstktr_print_frame(uintptr_t pc, int ret_addr_p) {
 /* ------------------------------------------------------------------ */
 /*  Signal name helper                                                 */
 /* ------------------------------------------------------------------ */
+/* CY_MEM_STATS=2 (include/cyexc.h): "file:line (function)" for the call
+   that returned to PC, the site of a `new` still alive at exit. */
+static void classyc_mem_where(void *pc, char *buf, size_t n) {
+    uintptr_t at = (uintptr_t)pc - 1;
+    const cstktr_func_t *e = cstktr_lookup(at);
+    const char *file = NULL;
+    uint32_t line;
+    if (e == NULL) { buf[0] = '\0'; return; }
+    line = cstktr_pc_line(e, at, &file);
+    if (file == NULL) file = e->source_file;
+    if (file == NULL || line == 0)
+        snprintf(buf, n, "%s (build with -g for the line)",
+                 e->display_name != NULL ? e->display_name : "?");
+    else
+        snprintf(buf, n, "%s:%u (%s)", file, (unsigned)line,
+                 e->display_name != NULL ? e->display_name : "?");
+}
+
 static const char *cstktr_signame(int sig) {
     switch (sig) {
     case SIGSEGV: return "Segmentation fault (SIGSEGV)";

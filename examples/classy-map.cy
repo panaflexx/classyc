@@ -164,7 +164,7 @@ int main() {
 
     /* ownsValues(): the map owns the Track* values, so `delete library` (here via
      * defer) runs ~Track() on each and frees them — no manual loop. */
-    Map<String, Track*>* library = new Map<String, Track*>().OwnsValues();
+    Map<String, owned Track*>* library = new Map<String, owned Track*>();
     defer delete library;
     library["Kashmir"] = new Track("Kashmir", 508);
     library["Africa"]  = new Track("Africa",  295);

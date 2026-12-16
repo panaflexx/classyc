@@ -103,8 +103,7 @@ int main() {
     check(approx(mc->area(), 78.53975), "return Any<Shape>* from a function");
 
     /* heterogeneous List<Any<Shape>*> -- .owns() so ~List deletes each handle */
-    List<Any<Shape>*>* shapes = new List<Any<Shape>*>();
-    shapes->Owns();
+    List<owned Any<Shape>*>* shapes = new List<owned Any<Shape>*>();
     defer delete shapes;
     shapes->Add(any<Shape>(new Circle(1.0)));
     shapes->Add(any<Shape>(new Square(2.0)));
@@ -113,8 +112,7 @@ int main() {
     check(approx(lt, 3.14159 + 4.0 + 28.27431), "List<Any<Shape>*> for-in sums areas");
 
     /* heterogeneous Map<String, Any<Shape>*> -- ownsValues() so ~Map deletes each handle */
-    Map<String, Any<Shape>*>* byName = new Map<String, Any<Shape>*>();
-    byName->OwnsValues();
+    Map<String, owned Any<Shape>*>* byName = new Map<String, owned Any<Shape>*>();
     defer delete byName;
     byName["unit-circle"] = any<Shape>(new Circle(1.0));
     byName["2x2-square"]  = any<Shape>(new Square(2.0));

@@ -269,8 +269,8 @@ class Map<K, V> {
         this->vals     = (V*)malloc(sizeof(V) * this->capacity);
         if (this->keys) memset((void*)this->keys, 0, sizeof(K) * this->capacity);
         if (this->vals) memset((void*)this->vals, 0, sizeof(V) * this->capacity);
-        this->_owns_keys = 0;
-        this->_owns_vals = 0;
+        this->_owns_keys = __owns(0);   /* Map<owned K*, V> */
+        this->_owns_vals = __owns(1);   /* Map<K, owned V*> */
         this->top   = 0;
         this->holes = 0;
         this->dead  = (unsigned char*)calloc((size_t)this->capacity, 1);
@@ -483,12 +483,15 @@ class Map<K, V> {
     /* Insert or update `key` -> `val`.  Returns 1 if a new key was inserted,
      * 0 if an existing key's value was overwritten.  On overwrite the old
      * value is destroyed (by-value dtor or owned pointer delete). */
-    int Set(K key, V val) {
+    int Set(K key __attribute__((owned_if(0))), V val __attribute__((owned_if(1)))) {
         this->ensure_table();
 
         int slot = this->find_slot(key);
         int idx  = this->table[slot];
         if (idx >= 0) {                 /* existing key: overwrite value */
+            /* Map<owned K*, V>: keys match by identity, so `key` is the very
+               object the map already owns: nothing to release. */
+            if (__owns(0)) move key;
             this->destroy_val_at(idx);
             *(this->vals + idx) = move val;
             __adopt(*(this->vals + idx));
@@ -500,7 +503,7 @@ class Map<K, V> {
     /* Insert only if `key` is absent.  Returns true if inserted, false if the
      * key was already present (existing value left unchanged).
      * Single probe (was Contains + Set = two). */
-    bool TryAdd(K key, V val) {
+    bool TryAdd(K key __attribute__((owned_if(0))), V val __attribute__((owned_if(1)))) {
         this->ensure_table();
         int slot = this->find_slot(key);
         if (this->table[slot] >= 0) return false;

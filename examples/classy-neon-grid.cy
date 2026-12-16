@@ -6,7 +6,7 @@
  *            · fluent Bump · named ctor args · enums + nameof
  *   Memory   · stack List/Map value form (RAII)
  *            · Where/Take/Skip/Copy return value shells — no owned on pipelines
- *            · List<Pilot*>.owns() for domain pointees · move-only containers
+ *            · List<owned Pilot*> for domain pointees · move-only containers
  *            · owned / new only for heap escape (split; GroupBy is value Map)
  *   LINQ     · Where / Select / Any / All / Find / FindOr / GroupBy
  *            · First / Last / Take / Skip · OrderBy helpers · ForEach
@@ -156,7 +156,7 @@ void hr(const char* title) {
 }
 
 /* Accepts stack or heap List* (call sites pass &stack or owned pointer). */
-void SeedGrid(List<Pilot*>* grid) {
+void SeedGrid(List<owned Pilot*>* grid) {
     grid.Add(new Pilot(1, "AURORA",  nova,  2140, 59840));
     grid.Add(new Pilot(2, "HEXFIRE", ember, 1912, 61220));
     grid.Add(new Pilot(3, "NULLCAT", voids, 1766, 63110));
@@ -193,7 +193,6 @@ int main() {
         "pole_ms": 62000,
         "powers": [1, 2, 3, 4]
     };
-    defer delete cfg_json;
     GridConfig cfg = (GridConfig) cfg_json;
     GridConfig soft = (GridConfig)? { "event_name": "warmup" };
     printf("   config: %s  ace≥%d  pole<%dms  powers[0]=%d  (lenient name=%s thr=%d)\n",
@@ -204,8 +203,7 @@ int main() {
     /* ═══ 1. Roster — stack List of owning pointers ════════════════════════ */
     hr("1 · ROSTER  (stack List.owns · Seed · ForEach · First/Last · Max)");
 
-    auto grid = List<Pilot*>();
-    grid.Owns();                         /* delete Pilots in ~List */
+    auto grid = List<owned Pilot*>();
     SeedGrid(&grid);
 
     grid.Get(0).Bump(10).Bump(15);       /* AURORA 2140 → 2165 */
@@ -472,7 +470,6 @@ int main() {
             "tier": nameof<EloTier>()
         }
     };
-    defer delete uplink;
     printf("  payload: %s\n", uplink.Json());
     printf("  feed:    %s\n",
            f"{cfg.event_name} · {grid.Count()} pilots · {aces.Count()} aces · pole {polesitter}");

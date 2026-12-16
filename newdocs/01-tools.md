@@ -27,7 +27,7 @@ Arguments after `-eg` (etc.) go to the program.
 | `-O0` .. `-O3` | MIR generator, midopt and inliner level; `-O2` is the default |
 | `-Wcopy` | warn at each deep copy of a class value the compiler couldn't turn into a move ([05](05-classes.md)) |
 | `-w` | no warnings |
-| `-fno-ownership` | turn the ownership analyzer off ([12](12-memory.md)) |
+| `-fno-ownership` | no ownership checking, for fast compiles; programs behave the same ([12](12-memory.md)) |
 | `-fobject-guards` | run-time use-after-free / double-free checks on `new` objects ([12](12-memory.md)) |
 | `-fno-devirt` | keep every virtual call indirect |
 | `-ffibers` | enable `go` / `await` ([13](13-concurrency.md)) |

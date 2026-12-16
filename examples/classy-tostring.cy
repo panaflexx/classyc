@@ -55,9 +55,8 @@ int main() {
     printf("%s\n%s\n", line1, line2);
 
     // 2. Polymorphic pointers (virtual dispatch) + null pointer -> "null"
-    List<Entity *> *world = new List<Entity *>();
-    defer delete world;
-    world.Owns(true);
+    List<owned Entity *> *world = new List<owned Entity *>();
+    defer delete world;                        /* and its entities */
 
     world.Add(new Player("Ada", Vec2f(1.5f, 2.5f), 100));
     world.Add(new Npc("Merchant", Vec2f(10.0f, -3.0f)));

@@ -1,0 +1,1 @@
+int last_val(void) { return 40; }

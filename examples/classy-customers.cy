@@ -90,7 +90,7 @@ Map<int, Customer*>* load_customers(char *path) {
     /* `.ownsValues()` flips the value-ownership flag: releasing the map runs
        each Customer's destructor (freeing its owned String fields, including
        the nested Address) in addition to releasing the Map's own table. */
-    Map<int, Customer*>* db = (new Map<int, Customer*>())->OwnsValues();
+    Map<int, owned Customer*>* db = new Map<int, owned Customer*>();
 
     /* for-in over a dict array binds (index, element-as-dict). */
     int n = 0;
@@ -105,7 +105,7 @@ Map<int, Customer*>* load_customers(char *path) {
            dict no longer has to outlive it. */
         Customer* c = new Customer();
         *c = (Customer)? rec;
-        db->Set(c->id, c);
+        db->Set(c->id, move c);
         n = n + 1;
     }
     printf("loaded %d customers from %s\n", n, path);

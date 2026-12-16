@@ -55,3 +55,5 @@ int main() {
     printf("(shapes intentionally leaked -- atexit sweep must not crash)\n");
     return failed;
 }
+
+/* MEM-ALIVE: the collection is leaked on purpose: the test is that exit survives it. */

@@ -64,11 +64,11 @@
            ~Transaction()                    // ROLLBACK if commit() never ran
 
        QueryBuilder<T>   LINQ-style fluent SELECT builder -> typed entities
-           new QueryBuilder<T>(db, table)
+           QueryBuilder<T>(db, table)
            .Where(col, op, value).OrderBy(col).OrderByDesc(col)
            .Take(n).Skip(n).Select(cols)
            .BuildSelectSql()   -> String
-           .ToList()           -> List<T*>*   // owning; `defer delete`
+           .ToList()           -> List<owned T*>*   // owning; `defer delete`
            .FirstOrDefault()   -> T*          // heap entity or NULL
            .Count() / .Any()   -> int
        // T must provide: T() and void bindRow(dict). See EntityOps<T>.
@@ -786,26 +786,27 @@ class EntityOps<T> {
    ── Quick start ──────────────────────────────────────────────────────────
 
        // T must satisfy the EntityOps<T> contract (default ctor + bindRow).
-       owned auto adults = new QueryBuilder<User>(db, "Users")
+       owned auto adults = QueryBuilder<User>(db, "Users")
            .Where("age", ">", "18")
            .OrderBy("name")
            .Take(10)
-           .ToList();                // -> List<User*>* (owns its User*)
+           .ToList();                // -> List<owned User*>*
        defer delete adults;          // frees the list AND every User
 
        for (auto u in adults)
            printf("%s (%d)\n", (char*)u->name, u->age);
 
-       User* first = new QueryBuilder<User>(db, "Users")
+       User* first = QueryBuilder<User>(db, "Users")
            .Where("age", ">", "18").OrderBy("age").FirstOrDefault();
        defer delete first;           // may be NULL; delete NULL is a no-op
 
-       int n = new QueryBuilder<User>(db, "Users")
+       int n = QueryBuilder<User>(db, "Users")
            .Where("active", "=", "1").Count();
 
    ── API ──────────────────────────────────────────────────────────────────
 
-       new QueryBuilder<T>(db, tableName)
+       QueryBuilder<T>(db, tableName)   // a value: `new` would leave the builder
+                                        // to be deleted after the chain
        .Where(col, op, value)   // ANDs successive calls; value is quoted
        .OrderBy(col)            // ASC; repeatable (comma-joined)
        .OrderByDesc(col)        // DESC
@@ -813,7 +814,7 @@ class EntityOps<T> {
        .Skip(n)                 // OFFSET n
        .Select(cols)            // projection (default "*")
        .BuildSelectSql()        -> String   // the composed SQL
-       .ToList()                -> List<T*>* // owning; caller deletes
+       .ToList()                -> List<owned T*>* // owning; caller deletes
        .FirstOrDefault()        -> T*        // heap entity or NULL
        .Count()                 -> int       // SELECT COUNT(*) with WHERE
        .Any()                   -> int       // Count() > 0
@@ -912,20 +913,20 @@ class QueryBuilder<T> {
 
     /* Execute the composed SELECT and materialise an owning List<T*>.
        Each row becomes a heap T (default ctor + bindRow); the returned list
-       `.owns()` them, so `delete list` frees the list and every T.  We build
+       own them (`List<owned T*>`), so `delete list` frees the list and every T.  We build
        the entity inline rather than via EntityOps<T> so that read-only
        entities need only implement T() and bindRow(dict) — not the full
        write-side (save/update/delete) metadata contract. */
-    List<T*>* ToList() {
+    List<owned T*>* ToList() {
         String sql = this->BuildSelectSql();
         List<dict>* rows = this->db->Query(sql);
-        List<T*>* result = new List<T*>().Owns();
+        List<owned T*>* result = new List<owned T*>();
         if (!rows) return result;
         defer delete rows;
         for (int i = 0; i < rows->Count(); i++) {
             T* e = new T();
             e->bindRow(rows->Get(i));
-            result->Add(e);
+            result->Add(move e);
         }
         return result;
     }

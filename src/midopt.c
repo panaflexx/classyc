@@ -1794,6 +1794,14 @@ static void midopt_check_div (c2m_ctx_t c2m_ctx, node_t n, struct midopt_env *en
   lhs = NL_HEAD (n->u.ops);
   rhs = lhs != NULL ? NL_NEXT (lhs) : NULL;
   e = n->attr;
+  /* Only integer division traps.  (In `3.0 / 2` the constant 2 has been
+     converted to double in place but keeps its int type, so its integer
+     value can't be read.) */
+  {
+    struct type *opt = e == NULL ? NULL
+                       : (n->code == N_DIV_ASSIGN || n->code == N_MOD_ASSIGN) ? e->type2 : e->type;
+    if (opt == NULL || !integer_type_p (opt)) return;
+  }
   if (!midopt_expr_ival (env, rhs, &lo, &hi)) return;
   /* Only report when the divisor is *exactly* zero on all paths. */
   if (lo == 0 && hi == 0)

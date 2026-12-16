@@ -95,7 +95,7 @@ int main() {
 
     {
         dtor_count = 0;
-        List<Counter*>* owned = new List<Counter*>().Owns();
+        List<owned Counter*>* owned = new List<owned Counter*>();
         owned->Add(new Counter(1));
         owned->Add(new Counter(2));
         owned->Add(new Counter(3));
@@ -111,7 +111,7 @@ int main() {
 
     {
         dtor_count = 0;
-        List<Counter*>* owned = new List<Counter*>().Owns();
+        List<owned Counter*>* owned = new List<owned Counter*>();
         owned->Add(new Counter(10));
         owned->Add(new Counter(20));
         int before = dtor_count;
@@ -122,7 +122,7 @@ int main() {
 
     {
         dtor_count = 0;
-        List<Counter*>* c = new List<Counter*>().Owns();
+        List<owned Counter*>* c = new List<owned Counter*>();
         c->Add(new Counter(1));
         c->Add(new Counter(2));
         int before = dtor_count;

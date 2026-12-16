@@ -50,7 +50,7 @@ int main() {
     db->Execute("INSERT INTO Products (name, price) VALUES (?,?)", "sd", "Cherry", 3.00);
 
     printf("Adults (age > 18) ordered by name:\n");
-    owned auto adults = new QueryBuilder<User>(db, "Users")
+    owned auto adults = QueryBuilder<User>(db, "Users")
         .Where("age", ">", "18")
         .OrderBy("name")
         .ToList();
@@ -61,13 +61,13 @@ int main() {
     }
 
     printf("\nActive adults count: %d (expected 2)\n",
-        new QueryBuilder<User>(db, "Users")
+        QueryBuilder<User>(db, "Users")
             .Where("age", ">", "18")
             .Where("active", "=", "1")
             .Count());
 
     printf("\nFirst adult by age:\n");
-    User* first = new QueryBuilder<User>(db, "Users")
+    User* first = QueryBuilder<User>(db, "Users")
         .Where("age", ">", "18")
         .OrderBy("age")
         .FirstOrDefault();
@@ -75,17 +75,17 @@ int main() {
     if (first) printf("  %s (age %d)\n", (char*)first->name, first->age);
 
     printf("\nAny minors? %d (expected 1)\n",
-        new QueryBuilder<User>(db, "Users").Where("age", "<", "18").Any());
+        QueryBuilder<User>(db, "Users").Where("age", "<", "18").Any());
 
     printf("\nPagination (skip 1, take 2) by name:\n");
-    owned auto page = new QueryBuilder<User>(db, "Users")
+    owned auto page = QueryBuilder<User>(db, "Users")
         .OrderBy("name").Skip(1).Take(2).ToList();
     defer delete page;
     for (int i = 0; i < page->Count(); i++)
         printf("  - %s\n", (char*)page->Get(i)->name);
 
     printf("\nCheap products (< $2.00) by price:\n");
-    owned auto cheap = new QueryBuilder<Product>(db, "Products")
+    owned auto cheap = QueryBuilder<Product>(db, "Products")
         .Where("price", "<", "2.00")
         .OrderBy("price")
         .ToList();

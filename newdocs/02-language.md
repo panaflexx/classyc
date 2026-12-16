@@ -19,7 +19,7 @@ ClassyC uses **Option 1** (C#-style dot calls, C-style free functions):
 
 - **Types and everything after `.` are `PascalCase`**: classes, interfaces,
   enums, fields, properties, and every method on classes and built-in types
-  (`e.Message`, `xs.Count()`, `xs.Owns()`, `s.Trim()`, `s.StartsWith()`,
+  (`e.Message`, `xs.Count()`, `xs.Add()`, `s.Trim()`, `s.StartsWith()`,
   `d.Length()`, `d.Type()`, `File.ReadText()`, `db.Query()`, `ch.Send()`).
 - **Free C functions and language operators stay lowercase**: `printf`,
   `strlen`, `json()`, `nameof()`, `typeof()`, `typeinfo()`, and the

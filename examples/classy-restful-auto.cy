@@ -34,7 +34,7 @@
 #include "list.h"
 
 int row_is_active(dict r) { return (int)(long)r.active != 0; }
-String col_eq_placeholder(String k) { return detach (k + "=?"); }
+String col_eq_placeholder(String k) { return k + "=?"; }
 
 /* ── value class for (User) cast binding ─────────────────────────────── */
 class User {
@@ -78,14 +78,15 @@ Map<String, String>* parse_query(String qs) {
     /* Pythonic: split on "&", iterate pairs — replaces manual while+find loop.
        s.split(delim) -> List<String>* (heap); defer delete cleans it up. */
     List<String>* pairs = qs.Split("&");
+    defer delete pairs;
     for (auto pair in pairs) {
         int eq = pair.IndexOf("=");
         if (eq >= 0) {
             String k = pair.Substr(0, eq);
             String v = pair.Substr(eq + 1, (int)pair.Length() - eq - 1);
-            m->Set(k.Trim().Detach(), v.Trim().Detach());
+            m->Set(k.Trim(), v.Trim());
         } else if (!pair.Empty()) {
-            m->Set(pair.Trim().Detach(), "".Detach());
+            m->Set(pair.Trim(), "");
         }
     }
     return m;
@@ -97,8 +98,8 @@ class Request {
     Map<String, String>* queryParams;   /* parsed once, O(1) lookup, insertion-order iter */
 
     Request(String m, String p, String q, String bodyJson) {
-        this.method = m.Trim().Upper().Detach();
-        this.path   = p.Trim().Lower().Detach();
+        this.method = m.Trim().Upper();
+        this.path   = p.Trim().Lower();
         this.body = json(bodyJson);
         this.queryParams = parse_query(q);
     }
@@ -131,7 +132,7 @@ class Response {
     String statusText, body;
 
     Response(int st, String txt, String b) {
-        this.status = st; this.statusText = txt; this.body = b.Detach();
+        this.status = st; this.statusText = txt; this.body = b;
     }
     void Print() {
         printf("HTTP/1.1 %d %s\nContent-Type: application/json\n"
@@ -211,6 +212,7 @@ class UsersController {
                 "SELECT COUNT(*) AS n FROM users");
         }
         if (!rows) return resp_bad("query failed");
+        defer delete rows;
         int total = 0;
         if (cnt != 0 && "n" in cnt)
             total = (int)(long)cnt.n;
@@ -228,7 +230,6 @@ class UsersController {
                 "limit": limit,
                 "data":  data.ToDict()
             };
-            defer delete env;
             return resp_ok(env.Json());
         }
         catch (Exception e) {
@@ -289,7 +290,6 @@ class UsersController {
             "i", (int)new_id);
         if (!fresh) {
             dict created = { "id": (int)new_id };
-            defer delete created;
             return resp_created(created.Json());
         }
         return resp_created(fresh->Get(0).Json());
@@ -308,9 +308,8 @@ class UsersController {
         if (keys->IsEmpty()) return resp_bad("no fields to update");
 
         /* Lambda Map: String→String (T→T), builds "col=?" from each key.
-           detach is required: the concatenation is allocated in Map's arena,
-           which is reclaimed when Map returns — detach escapes it to the heap
-           so the strings survive in `parts` for the join() below. */
+           The returned String passes to Map, and the result list holds a
+           reference to each. */
         auto parts = keys->Map(col_eq_placeholder);
 
         String sql = "UPDATE users SET " + parts.Join(",") + " WHERE id=?";

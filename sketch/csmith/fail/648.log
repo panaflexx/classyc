@@ -1,0 +1,8 @@
+== -O3 rc=0
+  [mir-gen] func_25: 119 ms, 6795 insns
+  [mir-gen] func_53: 120 ms, 8003 insns
+  [mir-gen] main: 55 ms, 4100 insns
+1c1
+< checksum = 61F9ABF0
+---
+> checksum = 15F6306

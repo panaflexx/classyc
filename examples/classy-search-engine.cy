@@ -73,7 +73,7 @@ String intern_word(const char* s, int len) {
 }
 
 /* MAP: scan a document body and emit (term, docId) for every word. */
-void map_doc(Doc* d, List<Posting*>* out) {
+void map_doc(Doc* d, List<owned Posting*>* out) {
     const char* p = d->body;
     int i = 0;
     while (p[i] != 0) {
@@ -99,12 +99,12 @@ List<Term*>* reduce_postings(List<Posting*>* postings) {
     });
 
     /* This list OWNS the Terms it creates — deleting it runs ~Term() on each. */
-    List<Term*>* index = new List<Term*>().Owns();
+    List<owned Term*>* index = new List<owned Term*>();
     Term* cur = NULL;
     for (auto post in postings) {
         if (cur == NULL || strcmp(cur->word, post->term) != 0) {
-            cur = new Term(post->term);
-            index->Add(cur);
+            index->Add(new Term(post->term));
+            cur = index->Last();   /* the list owns it; `cur` borrows */
         }
         cur->docIds->Add(post->docId);
     }
@@ -153,7 +153,7 @@ List<Hit*>* search(List<Term*>* index, int nDocs, String query) {
     }
 
     /* This list OWNS its Hits — `delete hits` will reclaim them all. */
-    List<Hit*>* hits = new List<Hit*>().Owns();
+    List<owned Hit*>* hits = new List<owned Hit*>();
     for (int d = 0; d < nDocs; d++)
         if (tf[d] > 0) hits->Add(new Hit(d, matched[d] * 1000 + tf[d]));
     free(tf);
@@ -189,7 +189,7 @@ int main() {
 
     /* ── Corpus ─────────────────────────────────────────────────────────── */
     /* corpus OWNS its Docs — `delete corpus` runs ~Doc() on each. */
-    List<Doc*>* corpus = new List<Doc*>().Owns();
+    List<owned Doc*>* corpus = new List<owned Doc*>();
     corpus->Add(new Doc(0, "Rust",
         "Rust is a fast systems programming language focused on memory "
         "safety without a garbage collector."));
@@ -210,7 +210,7 @@ int main() {
 
     /* ── MAP ────────────────────────────────────────────────────────────── */
     /* postings OWNS its Postings — `delete postings` reclaims them all. */
-    List<Posting*>* postings = new List<Posting*>().Owns();
+    List<owned Posting*>* postings = new List<owned Posting*>();
     for (auto d in corpus) map_doc(d, postings);
     printf("MAP    emitted %d (term, doc) postings.\n", postings->Count());
 

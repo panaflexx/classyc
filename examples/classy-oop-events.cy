@@ -119,9 +119,9 @@ class Slider : Widget {
 typedef Widget *WidgetP;
 
 class Form {
-    List<WidgetP> *Widgets;
-    Form() { Widgets = new List<WidgetP>(); Widgets.Owns(); }
-    void Add(Widget *w) { Widgets.Add(w); }
+    List<owned WidgetP> *Widgets;
+    Form() { Widgets = new List<owned WidgetP>(); }
+    void Add(owned Widget *w) { Widgets.Add(move w); }
     Widget *Find(String id) {
         for (WidgetP w in Widgets) if (strcmp(w.Id, id) == 0) return w;
         return 0;

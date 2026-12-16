@@ -320,9 +320,11 @@ Memory has four composable layers (all opt-in except `String` management):
 2. **Class values & collections**: deep-copy on copy, elided to moves on last
    use (`values.c`), destroyed LIFO at scope exit. Move-only classes (those with
    destructors, collections, or `Event`s) require `move`.
-3. **Heap pointers**: `defer delete p;`, collection `.Owns()`, or
-   `owned` / `move` / `readonly` checked by the CFG ownership pass (with
-   optional `-fauto-release`).
+3. **Heap pointers**: one owner per object, written in the code: `delete` /
+   `defer delete`, `owned` bindings and parameters (a plain parameter
+   borrows; handing over is `move x`), and owning collections
+   (`List<owned T*>`), all checked by the CFG ownership pass.
+   `CY_MEM_STATS=check` fails a run that leaves anything alive at exit.
 4. **Escape hatches**: `detach` and `unowned` when handing memory to C.
 
 Details: [`08-exceptions.md`](newdocs/08-exceptions.md),

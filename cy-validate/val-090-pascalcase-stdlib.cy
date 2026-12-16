@@ -81,7 +81,6 @@ int main() {
 
     /* 3. dict.Length() / Count() / Type() / Json() */
     dict cfg = { "type": "web", "length": 42, "items": [10, 20, 30] };
-    defer delete cfg;
     check(cfg.Length() == 3 && cfg.Count() == 3, "dict.Length() / Count()");
     check(cfg.items.Length() == 3, "dict array Length()");
     check(cfg.Type() == DICT_OBJECT && cfg.items.Type() == DICT_ARRAY, "dict.Type()");
@@ -89,35 +88,31 @@ int main() {
           "bare dict key 'type' unaffected by .Type()");
     check((int)cfg.length == 42, "bare dict key 'length' unaffected by .Length()");
     dict tiny = { "a": 1 };
-    defer delete tiny;
     check(tiny.Json() == "{\"a\":1}", "dict.Json()");
 
-    /* 4. List / Map / Set Owns() / OwnsValues() / OwnsKeys() */
+    /* 4. List<owned T*> / Map<K, owned V*> / Set<owned T*> */
     g_dtors = 0;
     {
-        auto boxes = List<Box*>();
-        boxes.Owns();
+        auto boxes = List<owned Box*>();
         boxes.Add(new Box(1));
         boxes.Add(new Box(2));
     }
-    check(g_dtors == 2, "List.Owns() destroys elements");
+    check(g_dtors == 2, "List<owned T*> destroys elements");
 
     g_dtors = 0;
     {
-        auto m = Map<String, Box*>();
-        m.OwnsValues();
+        auto m = Map<String, owned Box*>();
         m["a"] = new Box(3);
         m["b"] = new Box(4);
     }
-    check(g_dtors == 2, "Map.OwnsValues() destroys values");
+    check(g_dtors == 2, "Map<K, owned V*> destroys values");
 
     g_dtors = 0;
     {
-        auto st = Set<Box*>();
-        st.Owns();
+        auto st = Set<owned Box*>();
         st.Add(new Box(5));
     }
-    check(g_dtors == 1, "Set.Owns() destroys elements");
+    check(g_dtors == 1, "Set<owned T*> destroys elements");
 
     /* 5. C-array sequence methods in PascalCase + List<int>* param .Count() */
     int nums[4] = { 1, 2, 3, 4 };

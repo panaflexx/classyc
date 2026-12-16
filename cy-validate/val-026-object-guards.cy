@@ -24,14 +24,15 @@ void check(int cond, const char *label) {
 class Box { int v; Box(int a){v=a;} ~Box(){} };
 
 /* Frees the object but does NOT null the caller's local. */
-void dispose(Box *b) { delete b; }
+void dispose(owned Box *b) { delete b; }
 
 /* p conditionally disposed via dispose() -> MaybeOwned at the deref, p not
    nulled: only the object-liveness guard can catch the UAF on cond==1. */
 int cond_use(int cond) {
     Box *p = new Box(5);
-    if (cond) dispose(p);
+    if (cond) dispose(move p);   /* p stays a (now dangling) alias */
     int r = p->v;
+    if (!cond) delete p;
     return r;
 }
 

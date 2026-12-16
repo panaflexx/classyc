@@ -11,6 +11,10 @@
 #
 # First match wins.  Files without a directive default to pass.
 #
+# Memory: every program runs with CY_MEM_STATS=check, so one that leaves a
+# String, dict or `new` object alive at exit fails (exit 70) unless it says
+# `MEM-ALIVE: reason` in a comment (a deliberate leak).
+#
 # Hard-coded skips (no @expect required): webmain.cy (multi-TU server).
 # Special env: classy-docsearch.cy runs with DOCSEARCH_BATCH=1 DOCSEARCH_MAX=80.
 #
@@ -36,6 +40,7 @@ SEGFAULTS=()
 PROBLEMS=()
 SKIPPED=()
 UNEXPECTED=()
+LEAKED=()
 PASSED=0
 
 expectation_for() {
@@ -72,6 +77,12 @@ run_one() {
     local base extra
     base=$(basename "$example")
     extra=$(flags_for "$example")
+    # memory alive at exit fails a passing example (exit 70) unless MEM-ALIVE
+    if [ "$expect" = "pass" ] && ! grep -q 'MEM-ALIVE:' "$example"; then
+        export CY_MEM_STATS=check
+    else
+        unset CY_MEM_STATS
+    fi
 
     # Docsearch: non-interactive smoke (tiny cap so the harness stays quick).
     if [ "$base" = "classy-docsearch.cy" ]; then
@@ -110,6 +121,8 @@ for example in examples/*.cy; do
         pass)
             if [ "$status" -eq 0 ]; then
                 PASSED=$((PASSED + 1))
+            elif [ "$status" -eq 70 ]; then
+                LEAKED+=("$example")
             elif [ "$crashed" -eq 1 ]; then
                 SEGFAULTS+=("$example (exit $status)")
             else
@@ -147,6 +160,15 @@ echo "  skipped:             ${#SKIPPED[@]}"
 echo "  problems:            ${#PROBLEMS[@]}"
 echo "  unexpected success:  ${#UNEXPECTED[@]}"
 echo "  unexpected crash:    ${#SEGFAULTS[@]}"
+echo "  leaked memory:       ${#LEAKED[@]}"
+
+if [ ${#LEAKED[@]} -gt 0 ]; then
+    echo ""
+    echo "LEAKED (memory alive at exit; CY_MEM_STATS=2 lists it):"
+    for example in "${LEAKED[@]}"; do
+        echo "  $example"
+    done
+fi
 
 if [ ${#PROBLEMS[@]} -gt 0 ]; then
     echo ""
@@ -183,7 +205,7 @@ if [ ${#SKIPPED[@]} -gt 0 ]; then
     done
 fi
 
-total_bad=$(( ${#PROBLEMS[@]} + ${#SEGFAULTS[@]} + ${#UNEXPECTED[@]} ))
+total_bad=$(( ${#PROBLEMS[@]} + ${#SEGFAULTS[@]} + ${#UNEXPECTED[@]} + ${#LEAKED[@]} ))
 # Cap at 255 for shell exit codes
 if [ "$total_bad" -gt 255 ]; then
     total_bad=255

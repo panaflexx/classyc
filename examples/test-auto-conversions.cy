@@ -15,7 +15,6 @@ int main() {
 
     /* ── List<T>.FromJson(dict array) — reverse of ToJsonArray ──────────── */
     dict d = json("{\"xs\":[10,20,30],\"tags\":[\"a\",\"bb\",\"ccc\"]}");
-    defer delete d;
 
     auto xs = List<int>.FromJson(d.xs);
     defer delete xs;

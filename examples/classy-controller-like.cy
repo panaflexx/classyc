@@ -45,27 +45,33 @@ class List<T> {
         this.capacity = cap > 0 ? cap : 8;
         this.data = (T*) malloc(sizeof(T) * this.capacity);
     }
-    ~List() { if (this.data) free((void*) this.data); }
+    ~List() {
+        for (int i = 0; i < this.length; i++) __destroy(this.data[i]);  /* String / dict elements */
+        if (this.data) free((void*) this.data);
+    }
 
     int  Count()    { return this.length; }
     int  IsEmpty()  { return this.length == 0; }
-    T    Get(int i) { return this.data[i]; }
-    void Set(int i, T item) { this.data[i] = item; }
+    T    Get(int i) { return __share(this.data[i]); }
+    void Set(int i, T item) { __destroy(this.data[i]); this.data[i] = item; __adopt(this.data[i]); }
 
     void Add(T item) {
         if (this.length >= this.capacity) {
             int nc = this.capacity * 2;
             T* nd = (T*) malloc(sizeof(T) * nc);
-            for (int i = 0; i < this.length; i++) nd[i] = this.data[i];
+            for (int i = 0; i < this.length; i++) nd[i] = move this.data[i];
             free((void*) this.data);
             this.data = nd; this.capacity = nc;
         }
-        this.data[this.length++] = item;
+        this.data[this.length] = item;
+        __adopt(this.data[this.length]);
+        this.length++;
     }
 
     void RemoveAt(int idx) {
         if (idx < 0 || idx >= this.length) return;
-        for (int i = idx; i < this.length - 1; i++) this.data[i] = this.data[i + 1];
+        __destroy(this.data[idx]);
+        for (int i = idx; i < this.length - 1; i++) this.data[i] = move this.data[i + 1];
         this.length--;
     }
 
@@ -209,10 +215,7 @@ class UsersController {
     }
 
     ~UsersController() {
-        /* The controller owns its rows: free each dict, then the list itself.
-           (List<dict> is the teaching generic above — its destructor frees the
-           backing array but not the dict elements, so we free those here.) */
-        for (int i = 0; i < this.db->Count(); i++) delete this.db->Get(i);
+        /* The list's destructor releases its dict rows (__destroy). */
         delete this.db;
     }
 
@@ -346,8 +349,7 @@ class UsersController {
         int idx = this->FindIndex(id);
         if (idx < 0)
             return resp_not_found(f"User {id}");
-        delete this.db->Get(idx);   // free the row's dict before dropping it
-        this.db->RemoveAt(idx);
+        this.db->RemoveAt(idx);     // releases the row's dict
         return resp_no_content();
     }
 };

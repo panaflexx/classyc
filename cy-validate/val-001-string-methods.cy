@@ -93,6 +93,7 @@ int main() {
     check(strcmp(parts->Get(0), "a") == 0, "split element 0");
     check(strcmp(parts->Get(3), "d") == 0, "split element 3");
     check(strcmp(parts->Join("|"), "a|b|c|d") == 0, "List<String>.Join()");
+    delete parts;
 
     /* concatenation + auto-cast (README 'auto-promotion') */
     int n = 42; bool b = 1; double pi = 3.5; char c = 'Q';

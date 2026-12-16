@@ -66,8 +66,8 @@ void sort_ints(int *xs, int n, Cmp cmp) {
 
 /* ---- callback registry: handlers own their closures ------------------- */
 class Registry {
-    Map<String, List<StrOp>*> *Handlers;
-    Registry() { Handlers = new Map<String, List<StrOp>*>(); Handlers.OwnsValues(); }
+    Map<String, owned List<StrOp>*> *Handlers;
+    Registry() { Handlers = new Map<String, owned List<StrOp>*>(); }
     ~Registry() { delete Handlers; }
     void On(String ev, StrOp h) {
         if (!Handlers.ContainsKey(ev)) Handlers[ev] = new List<StrOp>();

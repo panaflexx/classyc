@@ -66,7 +66,7 @@ int main() {
     check(strcmp(S.typeof(), "EloTier") == 0,        "1d  S.typeof()");
 
     printf("\n-- class field + accessors --\n");
-    owned auto grid = new List<Pilot*>().Owns();
+    owned auto grid = new List<owned Pilot*>();
     grid->Add(new Pilot(1, "AURORA", nova, 2140));
     grid->Add(new Pilot(2, "HEXFIRE", ember, 1912));
     grid->Add(new Pilot(3, "NULLCAT", voids, 1600));

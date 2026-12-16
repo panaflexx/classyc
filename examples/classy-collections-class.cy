@@ -80,7 +80,7 @@ int main() {
      * `library` owns every Track. `.owns()` flags the list so that deleting it
      * runs each Track's destructor and frees it. This is the ONLY collection
      * that owns these objects. */
-    auto library = new List<Track*>().Owns();
+    auto library = new List<owned Track*>();
     defer delete library;   // ← deletes the list AND every Track in it ✅
 
     library->Add(new Track(1, "Bohemian Rhapsody", "Queen",        354));

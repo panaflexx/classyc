@@ -151,6 +151,15 @@
  * Validation suite to grow alongside the pass: `cy-validate/val-020-..` etc.
  * ────────────────────────────────────────────────────────────────────── */
 
+/* -fno-ownership runs a reduced pass (ownership_run_lite) that keeps what
+   code generation depends on and reports nothing: every diagnostic this
+   file emits goes through these wrappers.  (A function-like macro does not
+   expand inside itself, so the inner names are the real functions.) */
+static int ow_mute_p;
+#define warning(...) (ow_mute_p ? (void) 0 : warning (__VA_ARGS__))
+#define error(...) (ow_mute_p ? (void) 0 : error (__VA_ARGS__))
+
+
 /* ────────────────────────────────────────────────────────────────────────
  * Planned data types — defined now to anchor the public shape, even though
  * only the entry point uses them in this first stage.
@@ -223,26 +232,14 @@ static const char *release_fn_for_acquire (const char *acquire) {
      transfer_delete handles the actual state transition, and the auto-
      release synthesizer builds an N_DELETE node rather than an N_CALL. */
   if (strcmp (acquire, "new")     == 0) return "delete";
-  /* A dict a brace literal or json (text) made: the binding owns the tree
-     and releases it with `delete d;` (dict_destroy). */
-  if (strcmp (acquire, "{...}")   == 0) return "delete";
-  if (strcmp (acquire, "json")    == 0) return "delete";
   return NULL;
 }
 
-/* How a leak message names the acquire: `new T(...)`, a dict literal,
-   `json(...)`, or the call `fn(...)`. */
+/* How a leak message names the acquire: `new T(...)` or the call `fn(...)`. */
 static const char *acquire_desc (const char *acquire, char *buf, size_t n) {
   if (acquire != NULL && strcmp (acquire, "new") == 0) return "`new T(...)`";
-  if (acquire != NULL && strcmp (acquire, "{...}") == 0) return "a dict literal";
   snprintf (buf, n, "`%s(...)`", acquire != NULL ? acquire : "?");
   return buf;
-}
-
-/* TRUE when the expression's checked type is a dict. */
-static int ow_expr_dict_p (node_t e) {
-  struct expr *x = e != NULL ? (struct expr *) e->attr : NULL;
-  return x != NULL && x->type != NULL && x->type->mode == TM_DICT;
 }
 
 /* If `init` is a C-runtime acquire call (e.g. `malloc(n)` or the cast form
@@ -261,15 +258,9 @@ static const char *acquire_fn_name_of_init (node_t init) {
      owns a fresh heap object that must be `delete`d.  We return the
      sentinel "new" so release_fn_for_acquire maps it to "delete". */
   if (init->code == N_NEW) return "new";
-  /* A dict brace literal (the check pass marks only dict bindings with one:
-     is_dict_acquire in check.c). */
-  if (init->code == N_LIST) return "{...}";
   if (init->code != N_CALL) return NULL;
   callee = NL_HEAD (init->u.ops);
   if (callee == NULL || callee->code != N_ID || callee->u.s.s == NULL) return NULL;
-  /* json (x) acquires only when it parses into a dict; json (obj) that
-     serializes to a String owns nothing here. */
-  if (strcmp (callee->u.s.s, "json") == 0 && !ow_expr_dict_p (init)) return NULL;
   return callee->u.s.s;
 }
 
@@ -312,70 +303,39 @@ static int ownership_node_has_ops (node_code_t code) {
  * tracked pointer is still treated as a possible escape — we'd rather miss
  * a leak than complain about a correct hand-off to a user destroyer.
  * ──────────────────────────────────────────────────────────────────────── */
+static const char *const non_retaining_names[] = {
+  "__str_from", "access", "atof", "atoi", "atol", "atoll", "bzero", "chdir",
+  "chmod", "explicit_bzero", "fgetc", "fgets", "fopen", "fprintf", "fputc",
+  "fputs", "fputws", "fread", "freopen", "fscanf", "fwrite", "getenv", "json",
+  "lstat", "memchr", "memcmp", "memcpy", "memmove", "memset", "mkdir", "open",
+  "opendir", "perror", "printf", "putchar", "puts", "qsort", "read",
+  "realpath", "remove", "rename", "rmdir", "setenv", "snprintf", "sprintf",
+  "sscanf", "stat", "strcasecmp", "strcat", "strchr", "strcmp", "strcoll",
+  "strcpy", "strcspn", "strdup", "strftime", "strlen", "strncat", "strncmp",
+  "strncpy", "strndup", "strnlen", "strpbrk", "strrchr", "strspn", "strstr",
+  "strtod", "strtof", "strtoimax", "strtol", "strtold", "strtoll", "strtoul",
+  "strtoull", "strtoumax", "unlink", "vfprintf", "vprintf", "vsnprintf",
+  "vsprintf", "write",
+};
+
+static int ow_strp_cmp (const void *k, const void *e) {
+  return strcmp ((const char *) k, *(const char *const *) e);
+}
+
+/* Read their pointer arguments and keep no reference to them (bsearch: this
+   runs for every call).  Output and formatting (printf family, puts,
+   fwrite, perror); string inspection, copy and conversion (strlen, strcmp,
+   strchr, strdup, atoi, strtol ...); memory fill and copy (memset, memcpy:
+   `memset (p, 0, sizeof *p); free (p);` in libvorbis and SQLite); buffered
+   reads into the caller's buffer (fread, fgets, sscanf, read); paths that
+   are only read (stat, mkdir, fopen, open, access ...); `__str_from` (a
+   char * made a String copies the bytes); `json` (parses or serializes
+   into fresh memory, so `dict d = json (text); free (text);` is fine).
+   Not here: strtok and putenv, which keep the pointer. */
 static int is_non_retaining_consumer (const char *fn) {
   if (fn == NULL) return 0;
-  /* Output / formatting — read pointer, don't retain. */
-  if (strcmp (fn, "printf")     == 0) return 1;
-  if (strcmp (fn, "fprintf")    == 0) return 1;
-  if (strcmp (fn, "sprintf")    == 0) return 1;
-  if (strcmp (fn, "snprintf")   == 0) return 1;
-  if (strcmp (fn, "vprintf")    == 0) return 1;
-  if (strcmp (fn, "vfprintf")   == 0) return 1;
-  if (strcmp (fn, "puts")       == 0) return 1;
-  if (strcmp (fn, "fputs")      == 0) return 1;
-  if (strcmp (fn, "fwrite")     == 0) return 1;
-  if (strcmp (fn, "putchar")    == 0) return 1;
-  if (strcmp (fn, "fputc")      == 0) return 1;
-  if (strcmp (fn, "perror")     == 0) return 1;
-  /* A char * made a String (check inserts it): the bytes are copied. */
-  if (strcmp (fn, "__str_from") == 0) return 1;
-  /* json (d) serializes a dict into a new String: it reads the tree and
-     keeps nothing. */
-  if (strcmp (fn, "json")       == 0) return 1;
-  /* String inspection / measurement. */
-  if (strcmp (fn, "strlen")     == 0) return 1;
-  if (strcmp (fn, "strnlen")    == 0) return 1;
-  if (strcmp (fn, "strcmp")     == 0) return 1;
-  if (strcmp (fn, "strncmp")    == 0) return 1;
-  if (strcmp (fn, "strcasecmp") == 0) return 1;
-  if (strcmp (fn, "strchr")     == 0) return 1;
-  if (strcmp (fn, "strrchr")    == 0) return 1;
-  if (strcmp (fn, "strstr")     == 0) return 1;
-  if (strcmp (fn, "strspn")     == 0) return 1;
-  if (strcmp (fn, "strcspn")    == 0) return 1;
-  /* Memory inspection (read-only on these args). */
-  if (strcmp (fn, "memcmp")     == 0) return 1;
-  if (strcmp (fn, "memchr")     == 0) return 1;
-  /* Fill / copy into a buffer: they write through the pointer but keep no
-     reference to it.  Without these, C's `memset (p, 0, sizeof *p); free (p);`
-     (libvorbis, SQLite) was reported as a double free. */
-  if (strcmp (fn, "memset")     == 0) return 1;
-  if (strcmp (fn, "memcpy")     == 0) return 1;
-  if (strcmp (fn, "memmove")    == 0) return 1;
-  if (strcmp (fn, "bzero")      == 0) return 1;
-  if (strcmp (fn, "explicit_bzero") == 0) return 1;
-  if (strcmp (fn, "strcpy")     == 0) return 1;
-  if (strcmp (fn, "strncpy")    == 0) return 1;
-  if (strcmp (fn, "strcat")     == 0) return 1;
-  if (strcmp (fn, "strncat")    == 0) return 1;
-  if (strcmp (fn, "qsort")      == 0) return 1;
-  /* Buffered I/O reads — they write into the user's buffer but don't
-     retain a pointer to it after returning. */
-  if (strcmp (fn, "fread")      == 0) return 1;
-  if (strcmp (fn, "fgets")      == 0) return 1;
-  if (strcmp (fn, "fgetc")      == 0) return 1;
-  if (strcmp (fn, "fscanf")     == 0) return 1;
-  if (strcmp (fn, "sscanf")     == 0) return 1;
-  if (strcmp (fn, "read")       == 0) return 1;
-  /* ClassyC builtins that read a pointer arg but never retain it.  `json` is
-     a special compiler-lowered call (parsed as an N_CALL to the builtin
-     `json` before codegen): `json(string)` parses a fresh dict OUT of the
-     input buffer (copying every leaf), and `json(dict)` serializes into a
-     fresh String.  In both forms the pointer argument is only read, so a
-     buffer passed to `json(...)` is still the caller's to free — without
-     this, `dict d = json(text); free(text);` is a spurious double-free. */
-  if (strcmp (fn, "json")       == 0) return 1;
-  return 0;
+  return bsearch (fn, non_retaining_names, sizeof (non_retaining_names) / sizeof (non_retaining_names[0]),
+                  sizeof (non_retaining_names[0]), ow_strp_cmp) != NULL;
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -650,6 +610,8 @@ static int subtree_adds_owned_ptr_to_decl (node_t n, node_t target) {
   return 0;
 }
 
+int owned_spec_mask (c2m_ctx_t c2m_ctx, const char *name);
+
 /* Per-function driver: find local/param declarations of an owns()-capable
  * generic collection, and warn if the function adds owned pointers to one
  * without ever calling owns()/ownsValues()/ownsKeys() on it. */
@@ -671,6 +633,7 @@ static void check_unowned_pointer_collection_decl (c2m_ctx_t c2m_ctx, node_t spe
       && find_class_protocol_method (c2m_ctx, class_tag, "OwnsValues", 0, POS (spec_decl)) == NULL
       && find_class_protocol_method (c2m_ctx, class_tag, "OwnsKeys", 0, POS (spec_decl)) == NULL)
     return; /* not an Owns()-capable collection (e.g. a hand-rolled class List<T>) */
+  if (owned_spec_mask (c2m_ctx, cname) != 0) return; /* List<owned T*> */
   if (!subtree_adds_owned_ptr_to_decl (body, spec_decl)) return;
   if (subtree_calls_owns_on_decl (body, spec_decl)) return;
   if (subtree_calls_owns_chained (SPEC_DECL_INIT (spec_decl))) return;
@@ -678,15 +641,44 @@ static void check_unowned_pointer_collection_decl (c2m_ctx_t c2m_ctx, node_t spe
   if (subtree_forin_deletes_element_of_decl (body, spec_decl)) return;
   name = ownership_spec_decl_name (spec_decl);
   warning (c2m_ctx, POS (spec_decl),
-           "collection `%s` never calls .Owns()/.OwnsValues()/.OwnsKeys(): its "
+           "collection `%s` holds new objects but doesn't own them: its "
            "pointer elements will never be freed\n"
-           "  hint: add `.Owns()`, or ignore if `%s` is a non-owning view",
+           "  hint: declare it `List<owned T*>` (`Map<K, owned V*>`), or ignore if `%s` "
+           "is a non-owning view",
            name != NULL ? name : "?", name != NULL ? name : "it");
+}
+
+/* `.Owns()` / `.OwnsValues()` / `.OwnsKeys()` on a library collection: the
+   ownership belongs in the type, where calls can see it. */
+static void check_owns_call (c2m_ctx_t c2m_ctx, node_t call) {
+  node_t callee = NL_HEAD (call->u.ops), recv;
+  const char *m = callee_name_of (callee), *cname;
+  struct expr *e;
+  struct type *t;
+  if (m == NULL || (strcmp (m, "Owns") != 0 && strcmp (m, "OwnsValues") != 0
+                    && strcmp (m, "OwnsKeys") != 0))
+    return;
+  if (callee->code != N_FIELD && callee->code != N_DEREF_FIELD) return;
+  recv = NL_HEAD (callee->u.ops);
+  if (recv == NULL || (e = (struct expr *) recv->attr) == NULL || (t = e->type) == NULL) return;
+  if (t->mode == TM_PTR && t->u.ptr_type != NULL) t = t->u.ptr_type;
+  if (t->mode != TM_CLASS || (cname = class_type_name (t)) == NULL
+      || strncmp (cname, "__generic_", 10) != 0)
+    return;
+  warning (c2m_ctx, POS (call),
+           "`.%s()` is deprecated: put the ownership in the type\n"
+           "  hint: %s, so `Add` / `Set` take ownership and the analyzer sees it",
+           m,
+           strcmp (m, "OwnsKeys") == 0     ? "write `Map<owned K*, V>`"
+           : strcmp (m, "OwnsValues") == 0 ? "write `Map<K, owned V*>`"
+                                           : "write `List<owned T*>` (`Set<owned T*>`, "
+                                             "`Map<K, owned V*>`)");
 }
 
 static void check_unowned_pointer_collections_walk (c2m_ctx_t c2m_ctx, node_t n, node_t body) {
   if (n == NULL) return;
   if (n->code == N_SPEC_DECL) check_unowned_pointer_collection_decl (c2m_ctx, n, body);
+  if (n->code == N_CALL) check_owns_call (c2m_ctx, n);
   if (!ownership_node_has_ops (n->code)) return;
   for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
     check_unowned_pointer_collections_walk (c2m_ctx, c, body);
@@ -712,9 +704,18 @@ typedef enum {
   OS_DETACHED,           /* ownership transferred out (detach / return)      */
   OS_RELEASED,           /* explicitly released; any further use is UAF      */
   OS_MAYBE_OWNED,        /* join-point conflict between Owned and !Owned     */
+  OS_MAYBE_FREED,        /* MaybeOwned whose other paths freed it: owned on
+                            some paths, released on the rest.  Behaves as
+                            MaybeOwned (ow_maybe_owned_p); a use warns. */
   OS_MOVED,              /* consumed by `move`: the binding is dead — ANY use
                             (read or write) is an error.  At runtime the source
                             pointer was nulled; the new owner holds the value. */
+  OS_LENT,               /* still owned, but passed to a C function whose body
+                            we can't see: it may have kept the pointer.  Used
+                            and freed like Owned; never reported as a leak. */
+  OS_MAYBE_RELEASED,     /* alias-group members and holders only: the object
+                            was deleted on some paths reaching here and is
+                            still live on others */
 } owstate_t;
 
 /* Definite-assignment lattice (added for compile-time uninit-read detection).
@@ -736,7 +737,9 @@ static const char *owstate_name (owstate_t s) {
   case OS_DETACHED:    return "Detached";
   case OS_RELEASED:    return "Released";
   case OS_MAYBE_OWNED: return "MaybeOwned";
+  case OS_MAYBE_FREED: return "MaybeFreed";
   case OS_MOVED:       return "Moved";
+  case OS_LENT:        return "Lent";
   default:             return "?";
   }
 }
@@ -754,14 +757,30 @@ static const char *owstate_name (owstate_t s) {
  *     would falsely warn about a potential leak on the join.
  *   - Anything else (Owned vs Released, Owned vs Detached, …): conflict;
  *     widen to MaybeOwned so the user gets a path-sensitive diagnostic. */
+static int ow_maybe_owned_p (owstate_t s) { return s == OS_MAYBE_OWNED || s == OS_MAYBE_FREED; }
+
 static owstate_t state_meet (owstate_t a, owstate_t b) {
   if (a == b) return a;
+  /* Owned on some paths, freed on the others: a use may be after the free. */
+  if ((a == OS_OWNED || a == OS_RELEASED || a == OS_MAYBE_FREED || a == OS_UNOWNED)
+      && (b == OS_OWNED || b == OS_RELEASED || b == OS_MAYBE_FREED || b == OS_UNOWNED)
+      && (a == OS_MAYBE_FREED || b == OS_MAYBE_FREED
+          || (a == OS_OWNED && b == OS_RELEASED) || (a == OS_RELEASED && b == OS_OWNED)))
+    return a == OS_UNOWNED ? b : b == OS_UNOWNED ? a : OS_MAYBE_FREED;
   if (a == OS_UNOWNED) return b;
   if (b == OS_UNOWNED) return a;
   /* OS_MOVED is a "gone" state like OS_DETACHED for merge purposes: a binding
      that is Moved on one path and Detached/Released on another is simply gone.
      Moved meeting Owned is a genuine conflict (MaybeOwned) — e.g. a
      conditional move — so a later use is not flagged (it may still be live). */
+  /* Lent is Owned that a callee may have kept: with Owned it stays Lent (no
+     leak report, and a later free is fine); with a gone state it is gone. */
+  if ((a == OS_LENT && b == OS_OWNED) || (a == OS_OWNED && b == OS_LENT)) return OS_LENT;
+  if (a == OS_LENT || b == OS_LENT) {
+    owstate_t o = a == OS_LENT ? b : a;
+    if (o == OS_DETACHED || o == OS_MOVED || o == OS_RELEASED) return OS_DETACHED;
+    return OS_MAYBE_OWNED;
+  }
   {
     owstate_t na = (a == OS_MOVED) ? OS_DETACHED : a;
     owstate_t nb = (b == OS_MOVED) ? OS_DETACHED : b;
@@ -780,14 +799,6 @@ static da_state_t da_meet (da_state_t a, da_state_t b) {
   return DA_MAYBE;   /* INIT ⊓ UNINIT = MAYBE */
 }
 
-/* One key on a path into a dict tree: cfg.tags["a"][2] is "tags", "a", 2. */
-#define OW_DPATH_MAX 8
-typedef struct {
-  int kind;        /* 0: string key  1: integer index  2: not a constant */
-  const char *s;
-  long i;
-} ow_dkey_t;
-
 /* A tracked binding being analysed.  One slot per candidate per function. */
 typedef struct candidate {
   node_t      decl;          /* SPEC_DECL node (identity key) */
@@ -797,6 +808,7 @@ typedef struct candidate {
   pos_t       acquire_pos;   /* position of the declaration */
   owstate_t   state;         /* current per-path state */
   int         warned_p;      /* TRUE once we've emitted a diagnostic for it */
+  int         da_warned_p;   /* an (possibly) uninitialized-use warning was given */
   int         has_cleanup_p; /* TRUE if marked __attribute__((cleanup(fn))) */
   /* Sticky flag: set whenever the candidate's ownership was observed to
      escape on some path (return p; store-into-other-loc; call detaches it).
@@ -813,6 +825,33 @@ typedef struct candidate {
      ships ownership on its normal return.  returns_owned_p inference reads
      this flag so such functions are correctly summarised as owned-returning. */
   int         returned_p;
+  /* Handed to an `owned` parameter by `move` (still readable: an alias of
+     the new owner's object); deleting it would free someone else's object. */
+  int         handed_p;
+  /* `&x` appears in the function: x can change behind the analysis
+     (`*pp = null`), so its dereferences are never proven safe. */
+  int         addr_taken_p;
+  /* A parameter declared `owned`: the function must release it or hand it
+     on, like a `new` it made. */
+  int         owned_param_p;
+  /* Alias group (`Box *b = a;`): the index of the candidate that acquired
+     the object this one only ever copies (directly, through casts or other
+     members), or -1.  Releasing any member releases the whole group. */
+  int         alias_root;
+  /* A holder: a field of a local / a global that a call stored a borrowed
+     pointer into (`c.Remember (b)` keeping b in c.Last).  It joins the
+     source's alias group; a read after the group is released warns.
+     Never found by cand_lookup: DECL is the holder's own declaration. */
+  int         holder_p;
+  const char *holder_field;   /* field name, or NULL for a global */
+  node_t      holder_call;    /* the call that stores the pointer */
+  const char *holder_fn;      /* its callee's name */
+  int holder_closure_p;       /* a closure variable that captured the object */
+  int out_written_p;          /* `&x` passed only as an out parameter (see ow_out_store_src) */
+  int owned_by;               /* 1 + the candidate whose method took it (`l.Add (move x)`), or 0 */
+  node_t fb_decl;             /* a field borrow `b = x.F`: x's declaration ... */
+  const char *fb_field;       /* ... and F (every write to b copies x.F or null) */
+  int         holder_src;     /* candidate passed to it */
   /* Sticky flag: set when the *user* explicitly released this binding on
      some path (`delete p;` / `free(p)` / a ((releases)) call).  Gates the
      -fauto-release MaybeOwned relaxation: a binding that the user already
@@ -885,92 +924,7 @@ typedef struct candidate {
      defer frees only the last value): the leak is reported here. */
   int         overwrite_p;
   pos_t       overwrite_pos;
-  /* A dict view: `dict t = cfg.tags;` / `dict b = a;` names part (or all)
-     of a tree another tracked dict owns.  view_owner is the owner's
-     N_SPEC_DECL and view_path the keys from the owner's root.  A view is a
-     da_only candidate (it releases nothing); deleting the owner, or storing
-     over a key on its path, makes its state OS_RELEASED, so a later use is
-     the ordinary use-after-free error (worded by inval_kind). */
-  int         view_p;
-  node_t      view_owner;
-  int         view_len;
-  ow_dkey_t   view_path[OW_DPATH_MAX];
-  int         inval_kind;   /* 1: owner deleted  2: subtree replaced */
-  pos_t       inval_pos;
 } candidate_t;
-
-/* If E is a dict path, `root`, `root.k`, `root["k"]`, `root[2]`, ... with
-   every step on a dict, return root's declaration (an N_SPEC_DECL or
-   parameter) and fill KEYS / *LEN with the steps from the root.  Steps past
-   OW_DPATH_MAX are dropped and *TRUNC_P is set.  NULL when E is not one. */
-static node_t ow_dict_path (node_t e, ow_dkey_t *keys, int *len, int *trunc_p) {
-  ow_dkey_t rev[32];
-  int n = 0;
-  *len = 0;
-  *trunc_p = 0;
-  for (;;) {
-    while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
-    if (e == NULL) return NULL;
-    if (e->code == N_ID) break;
-    if ((e->code == N_FIELD || e->code == N_DEREF_FIELD || e->code == N_IND)
-        && ow_expr_dict_p (NL_HEAD (e->u.ops))) {
-      node_t k = NL_NEXT (NL_HEAD (e->u.ops));
-      ow_dkey_t key = {2, NULL, 0};
-      struct expr *ke = k != NULL ? (struct expr *) k->attr : NULL;
-      if (e->code != N_IND) {
-        if (k != NULL && k->code == N_ID) key.kind = 0, key.s = k->u.s.s;
-      } else if (k != NULL && k->code == N_STR) {
-        key.kind = 0, key.s = k->u.s.s;
-      } else if (ke != NULL && ke->const_p && ke->type != NULL && integer_type_p (ke->type)) {
-        key.kind = 1, key.i = (long) ke->c.i_val;
-      }
-      if (n == (int) (sizeof (rev) / sizeof (rev[0]))) return NULL;
-      rev[n++] = key;
-      e = NL_HEAD (e->u.ops);
-      continue;
-    }
-    return NULL;
-  }
-  for (int i = 0; i < n; i++) {
-    if (*len == OW_DPATH_MAX) { *trunc_p = 1; break; }
-    keys[(*len)++] = rev[n - 1 - i];
-  }
-  return id_resolves_to_decl (e);
-}
-
-/* Two path keys that certainly name the same slot (both constant). */
-static int ow_dkey_same_p (const ow_dkey_t *a, const ow_dkey_t *b) {
-  if (a->kind != b->kind || a->kind == 2) return 0;
-  return a->kind == 0 ? strcmp (a->s, b->s) == 0 : a->i == b->i;
-}
-
-/* TRUE for a candidate that owns a dict tree (a brace literal, json (text)
-   or new dict): views of it are tracked. */
-static int ow_dict_owner_p (const candidate_t *c) {
-  node_t d = c->decl;
-  decl_t dd = d != NULL ? (decl_t) d->attr : NULL;
-  return !c->view_p && !c->da_only_p && c->release_fn != NULL
-         && strcmp (c->release_fn, "delete") == 0 && dd != NULL
-         && dd->decl_spec.type != NULL && dd->decl_spec.type->mode == TM_DICT;
-}
-
-/* Resolve a dict path's root to the owning tree: ROOT is an owner (path
-   unchanged) or a view (its path goes in front).  Returns the owner's decl,
-   or NULL when the root is untracked or the path doesn't fit. */
-static node_t ow_dict_resolve (candidate_t *a, size_t n, node_t root,
-                               ow_dkey_t *keys, int *len, int *trunc_p) {
-  for (size_t i = 0; i < n; i++) {
-    if (a[i].decl != root) continue;
-    if (ow_dict_owner_p (&a[i])) return root;
-    if (!a[i].view_p || a[i].view_owner == NULL) return NULL;
-    if (a[i].view_len + *len > OW_DPATH_MAX) { *trunc_p = 1; return NULL; }
-    memmove (keys + a[i].view_len, keys, (size_t) *len * sizeof (*keys));
-    memcpy (keys, a[i].view_path, (size_t) a[i].view_len * sizeof (*keys));
-    *len += a[i].view_len;
-    return a[i].view_owner;
-  }
-  return NULL;
-}
 
 DEF_VARR (candidate_t);
 
@@ -1048,11 +1002,33 @@ static int cand_lookup (flowctx_t *ctx, node_t decl) {
   if (decl == NULL) return -1;
   n = VARR_LENGTH (candidate_t, ctx->cands);
   for (size_t i = 0; i < n; i++)
-    if (VARR_ADDR (candidate_t, ctx->cands)[i].decl == decl) return (int) i;
+    if (VARR_ADDR (candidate_t, ctx->cands)[i].decl == decl
+        && !VARR_ADDR (candidate_t, ctx->cands)[i].holder_p)
+      return (int) i;
   return -1;
 }
 
 /* Save / restore / merge state across a branch split. */
+/* Meet for candidate C.  A second name for an object (an alias-group member
+   or a holder) never owns it, so Released on one path and live on another
+   is "may dangle", not "gone". */
+static int ow_second_name_p (const candidate_t *c) {
+  return c->alias_root >= 0 || c->holder_p || c->fb_decl != NULL;
+}
+static owstate_t state_meet_c (const candidate_t *c, owstate_t a, owstate_t b) {
+  if (ow_second_name_p (c)) {
+    if (a == b) return a;
+    if (a == OS_UNOWNED) return b;
+    if (b == OS_UNOWNED) return a;
+    int ra = a == OS_RELEASED || a == OS_MAYBE_RELEASED, rb = b == OS_RELEASED || b == OS_MAYBE_RELEASED;
+    int la = a == OS_DETACHED || a == OS_MOVED || a == OS_MAYBE_RELEASED;
+    int lb = b == OS_DETACHED || b == OS_MOVED || b == OS_MAYBE_RELEASED;
+    if ((ra || la) && (rb || lb) && (ra || rb)) return OS_MAYBE_RELEASED;
+    if (a == OS_MAYBE_RELEASED || b == OS_MAYBE_RELEASED) return OS_MAYBE_OWNED;
+  }
+  return state_meet (a, b);
+}
+
 static void state_snapshot (flowctx_t *ctx, owstate_t *out) {
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
   size_t n = VARR_LENGTH (candidate_t, ctx->cands);
@@ -1066,7 +1042,7 @@ static void state_restore (flowctx_t *ctx, const owstate_t *in) {
 static void state_merge_from (flowctx_t *ctx, const owstate_t *other) {
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
   size_t n = VARR_LENGTH (candidate_t, ctx->cands);
-  for (size_t i = 0; i < n; i++) a[i].state = state_meet (a[i].state, other[i]);
+  for (size_t i = 0; i < n; i++) a[i].state = state_meet_c (&a[i], a[i].state, other[i]);
 }
 
 /* Mid-loop conservative widening: collapse Owned to MaybeOwned for every
@@ -1213,38 +1189,6 @@ static void collect_candidates (c2m_ctx_t c2m_ctx, node_t n, VARR (candidate_t) 
         collected = 1;
       }
     }
-    /* Dict view: a dict local initialized from a path into a tracked tree
-       (`dict t = cfg.tags;`, `dict b = a;`, `dict r = t.rows[0];`). */
-    if (!collected && d != NULL && !d->unowned_p
-        && d->scope != NULL && d->scope != top_scope
-        && d->decl_spec.type != NULL && d->decl_spec.type->mode == TM_DICT
-        && !d->decl_spec.static_p && !d->decl_spec.thread_local_p) {
-      ow_dkey_t keys[OW_DPATH_MAX];
-      int len, trunc_p;
-      const char *name = ownership_spec_decl_name (n);
-      node_t root = ow_dict_path (SPEC_DECL_INIT (n), keys, &len, &trunc_p);
-      node_t owner = root == NULL ? NULL
-                     : ow_dict_resolve (VARR_ADDR (candidate_t, out), VARR_LENGTH (candidate_t, out),
-                                        root, keys, &len, &trunc_p);
-      if (owner != NULL && name != NULL) {
-        candidate_t c;
-        memset (&c, 0, sizeof (c));
-        c.decl        = n;
-        c.name        = name;
-        c.acquire_fn  = "<view>";
-        c.release_fn  = NULL;
-        c.acquire_pos = POS (n);
-        c.state       = OS_UNOWNED;
-        c.da_state    = DA_INIT;
-        c.da_only_p   = 1;
-        c.view_p      = 1;
-        c.view_owner  = owner;
-        c.view_len    = len;
-        memcpy (c.view_path, keys, (size_t) len * sizeof (keys[0]));
-        VARR_PUSH (candidate_t, out, c);
-        collected = 1;
-      }
-    }
     /* Definite-assignment path: track local pointer bindings that are not
        already ownership candidates.  This is how `int *p;` without an
        initializer is recognised so a later `*p` can warn (and gen can
@@ -1308,6 +1252,19 @@ static void collect_candidates (c2m_ctx_t c2m_ctx, node_t n, VARR (candidate_t) 
    2. They participate in transfer_call / transfer_assign exactly like
       heap-acquire candidates, so `free(p)` on a parameter is recognized
       as a release and the function gets ((releases)) inferred. */
+/* TRUE when PARAM is declared `owned` (__attribute__((owned))). */
+static int param_declared_owned_p (node_t param) {
+  node_t attrs = param != NULL && param->code == N_SPEC_DECL ? SPEC_DECL_ATTRS (param) : NULL;
+  if (attrs == NULL || attrs->code != N_LIST) return FALSE;
+  for (node_t a = NL_HEAD (attrs->u.ops); a != NULL; a = NL_NEXT (a)) {
+    node_t name = a->code == N_ATTR ? NL_HEAD (a->u.ops) : NULL;
+    if (name != NULL && name->code == N_ID && name->u.s.s != NULL
+        && strcmp (name->u.s.s, "owned") == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
 static void collect_param_candidates (c2m_ctx_t c2m_ctx, node_t func_def,
                                       VARR (candidate_t) *out) {
   (void) c2m_ctx;
@@ -1321,11 +1278,7 @@ static void collect_param_candidates (c2m_ctx_t c2m_ctx, node_t func_def,
     if (p->code != N_SPEC_DECL) continue;
     decl_t pd = (decl_t) p->attr;
     if (pd == NULL) continue;
-    /* A dict parameter is a pointer to a tree: a callee that deletes it
-       releases the caller's dict, the same as a pointer parameter. */
-    if (pd->decl_spec.type == NULL
-        || (pd->decl_spec.type->mode != TM_PTR && pd->decl_spec.type->mode != TM_DICT))
-      continue;
+    if (pd->decl_spec.type == NULL || pd->decl_spec.type->mode != TM_PTR) continue;
     /* Skip the implicit `this` receiver of class methods. */
     node_t declr = SPEC_DECL_DECL (p);
     if (declr == NULL || declr->code != N_DECL) continue;
@@ -1338,14 +1291,13 @@ static void collect_param_candidates (c2m_ctx_t c2m_ctx, node_t func_def,
     c.decl         = p;
     c.name         = id->u.s.s != NULL ? id->u.s.s : "<param>";
     c.acquire_fn   = "<param>";
-    c.release_fn   = pd->decl_spec.type->mode == TM_DICT
-                     ? "delete"  /* a dict is released by `delete` */
-                     : "free";   /* assume free for diag strings; actual release
-                                    is inferred from how the body treats it */
+    c.release_fn   = "free";   /* assume free for diag strings; actual release
+                                  is inferred from how the body treats it */
     c.acquire_pos  = POS (p);
     c.state        = OS_OWNED; /* assume caller passed ownership */
     c.param_p      = 1;
     c.param_pos    = pos;
+    c.owned_param_p = param_declared_owned_p (p);
     c.da_state     = DA_INIT; /* parameters are inputs, considered defined */
     c.da_only_p    = 0;
     VARR_PUSH (candidate_t, out, c);
@@ -1374,7 +1326,20 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
        arranged automatic release via GCC's RAII attribute.  Skip our leak
        diagnostics for these bindings. */
     if (c->has_cleanup_p) continue;
-    /* Parameters are tracked only to infer summaries; the caller still
+    /* An `owned` parameter is the function's to release or hand on. */
+    if (c->param_p && c->owned_param_p
+        && (c->state == OS_OWNED || ow_maybe_owned_p (c->state))) {
+      warning (ctx->c2m_ctx, c->acquire_pos,
+               "leak: the `owned` parameter `%s` is %sstill held at %s: this function "
+               "took ownership, so it must release it\n"
+               "  hint: `delete %s;`, hand it on with `move %s`, or store it in a field "
+               "(or make the parameter plain if the function only reads it)",
+               c->name, ow_maybe_owned_p (c->state) ? "on some paths " : "", exit_kind,
+               c->name, c->name);
+      diag_mark_warned (ctx, c);
+      continue;
+    }
+    /* Other parameters are tracked only to infer summaries; the caller still
        owns them, so it's not a leak if they stay Owned at function exit. */
     if (c->param_p) continue;
     /* Pure DA candidates have no ownership / release responsibility. */
@@ -1418,7 +1383,7 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
                  c->name, c->acquire_fn, exit_kind, c->release_fn,
                  c->release_fn, c->name);
       diag_mark_warned (ctx, c);
-    } else if (c->state == OS_MAYBE_OWNED) {
+    } else if (ow_maybe_owned_p (c->state)) {
       if (delete_p)
         warning (ctx->c2m_ctx, c->acquire_pos,
                  "potential leak: `%s` allocated by %s may be owned on "
@@ -1466,9 +1431,10 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
  * types is the natural extension and the obvious next step. */
 
 typedef enum {
-  PA_DEFAULT  = 0,   /* unannotated — conservative escape */
-  PA_BORROWS,        /* does not retain */
-  PA_RELEASES,       /* releases the arg's pointer */
+  PA_DEFAULT  = 0,   /* unannotated: the callee borrows (the caller keeps ownership) */
+  PA_BORROWS,        /* explicitly borrows (the default, spelled out) */
+  PA_RELEASES,       /* ((releases)): the callee frees the argument */
+  PA_TAKES,          /* `owned T *p`: the callee takes ownership; the caller writes `move x` */
 } param_attr_t;
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -1791,6 +1757,17 @@ static const char *summary_release_for_init (node_t init) {
     init = NL_EL (init->u.ops, 1);
   if (init == NULL || init->code != N_CALL) return NULL;
   node_t callee = NL_HEAD (init->u.ops);
+  /* Builtins documented to return a fresh heap collection the caller
+     deletes: `s.Split (",")` (List<String>*), `arr.ToList ()` (List<T>*). */
+  {
+    const char *bn = callee_name_of (callee);
+    struct expr *ie = (struct expr *) init->attr;
+    if (bn != NULL && ie != NULL && ie->type != NULL && ie->type->mode == TM_PTR
+        && ie->type->u.ptr_type != NULL && ie->type->u.ptr_type->mode == TM_CLASS
+        && (strcmp (bn, "Split") == 0 || strcmp (bn, "ToList") == 0
+            || strcmp (bn, "c2m_str_split") == 0))
+      return "delete";
+  }
   /* Resolve free-function *and* method callees (`obj->query(...)`,
      `Class.open(...)`) to their def so the IP summary applies to both. */
   node_t def = callee_def_node (callee);
@@ -1854,18 +1831,26 @@ static param_attr_t classify_param_attr (node_t param) {
     if (name == NULL || name->code != N_ID || name->u.s.s == NULL) continue;
     if (strcmp (name->u.s.s, "borrows")  == 0) return PA_BORROWS;
     if (strcmp (name->u.s.s, "releases") == 0) return PA_RELEASES;
+    if (strcmp (name->u.s.s, "owned") == 0) return PA_TAKES;
   }
   return PA_DEFAULT;
 }
 
 /* TRUE when some parameter of a prototype carries ((borrows)) / ((releases)). */
 static int decl_has_param_attrs_p (node_t decl) {
-  for (size_t i = 0;; i++) {
-    node_t p = param_at_pos (decl, i);
-    if (p == NULL) return FALSE;
+  node_t fn = func_node_of (decl), params;
+  if (fn == NULL || (params = NL_HEAD (fn->u.ops)) == NULL || params->code != N_LIST) return FALSE;
+  for (node_t p = NL_HEAD (params->u.ops); p != NULL && p->code != N_DOTS; p = NL_NEXT (p))
     if (classify_param_attr (p) != PA_DEFAULT) return TRUE;
-  }
+  return FALSE;
 }
+
+/* callee_def_of's answer for a prototype is fixed once ow_collect_func_defs
+   has run, and it is asked for every call by several scans: memoized per
+   prototype node (open addressing; ow_callee_memo_clear at each run). */
+#define OW_CALLEE_MEMO_SIZE 4096
+static struct { node_t proto, def; } ow_callee_memo[OW_CALLEE_MEMO_SIZE];
+static void ow_callee_memo_clear (void) { memset (ow_callee_memo, 0, sizeof (ow_callee_memo)); }
 
 /* Resolve a call's callee N_ID to its declaring N_FUNC_DEF or N_SPEC_DECL
  * prototype.  Returns NULL for indirect calls (function-pointer expressions)
@@ -1876,13 +1861,20 @@ static node_t callee_def_of (node_t callee) {
   if (def->code == N_FUNC_DEF) return def;
   if (def->code == N_SPEC_DECL) {
     ow_fname_t el, key;
+    node_t res = def;
+    size_t h = ((uintptr_t) def >> 4) & (OW_CALLEE_MEMO_SIZE - 1), probes;
+    for (probes = 0; probes < 8; probes++, h = (h + 1) & (OW_CALLEE_MEMO_SIZE - 1)) {
+      if (ow_callee_memo[h].proto == def) return ow_callee_memo[h].def;
+      if (ow_callee_memo[h].proto == NULL) break;
+    }
     /* A prototype: use the definition, which owns the summary -- unless the
        prototype's own parameters carry explicit attributes, which win. */
     if (ow_fname_tab != NULL && (key.name = ow_decl_name (def)) != NULL
         && HTAB_DO (ow_fname_t, ow_fname_tab, key, HTAB_FIND, el)
         && !decl_has_param_attrs_p (def))
-      return el.def;
-    return def;
+      res = el.def;
+    if (probes < 8) { ow_callee_memo[h].proto = def; ow_callee_memo[h].def = res; }
+    return res;
   }
   return NULL;
 }
@@ -1928,73 +1920,305 @@ static node_t peel_casts (node_t n) {
  *    already Owned, it's been overwritten without an intervening release
  *    — widen to MaybeOwned so a later release in either direction is
  *    flagged. */
-/* The tree OWNER owns lost the subtree at KEYS (all of it when LEN is 0):
-   every view whose path starts with KEYS now dangles on this path. */
-static void ow_invalidate_views (flowctx_t *ctx, node_t owner, const ow_dkey_t *keys, int len,
-                                 int kind, pos_t pos) {
+/* Use of C, released on this path. */
+static int ow_n_holders; /* holders in the function being analysed */
+/* Holders are the last candidates: where they start among N. */
+static size_t holders_start (size_t n) {
+  return ow_n_holders > 0 && (size_t) ow_n_holders <= n ? n - (size_t) ow_n_holders : 0;
+}
+
+/* The declaration a holder expression is based on: `c` in `c.Last`,
+   `&c`, `(T *) cp`. */
+static node_t holder_base_decl (node_t e) {
+  while (e != NULL && (e->code == N_CAST || e->code == N_ADDR))
+    e = e->code == N_CAST ? NL_EL (e->u.ops, 1) : NL_HEAD (e->u.ops);
+  return e != NULL && e->code == N_ID ? id_resolves_to_decl (e) : NULL;
+}
+
+static const char *field_name_of (node_t f) {
+  node_t id = (f->code == N_FIELD || f->code == N_DEREF_FIELD) ? NL_EL (f->u.ops, 1) : NULL;
+  return id != NULL && id->code == N_ID ? id->u.s.s : NULL;
+}
+
+static int this_id_p (node_t e) {
+  while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+  return e != NULL && e->code == N_ID && strcmp (e->u.s.s, "this") == 0;
+}
+
+/* What the body N of a callee does with `this.FIELD` (FIELD != NULL) or
+   with the global GDECL: *W set if it may write it (or hands `this` on
+   where it can't be followed), *R set if it reads it.  Calls to methods
+   on `this` (or, for a global, to any defined function) are followed
+   DEPTH levels deep. */
+static void holder_callee_effect (node_t n, const char *field, node_t gdecl, int depth, int *w, int *r) {
+  if (n == NULL) return;
+  if (n->code == N_ASSIGN) {
+    node_t lhs = NL_HEAD (n->u.ops);
+    if (lhs != NULL
+        && (field != NULL ? (lhs->code == N_FIELD || lhs->code == N_DEREF_FIELD)
+                              && this_id_p (NL_HEAD (lhs->u.ops)) && field_name_of (lhs) != NULL
+                              && strcmp (field_name_of (lhs), field) == 0
+                          : lhs->code == N_ID && id_resolves_to_decl (lhs) == gdecl)) {
+      *w = 1;
+      holder_callee_effect (NL_EL (n->u.ops, 1), field, gdecl, depth, w, r);
+      return;
+    }
+  } else if (field != NULL && (n->code == N_FIELD || n->code == N_DEREF_FIELD)) {
+    if (this_id_p (NL_HEAD (n->u.ops)) && field_name_of (n) != NULL
+        && strcmp (field_name_of (n), field) == 0)
+      *r = 1;
+  } else if (field == NULL && n->code == N_ID) {
+    if (id_resolves_to_decl (n) == gdecl) *r = 1;
+  } else if (n->code == N_CALL) {
+    node_t callee = NL_HEAD (n->u.ops), args = NL_EL (n->u.ops, 1);
+    int method_p = callee != NULL && (callee->code == N_FIELD || callee->code == N_DEREF_FIELD);
+    node_t def = callee_def_of (callee);
+    if (field != NULL) {
+      /* `this` passed on as a plain argument: can't follow, assume written. */
+      if (args != NULL && args->code == N_LIST)
+        for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a))
+          if ((!method_p || a != NL_HEAD (args->u.ops)) && this_id_p (a)) *w = 1;
+      if (method_p && args != NULL && args->code == N_LIST && this_id_p (NL_HEAD (args->u.ops))) {
+        if (def == NULL || def->code != N_FUNC_DEF) *w = 1;
+        else if (depth > 0) holder_callee_effect (FUNC_DEF_BLOCK (def), field, gdecl, depth - 1, w, r);
+      }
+    } else if (def != NULL && def->code == N_FUNC_DEF && depth > 0) {
+      holder_callee_effect (FUNC_DEF_BLOCK (def), field, gdecl, depth - 1, w, r);
+    }
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    holder_callee_effect (c, field, gdecl, depth, w, r);
+}
+
+/* Report a use of holder H after its object was deleted: at POS, by a
+   read inside the callee READER (NULL: a read right here). */
+static void holder_warn (flowctx_t *ctx, candidate_t *h, pos_t pos, const char *reader) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx;
+  candidate_t *src = &VARR_ADDR (candidate_t, ctx->cands)[h->holder_src];
+  char what[256], how[256], fix[256], lead[256];
+  if (h->holder_closure_p) {
+    warning (c2m_ctx, pos,
+             "use after free: the closure `%s` captured `%s` (line %d), whose object was "
+             "deleted on %s\n  hint: don't use `%s` after deleting `%s`",
+             h->name, src->name, h->acquire_pos.lno,
+             h->state == OS_MAYBE_RELEASED ? "some paths reaching here" : "this path",
+             h->name, src->name);
+    return;
+  }
+  if (h->holder_field != NULL) snprintf (what, sizeof (what), "`%s.%s`", h->name, h->holder_field);
+  else snprintf (what, sizeof (what), "the global `%s`", h->name);
+  if (h->holder_fn != NULL) snprintf (how, sizeof (how), "`%s` stored it there", h->holder_fn);
+  else snprintf (how, sizeof (how), "assigned at line %d", h->acquire_pos.lno);
+  if (h->holder_fn != NULL)
+    snprintf (fix, sizeof (fix), ", or make `%s` the owner (an `owned` parameter)", h->holder_fn);
+  else fix[0] = 0;
+  if (reader != NULL) snprintf (lead, sizeof (lead), "`%s` reads %s; it still points", reader, what);
+  else snprintf (lead, sizeof (lead), "%s still points", what);
+  warning (c2m_ctx, pos,
+           "use after free: %s to `%s`'s object (%s), which was deleted on %s\n"
+           "  hint: clear %s before deleting `%s`%s",
+           lead, src->name, how, h->state == OS_MAYBE_RELEASED ? "some paths reaching here" : "this path",
+           what, src->name, fix);
+}
+
+typedef void (*out_store_fn) (node_t xdecl, node_t src_arg, void *data);
+static void for_out_stores (node_t call, out_store_fn fn, void *data);
+/* `put (&x, a)` just stored a into x: an alias member takes a's state. */
+static void out_store_transfer (node_t xdecl, node_t src_arg, void *data) {
+  flowctx_t *ctx = data;
+  int x = cand_lookup (ctx, xdecl);
+  node_t r = peel_casts (src_arg);
+  int s = r != NULL && r->code == N_ID ? cand_lookup (ctx, id_resolves_to_decl (r)) : -1;
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  if (x < 0 || s < 0 || a[x].alias_root < 0) return;
+  owstate_t ss = a[s].state;
+  a[x].state = ss == OS_RELEASED ? OS_RELEASED
+               : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
+               : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
+               : OS_UNOWNED;
+  a[x].da_state = DA_INIT;
+}
+
+/* The call CALL just ran: its holders now hold the source's object.
+   Any other call that reaches a holder may have changed it: a method
+   on the holding object, or the holding object passed as an argument,
+   clears it unless the callee is seen to leave the field alone; a
+   function that assigns a held global clears that holder.  A callee
+   that reads a holder whose object is gone is a use after free. */
+static void holder_on_call (flowctx_t *ctx, node_t call) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
   size_t n = VARR_LENGTH (candidate_t, ctx->cands);
-  for (size_t i = 0; i < n; i++) {
-    int k;
-    if (!a[i].view_p || a[i].view_owner != owner || a[i].view_len < len) continue;
-    for (k = 0; k < len; k++)
-      if (!ow_dkey_same_p (&a[i].view_path[k], &keys[k])) break;
-    if (k < len) continue;
-    a[i].state = OS_RELEASED;
-    a[i].inval_kind = kind;
-    a[i].inval_pos = pos;
+  node_t callee = NL_HEAD (call->u.ops), args = NL_EL (call->u.ops, 1);
+  int method_p = callee != NULL && (callee->code == N_FIELD || callee->code == N_DEREF_FIELD);
+  node_t def = callee_def_of (callee);
+  const char *fn = callee_name_of (callee) != NULL ? callee_name_of (callee) : "the call";
+  const char *memo_field = NULL; /* last (holding variable, field) scanned for this call */
+  node_t memo_decl = NULL;
+  int memo_w = 0, memo_r = 0;
+  for (size_t i = holders_start (n); i < n; i++) {
+    if (!a[i].holder_p) continue;
+    if (a[i].holder_call == call) {
+      owstate_t ss = a[a[i].holder_src].state;
+      a[i].state = ss == OS_RELEASED ? OS_RELEASED
+                   : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
+                   : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
+                   : OS_UNOWNED;
+      continue;
+    }
+    if (a[i].state == OS_UNOWNED) continue;
+    int w = 0, r = 0;
+    if (a[i].holder_field != NULL && memo_field != NULL && strcmp (memo_field, a[i].holder_field) == 0
+        && memo_decl == a[i].decl) {
+      w = memo_w; r = memo_r;
+    } else if (a[i].holder_field != NULL) {
+      int recv_p = 0, passed_p = 0;
+      if (args != NULL && args->code == N_LIST)
+        for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg))
+          if (holder_base_decl (arg) == a[i].decl) {
+            if (method_p && arg == NL_HEAD (args->u.ops)) recv_p = 1;
+            else passed_p = 1;
+          }
+      if (!recv_p && !passed_p) continue;
+      if (passed_p || def == NULL || def->code != N_FUNC_DEF) w = 1;
+      else holder_callee_effect (FUNC_DEF_BLOCK (def), a[i].holder_field, NULL, 3, &w, &r);
+      memo_field = a[i].holder_field; memo_decl = a[i].decl; memo_w = w; memo_r = r;
+    } else {
+      if (def == NULL || def->code != N_FUNC_DEF) continue;
+      holder_callee_effect (FUNC_DEF_BLOCK (def), NULL, a[i].decl, 3, &w, &r);
+    }
+    if (r && (a[i].state == OS_RELEASED || a[i].state == OS_MAYBE_RELEASED) && !a[i].warned_p
+        && diag_active_p (ctx)) {
+      holder_warn (ctx, &a[i], POS (call), fn);
+      diag_mark_warned (ctx, &a[i]);
+    }
+    if (w) a[i].state = OS_UNOWNED;
   }
 }
 
-/* A store into a dict path (`cfg.tags = x;`, `cfg["a"][1] = y;`) replaces
-   the value at that key, freeing what was there: views below it dangle.  A
-   key that isn't a constant could be any key, so nothing is assumed. */
-static void ow_dict_store (flowctx_t *ctx, node_t lhs) {
+static int ow_null_const_p (node_t n);
+/* The candidate a `c ? x : null` (or `c ? x : x`) right-hand side copies,
+   or -1. */
+static node_t ow_identity_call_arg (node_t call);
+static int alias_cond_src (flowctx_t *ctx, node_t r) {
+  int j = -1;
+  r = peel_casts (r);
+  if (r != NULL && ow_identity_call_arg (r) != NULL) {
+    node_t arg = peel_casts (ow_identity_call_arg (r));
+    if (arg != NULL && arg->code == N_ID) return cand_lookup (ctx, id_resolves_to_decl (arg));
+    return alias_cond_src (ctx, arg);
+  }
+  if (r == NULL || r->code != N_COND) return -1;
+  for (int k = 1; k <= 2; k++) {
+    node_t arm = NL_EL (r->u.ops, k);
+    if (ow_null_const_p (arm)) continue;
+    arm = peel_casts (arm);
+    int s = arm != NULL && arm->code == N_ID ? cand_lookup (ctx, id_resolves_to_decl (arm)) : -1;
+    if (s < 0 || (j >= 0 && s != j)) return -1;
+    j = s;
+  }
+  return j;
+}
+
+/* The assignment ASSIGN just ran: holders it creates hold the source's
+   object (same rule as holder_on_call). */
+static void holder_on_store (flowctx_t *ctx, node_t assign) {
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands);
+  for (size_t i = holders_start (n); i < n; i++) {
+    if (!a[i].holder_p) continue;
+    if (a[i].holder_call != assign) {
+      /* the holding variable declared afresh (a loop's next iteration) */
+      if (assign->code == N_SPEC_DECL && a[i].decl == assign) a[i].state = OS_UNOWNED;
+      continue;
+    }
+    owstate_t ss = a[a[i].holder_src].state;
+    a[i].state = ss == OS_RELEASED ? OS_RELEASED
+                 : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
+                 : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
+                 : OS_UNOWNED;
+  }
+}
+
+/* LHS is assigned: a holder it names no longer holds the object. */
+static void holder_overwrite (flowctx_t *ctx, node_t lhs) {
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands);
+  if (lhs == NULL) return;
+  for (size_t i = holders_start (n); i < n; i++) {
+    if (!a[i].holder_p) continue;
+    if (lhs->code == N_ID && id_resolves_to_decl (lhs) == a[i].decl) {
+      /* the global itself, or the whole holding variable (a struct
+         assigned, a pointer pointed elsewhere) */
+      a[i].state = OS_UNOWNED;
+    } else if (a[i].holder_field != NULL
+               && (lhs->code == N_FIELD || lhs->code == N_DEREF_FIELD)
+               && holder_base_decl (NL_HEAD (lhs->u.ops)) == a[i].decl
+               && field_name_of (lhs) != NULL
+               && strcmp (field_name_of (lhs), a[i].holder_field) == 0) {
+      a[i].state = OS_UNOWNED;
+    }
+  }
+}
+
+/* N reads a holder whose object was released on this path. */
+static void holder_read (flowctx_t *ctx, node_t n) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
-  ow_dkey_t keys[OW_DPATH_MAX];
-  int len, trunc_p;
-  node_t root = ow_dict_path (lhs, keys, &len, &trunc_p), owner;
-  if (root == NULL || len == 0 || trunc_p) return;
-  owner = ow_dict_resolve (VARR_ADDR (candidate_t, ctx->cands),
-                           VARR_LENGTH (candidate_t, ctx->cands), root, keys, &len, &trunc_p);
-  if (owner == NULL || trunc_p) return;
-  for (int k = 0; k < len; k++)
-    if (keys[k].kind == 2) return;
-  ow_invalidate_views (ctx, owner, keys, len, 2, POS (lhs));
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t cn = VARR_LENGTH (candidate_t, ctx->cands);
+  node_t decl = n->code == N_ID ? id_resolves_to_decl (n) : holder_base_decl (NL_HEAD (n->u.ops));
+  const char *field = n->code == N_ID ? NULL : field_name_of (n);
+  if (decl == NULL) return;
+  for (size_t i = holders_start (cn); i < cn; i++) {
+    candidate_t *h = &a[i];
+    if (!h->holder_p || h->decl != decl || h->warned_p
+        || (h->state != OS_RELEASED && h->state != OS_MAYBE_RELEASED))
+      continue;
+    if ((h->holder_field == NULL) != (field == NULL)) continue;
+    if (field != NULL && strcmp (field, h->holder_field) != 0) continue;
+    holder_warn (ctx, h, POS (n), NULL);
+    diag_mark_warned (ctx, h);
+  }
 }
 
-/* `t = <expr>;` for a view t: it now names whatever the new value is, a
-   path into a tracked tree (tracked again from here) or anything else
-   (no longer followed). */
-static void ow_view_rebind (flowctx_t *ctx, candidate_t *c, node_t rhs) {
-  ow_dkey_t keys[OW_DPATH_MAX];
-  int len, trunc_p;
-  node_t root = ow_dict_path (rhs, keys, &len, &trunc_p), owner = NULL;
-  if (root != NULL)
-    owner = ow_dict_resolve (VARR_ADDR (candidate_t, ctx->cands),
-                             VARR_LENGTH (candidate_t, ctx->cands), root, keys, &len, &trunc_p);
-  c->state = OS_DETACHED; /* live (see the N_SPEC_DECL case) */
-  c->view_owner = owner;
-  c->view_len = owner != NULL ? len : 0;
-  if (owner != NULL) memcpy (c->view_path, keys, (size_t) len * sizeof (keys[0]));
-}
+static int ow_null_const_p (node_t n);
+static void ow_release_aliases (flowctx_t *ctx, int idx, pos_t pos);
 
-/* Use of C, released on this path.  A view says what released it. */
 static void ow_report_uaf (flowctx_t *ctx, pos_t pos, candidate_t *c) {
-  if (c->view_p && c->view_owner != NULL && c->inval_kind != 0) {
-    const char *owner = ownership_spec_decl_name (c->view_owner);
-    if (c->inval_kind == 1)
-      error (ctx->c2m_ctx, pos,
-             "use-after-free: `%s` is a view into the tree `%s` owns, and `%s` "
-             "was deleted at line %d", c->name, owner, owner, c->inval_pos.lno);
-    else
-      error (ctx->c2m_ctx, pos,
-             "use-after-free: `%s` points into `%s`, and the store at line %d "
-             "replaced (and freed) the value it points to", c->name, owner,
-             c->inval_pos.lno);
+  if (c->fb_decl != NULL && c->alias_root < 0) {
+    error (ctx->c2m_ctx, pos,
+           "use-after-free: `%s` is a copy of `%s.%s`, whose object was deleted on this path\n"
+           "  hint: read `%s.%s` again after the call that replaces it",
+           c->name, ownership_spec_decl_name (c->fb_decl), c->fb_field,
+           ownership_spec_decl_name (c->fb_decl), c->fb_field);
     return;
   }
   error (ctx->c2m_ctx, pos, "use-after-free: `%s` was released earlier on this path", c->name);
+}
+
+
+/* C names an object that was deleted on some paths reaching POS. */
+static void ow_report_maybe_uaf (flowctx_t *ctx, pos_t pos, candidate_t *c) {
+  candidate_t *root = c->alias_root >= 0 ? &VARR_ADDR (candidate_t, ctx->cands)[c->alias_root] : NULL;
+  if (c->fb_decl != NULL && root == NULL)
+    warning (ctx->c2m_ctx, pos,
+             "use after free: `%s` is a copy of `%s.%s`, whose object may have been deleted "
+             "on some paths reaching here\n  hint: read `%s.%s` again after the call that may "
+             "replace it", c->name, ownership_spec_decl_name (c->fb_decl), c->fb_field,
+             ownership_spec_decl_name (c->fb_decl), c->fb_field);
+  else if (root != NULL && root != c)
+    warning (ctx->c2m_ctx, pos,
+             "use after free: `%s` names `%s`'s object, which is deleted on some paths "
+             "reaching here\n  hint: don't use `%s` after a conditional delete, or set it "
+             "to null on that path", c->name, root->name, c->name);
+  else if (c->release_fn != NULL && strcmp (c->release_fn, "delete") != 0)
+    warning (ctx->c2m_ctx, pos,
+             "use after free: `%s` is `%s()`d on some paths reaching here", c->name, c->release_fn);
+  else
+    warning (ctx->c2m_ctx, pos,
+             "use after free: `%s`'s object is deleted on some paths reaching here",
+             c->name);
 }
 
 static void transfer_assign (flowctx_t *ctx, node_t assign) {
@@ -2012,13 +2236,25 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
   if (rhs_peeled != NULL && rhs_peeled->code == N_ID)
     rhs_idx = cand_lookup (ctx, id_resolves_to_decl (rhs_peeled));
 
-  /* Dict views: a store into a tracked tree may free what views point at;
-     assigning to a view re-points it. */
-  ow_dict_store (ctx, lhs);
-  if (lhs_idx >= 0 && a[lhs_idx].view_p) {
-    ow_view_rebind (ctx, &a[lhs_idx], rhs);
+  /* An alias-group member set to null no longer names the object. */
+  if (lhs_idx >= 0 && a[lhs_idx].alias_root >= 0 && rhs != NULL && ow_null_const_p (rhs)) {
+    a[lhs_idx].state = OS_UNOWNED;
     a[lhs_idx].da_state = DA_INIT;
     return;
+  }
+
+  /* An alias-group member assigned `c ? x : null`: it may name x's object. */
+  if (lhs_idx >= 0 && a[lhs_idx].alias_root >= 0 && rhs != NULL) {
+    int s = alias_cond_src (ctx, rhs);
+    if (s >= 0) {
+      owstate_t ss = a[s].state;
+      a[lhs_idx].state = ss == OS_RELEASED ? OS_RELEASED
+                         : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
+                         : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
+                         : OS_UNOWNED;
+      a[lhs_idx].da_state = DA_INIT;
+      return;
+    }
   }
 
   /* --- Case A: LHS is tracked, RHS is a recognised acquire call ---
@@ -2065,14 +2301,14 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
      the new buffer is the live one and the old name (tmp) is gone. */
   if (lhs_idx >= 0 && rhs_idx >= 0 && rhs_idx != lhs_idx) {
     owstate_t rs = a[rhs_idx].state;
-    if (rs == OS_OWNED) {
-      a[lhs_idx].state = OS_OWNED;
+    if (rs == OS_OWNED || rs == OS_LENT) {
+      a[lhs_idx].state = rs;
       a[rhs_idx].state = OS_DETACHED;
       a[rhs_idx].escapes_p = 1;
       a[rhs_idx].unsafe_escape_p = 1; /* plain `=` alias is not a nulling move */
       record_disposition (ctx, &a[rhs_idx], POS (assign), "moved to another binding");
-    } else if (rs == OS_MAYBE_OWNED) {
-      a[lhs_idx].state = OS_MAYBE_OWNED;
+    } else if (ow_maybe_owned_p (rs)) {
+      a[lhs_idx].state = rs;
       a[rhs_idx].state = OS_DETACHED;
       a[rhs_idx].escapes_p = 1;
       a[rhs_idx].unsafe_escape_p = 1;
@@ -2096,11 +2332,21 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
      non-tracked (e.g. a global, a struct field, a non-candidate local) ---
      The pointer's escaped into a wider scope; treat as Detached. */
   if (rhs_idx >= 0
-      && (a[rhs_idx].state == OS_OWNED || a[rhs_idx].state == OS_MAYBE_OWNED)) {
+      && (a[rhs_idx].state == OS_OWNED || a[rhs_idx].state == OS_LENT
+          || ow_maybe_owned_p (a[rhs_idx].state))) {
     a[rhs_idx].state = OS_DETACHED;
     a[rhs_idx].escapes_p = 1;
     a[rhs_idx].unsafe_escape_p = 1;
     record_disposition (ctx, &a[rhs_idx], POS (assign), "stored into non-tracked location");
+    return;
+  }
+
+  /* `free (p); p = NULL;`: p holds nothing now (a later `if (p)`, `free (p)`
+     is fine).  Freed on some paths only: the others leak (MaybeOwned). */
+  if (lhs_idx >= 0 && rhs != NULL && ow_null_const_p (rhs)
+      && (a[lhs_idx].state == OS_RELEASED || a[lhs_idx].state == OS_MAYBE_FREED)) {
+    a[lhs_idx].state = a[lhs_idx].state == OS_RELEASED ? OS_UNOWNED : OS_MAYBE_OWNED;
+    a[lhs_idx].da_state = DA_INIT;
     return;
   }
 
@@ -2131,6 +2377,100 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
  * The N_CALL case in `analyze` invokes this BEFORE recursing into operands,
  * so the call's release / double-free diagnostic always fires before any
  * generic N_ID UAF emission for the same identifier. */
+/* TRUE the first time it is asked about node N: a diagnostic tied to an
+   expression is reported once, however often the dataflow revisits it. */
+static int ow_warn_once_p (node_t n) {
+  static node_t seen[4096];
+  static size_t nseen;
+  for (size_t i = 0; i < nseen; i++)
+    if (seen[i] == n) return FALSE;
+  if (nseen < 4096) seen[nseen++] = n;
+  return TRUE;
+}
+
+/* `move x` arguments to an `owned` parameter where `x` is a plain pointer
+   local: ownership leaves, but `x` stays a readable borrowed alias (the new
+   owner keeps the object alive), so gen doesn't null it.  An `owned` local
+   (deleted at scope exit) is still nulled and dead after the move. */
+static node_t ow_alias_moves[4096];
+static size_t ow_n_alias_moves;
+
+int ow_move_keeps_alias_p (node_t mov) {
+  for (size_t i = 0; i < ow_n_alias_moves; i++)
+    if (ow_alias_moves[i] == mov) return TRUE;
+  return FALSE;
+}
+
+/* `move p` into an `owned` parameter, where P is a plain parameter of the
+   function being analysed: it gives away an object the function only
+   borrowed, so the caller and the new owner would both release it. */
+static void check_borrowed_param_given (flowctx_t *ctx, node_t arg) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
+  node_t m = arg, e, d;
+  struct expr *pe;
+  while (m != NULL && m->code == N_CAST) m = NL_EL (m->u.ops, 1);
+  if (m == NULL || m->code != N_MOVE) return;
+  e = NL_HEAD (m->u.ops);
+  while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+  if (e == NULL || e->code != N_ID || strcmp (e->u.s.s, "this") == 0
+      || strncmp (e->u.s.s, "__", 2) == 0)
+    return;
+  d = id_resolves_to_decl (e);
+  pe = e->attr;
+  if (d == NULL || pe == NULL || pe->type == NULL || pe->type->mode != TM_PTR) return;
+  for (size_t i = 0; ; i++) {
+    node_t p = param_at_pos (ctx->func_def, i);
+    if (p == NULL) return;
+    if (p != d) continue;
+    param_attr_t pa = classify_param_attr (p);
+    if (pa == PA_TAKES || pa == PA_RELEASES) return;
+    error (c2m_ctx, POS (m),
+           "`move %s`: the parameter `%s` is borrowed, so this function can't give it "
+           "away: its caller still owns the object\n"
+           "  hint: declare it `owned` (`owned T *%s`) to take ownership; callers then "
+           "write `move x`",
+           e->u.s.s, e->u.s.s, e->u.s.s);
+    return;
+  }
+}
+
+static void ow_note_alias_move (node_t arg) {
+  node_t m = arg, inner, d;
+  decl_t dd;
+  while (m != NULL && m->code == N_CAST) m = NL_EL (m->u.ops, 1);
+  if (m == NULL || m->code != N_MOVE || ow_move_keeps_alias_p (m)) return;
+  inner = NL_HEAD (m->u.ops);
+  while (inner != NULL && inner->code == N_CAST) inner = NL_EL (inner->u.ops, 1);
+  if (inner == NULL || inner->code != N_ID || (d = id_resolves_to_decl (inner)) == NULL
+      || d->code != N_SPEC_DECL || (dd = (decl_t) d->attr) == NULL || dd->owned_p
+      || dd->decl_spec.type == NULL || dd->decl_spec.type->mode != TM_PTR)
+    return;
+  if (ow_n_alias_moves < 4096) ow_alias_moves[ow_n_alias_moves++] = m;
+}
+
+/* A method call whose result is a pointer to its receiver's class: a
+   fluent setter returning `this` (`q.Where (..)`). */
+static int fluent_call_p (node_t call, node_t recv) {
+  struct expr *re = recv != NULL ? recv->attr : NULL, *ce = call->attr;
+  struct type *rt = re != NULL && re->type != NULL && re->type->mode == TM_PTR
+                      ? re->type->u.ptr_type : NULL;
+  struct type *ct = ce != NULL && ce->type != NULL && ce->type->mode == TM_PTR
+                      ? ce->type->u.ptr_type : NULL;
+  return rt != NULL && ct != NULL
+         && (rt == ct || (rt->mode == ct->mode && rt->mode == TM_CLASS
+                          && rt->u.tag_type == ct->u.tag_type));
+}
+
+/* The receiver of a method call, casts peeled. */
+static node_t method_recv (node_t call) {
+  node_t callee = call != NULL && call->code == N_CALL ? NL_HEAD (call->u.ops) : NULL, r;
+  if (callee == NULL || (callee->code != N_DEREF_FIELD && callee->code != N_FIELD)) return NULL;
+  r = NL_HEAD (callee->u.ops);
+  while (r != NULL && r->code == N_CAST) r = NL_EL (r->u.ops, 1);
+  return r;
+}
+
+static node_t local_copy_of_param (node_t func_def, node_t decl, int depth);
 static void transfer_call (flowctx_t *ctx, node_t call) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() macro hygiene */
   (void) c2m_ctx;
@@ -2158,20 +2498,84 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
      return NULL and fall back to the default conservative behaviour. */
   node_t callee_def = callee_def_of (callee);
   size_t arg_pos = 0;
+  int method_call_p = callee != NULL && (callee->code == N_DEREF_FIELD || callee->code == N_FIELD);
+
+  /* `new T(...).M()`: nothing holds the object, so nothing deletes it --
+     unless M returns T* (a fluent setter returning `this`), whose result
+     may be the same object and is someone else's to delete. */
+  if (method_call_p && diag_active_p (ctx)) {
+    node_t recv = method_recv (call);
+    /* Follow a fluent chain back to its root: `new Q().Where(..).ToList()`
+       loses the Q when the chain ends in a non-fluent call. */
+    while (recv != NULL && recv->code == N_CALL && method_recv (recv) != NULL
+           && fluent_call_p (recv, method_recv (recv)))
+      recv = method_recv (recv);
+    if (recv != NULL && recv->code == N_NEW) {
+      int fluent_p = fluent_call_p (call, method_recv (call));
+      if (!fluent_p && ow_warn_once_p (recv))
+        warning (ctx->c2m_ctx, POS (recv),
+                 "leak: this `new` object is only used for one call and never deleted\n"
+                 "  hint: bind it (`owned auto x = new T(...);`) or use a value (`T(...)`)");
+    }
+  }
 
   for (node_t arg = NL_HEAD (arg_list->u.ops); arg != NULL; arg = NL_NEXT (arg), arg_pos++) {
     node_t direct_decl = id_resolves_to_decl (arg);
     int direct_idx = cand_lookup (ctx, direct_decl);
+    /* `T *p = (T *) param; ... free (p);` (libvorbis's *_free_info): freeing
+       a local that only ever holds a copy of a parameter frees the parameter.
+       (Such a local is tracked for definite assignment only, if at all.) */
+    if ((direct_idx < 0 || a[direct_idx].da_only_p) && direct_decl != NULL && callee_name != NULL
+        && strcmp (callee_name, "free") == 0 && ctx->func_def != NULL) {
+      node_t prm = local_copy_of_param (ctx->func_def, direct_decl, 4);
+      int pi = prm != NULL ? cand_lookup (ctx, prm) : -1;
+      if (pi >= 0 && a[pi].param_p) direct_idx = pi;
+    }
     /* Look up the matching parameter's attribute (PA_BORROWS / PA_RELEASES
        / PA_DEFAULT) so direct-arg transitions can be refined per position.
        Explicit user attribute wins; otherwise fall back to the inferred
        summary from the interprocedural pass (PA_DEFAULT if neither). */
-    param_attr_t pa = PA_DEFAULT;
+    /* What the callee does with the argument is what its signature says:
+       `owned T *p` takes it, ((releases)) frees it, anything else borrows.
+       Nothing is inferred from the callee's body. */
+    param_attr_t pa = PA_DEFAULT, pa_inferred = PA_DEFAULT;
     if (callee_def != NULL) {
       pa = classify_param_attr (param_at_pos (callee_def, arg_pos));
-      if (pa == PA_DEFAULT)
-        pa = summary_param_attr (callee_def, arg_pos);
+      if (pa == PA_TAKES) {
+        ow_note_alias_move (arg);
+        if (diag_active_p (ctx)) check_borrowed_param_given (ctx, arg);
+      }
+      else if (pa != PA_RELEASES && diag_active_p (ctx)) {
+        /* `move x` to a parameter that borrows: the callee never takes the
+           object, and the move nulled `x`, so nothing can delete it. */
+        node_t m = arg, mi, md;
+        int mci;
+        while (m != NULL && m->code == N_CAST) m = NL_EL (m->u.ops, 1);
+        if (m != NULL && m->code == N_MOVE && (mi = NL_HEAD (m->u.ops)) != NULL) {
+          while (mi != NULL && mi->code == N_CAST) mi = NL_EL (mi->u.ops, 1);
+          if (mi != NULL && mi->code == N_ID && (md = id_resolves_to_decl (mi)) != NULL
+              && (mci = cand_lookup (ctx, md)) >= 0
+              && pa_inferred != PA_RELEASES && ow_warn_once_p (m)) {
+            candidate_t *mc = &VARR_ADDR (candidate_t, ctx->cands)[mci];
+            if (mc->release_fn != NULL && strcmp (mc->release_fn, "delete") == 0)
+              warning (ctx->c2m_ctx, POS (m),
+                       "leak: `move %s` to a parameter that borrows: nothing takes the object "
+                       "and `%s` is nulled\n  hint: declare the parameter `owned` (a List: "
+                       "`List<owned T*>`), or pass `%s` without `move` and delete it",
+                       mc->name, mc->name, mc->name);
+          }
+        }
+      }
+      /* Plain C can't annotate, so for C memory (malloc / strdup ...) the
+         callee's body still decides (libogg's `stream_destroy (os)` frees
+         `os`; `stream_clear (os)` borrows it).  A `new` object goes by the
+         signature alone (below). */
+      pa_inferred = summary_param_attr (callee_def, arg_pos);
     }
+    /* Runtime functions documented to consume their argument. */
+    if (pa == PA_DEFAULT && arg_pos == 0 && callee_name != NULL
+        && strcmp (callee_name, "c2m_str_attach") == 0)
+      pa = PA_RELEASES;
     /* Method-call special case: the implicit `this` receiver of a class
        method is borrowed by default — methods don't free their receiver
        (Foo::bar(this, ...) is a use, not a transfer).  Detect by looking
@@ -2196,6 +2600,8 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
       /* Direct N_ID argument referring to a tracked candidate.
          Authoritative path for release / double-free / direct UAF. */
       candidate_t *c = &a[direct_idx];
+      if (pa == PA_DEFAULT && !(c->release_fn != NULL && strcmp (c->release_fn, "delete") == 0))
+        pa = pa_inferred;
       int is_release_call = (callee_name != NULL
                              && c->release_fn != NULL
                              && strcmp (callee_name, c->release_fn) == 0)
@@ -2211,7 +2617,23 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
          branch (release_fn for `buf` is `free`, and we don't want to
          mistakenly transition Owned -> Detached on the realloc call). */
       if (callee_name != NULL && strcmp (callee_name, "realloc") == 0
-          && c->state == OS_OWNED) {
+          && (c->state == OS_OWNED || c->state == OS_LENT)) {
+        continue;
+      }
+      if (pa == PA_TAKES) {
+        /* `take (x)` to an `owned` parameter: ownership moves only when the
+           call says so. */
+        if (c->state == OS_OWNED && !c->warned_p && diag_active_p (ctx)) {
+          error (ctx->c2m_ctx, POS (arg),
+                 "`%s` is lent to this call, but the parameter is `owned`: it takes "
+                 "ownership\n  hint: write `move %s` to hand it over",
+                 c->name, c->name);
+          diag_mark_warned (ctx, c);
+        }
+        if (c->state == OS_OWNED || c->state == OS_LENT || ow_maybe_owned_p (c->state)) {
+          c->state = OS_MOVED;
+          record_disposition (ctx, c, POS (call), "handed to an owned parameter");
+        }
         continue;
       }
       if (is_release_call) {
@@ -2226,7 +2648,7 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
                  "store) on this path; freeing it again is undefined",
                  c->name);
           diag_mark_warned (ctx, c);
-        } else if (c->state == OS_MAYBE_OWNED && !c->warned_p && diag_active_p (ctx)) {
+        } else if (ow_maybe_owned_p (c->state) && !c->warned_p && diag_active_p (ctx)) {
           /* Path-sensitive double-free: some incoming control-flow path
              already released this binding (loop second iteration, an
              earlier `if (cond) free(p);` etc.).  Releasing here may
@@ -2243,10 +2665,14 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
         c->state = OS_RELEASED;
         c->released_p = 1; /* user released it here (sticky) */
         record_disposition (ctx, c, POS (call), "freed by release fn");
+        ow_release_aliases (ctx, (int) (c - VARR_ADDR (candidate_t, ctx->cands)), POS (call));
       } else {
         /* Non-release call carrying the candidate by N_ID. */
         if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
           ow_report_uaf (ctx, POS (arg), c);
+          diag_mark_warned (ctx, c);
+        } else if ((c->state == OS_MAYBE_RELEASED || c->state == OS_MAYBE_FREED) && !c->warned_p && diag_active_p (ctx)) {
+          ow_report_maybe_uaf (ctx, POS (arg), c);
           diag_mark_warned (ctx, c);
         } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
           error (ctx->c2m_ctx, POS (arg),
@@ -2257,9 +2683,17 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
         /* `__attribute__((borrows))` on the matching parameter is the
            per-arg form of the non-retaining-consumer table.  When it's
            set we skip the conservative-escape transition. */
-        int param_is_borrowing = (pa == PA_BORROWS);
-        if (!non_retaining && !param_is_borrowing && c->state == OS_OWNED) {
-          c->state = OS_DETACHED;
+        /* A `new` object: every other parameter borrows, so the caller
+           keeps ownership (and the duty to delete it), whatever the callee
+           is.  Only `move x` or an `owned` parameter hands it over.
+           C memory (malloc / strdup / fopen ...) follows C's convention
+           instead: an unannotated C function may take it, so the binding
+           conservatively escapes, as before. */
+        int new_object_p = c->release_fn != NULL && strcmp (c->release_fn, "delete") == 0;
+        /* The callee may keep the pointer (no leak report from here on)
+           or only read it (the caller's later free is fine): Lent. */
+        if (!new_object_p && !non_retaining && pa != PA_BORROWS && c->state == OS_OWNED) {
+          c->state = OS_LENT;
           c->escapes_p = 1;
           c->unsafe_escape_p = 1;
           record_disposition (ctx, c, POS (call), "escaped via call");
@@ -2284,8 +2718,27 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
          each inner N_CALL applies its own direct-arg effects.  Direct
          pointer args (with optional casts) are caught by the `direct_idx`
          branch above. */
+      node_t e = arg;
       (void) a;
       (void) n;
+      while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+      if (e != NULL && !(method_call_p && arg_pos == 0) && pa != PA_TAKES && pa != PA_RELEASES
+          && diag_active_p (ctx)) {
+        if (e->code == N_NEW && !ow_warn_once_p (e))
+          ;
+        else if (e->code == N_NEW && callee_name != NULL
+                 && strncmp (callee_name, "__", 2) != 0)
+          warning (ctx->c2m_ctx, POS (e),
+                   "leak: this `new` object is lent to `%s`, which doesn't take ownership, "
+                   "and nothing deletes it\n  hint: declare the parameter `owned`, or bind "
+                   "the object and delete it",
+                   callee_name);
+        else if (e->code == N_NEW && callee_name == NULL && callee_def != NULL)
+          warning (ctx->c2m_ctx, POS (e),
+                   "leak: this `new` object is lent to a method that doesn't take ownership, "
+                   "and nothing deletes it\n  hint: declare the parameter `owned` (a List: "
+                   "`List<owned T*>`), or bind the object and delete it");
+      }
     }
   }
 }
@@ -2317,8 +2770,8 @@ static void mark_return_value_escape (flowctx_t *ctx, node_t expr) {
   if (expr->code != N_ID) return;
   node_t decl = id_resolves_to_decl (expr);
   for (size_t i = 0; i < n; i++)
-    if (a[i].decl == decl
-        && (a[i].state == OS_OWNED || a[i].state == OS_MAYBE_OWNED)) {
+    if (a[i].decl == decl && !a[i].holder_p
+        && (a[i].state == OS_OWNED || a[i].state == OS_LENT || ow_maybe_owned_p (a[i].state))) {
       a[i].state = OS_DETACHED;
       a[i].escapes_p = 1;
       a[i].unsafe_escape_p = 1; /* returned value escapes; delete would UAF */
@@ -2410,6 +2863,12 @@ static int defer_in_decl_block_p (node_t decl_node, node_t defer_stmt) {
   return 0;
 }
 
+static void ow_release_owned_by (flowctx_t *ctx, int r, pos_t pos);
+static int ow_any_field_borrow_p; /* field borrows in the function being analysed */
+static int fb_field_of (node_t r, node_t *fdecl, const char **field);
+static void fb_release (flowctx_t *ctx, node_t xdecl, const char *field, int definite);
+static void fb_on_call (flowctx_t *ctx, node_t call);
+static void fb_on_write (flowctx_t *ctx, int idx, node_t rhs);
 static void transfer_delete (flowctx_t *ctx, node_t del) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() macro hygiene */
   (void) c2m_ctx;
@@ -2435,29 +2894,18 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
      even though `cont` appears in the expression's subtree.  Use
      id_resolves_to_decl so cast/lvalue forms still resolve correctly. */
   node_t target_decl = id_resolves_to_decl (expr);
+  if (target_decl == NULL && ow_any_field_borrow_p) {
+    node_t fd;
+    const char *fl;
+    if (fb_field_of (expr, &fd, &fl)) fb_release (ctx, fd, fl, 1);
+  }
   if (target_decl == NULL) {
     /* Couldn't reduce to a direct binding (e.g. `delete arr[i]`); recurse
        into the expression for nested UAF checks but don't release anything. */
     return;
   }
   for (size_t i = 0; i < n; i++)
-    if (a[i].decl == target_decl && a[i].view_p && a[i].view_owner != NULL) {
-      if (diag_active_p (ctx) && !a[i].warned_p) {
-        error (ctx->c2m_ctx, POS (del),
-               "`delete` of a dict view: `%s` names %s the tree `%s` owns, which "
-               "deleting `%s` releases",
-               a[i].name, a[i].view_len == 0 ? "all of" : "part of",
-               ownership_spec_decl_name (a[i].view_owner),
-               ownership_spec_decl_name (a[i].view_owner));
-        diag_mark_warned (ctx, &a[i]);
-      }
-      return;
-    }
-  for (size_t i = 0; i < n; i++)
-    if (a[i].decl == target_decl && ow_dict_owner_p (&a[i]))
-      ow_invalidate_views (ctx, target_decl, NULL, 0, 1, POS (del));
-  for (size_t i = 0; i < n; i++)
-    if (a[i].decl == target_decl) {
+    if (a[i].decl == target_decl && !a[i].holder_p) {
       if (a[i].state == OS_RELEASED && !a[i].warned_p && diag_active_p (ctx)) {
         error (ctx->c2m_ctx, POS (del),
                "double-free: `%s` was already released on this path",
@@ -2468,6 +2916,24 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
         error (ctx->c2m_ctx, POS (del),
                "use of moved value: `%s` was consumed by `move` on this path "
                "and is dead; the new owner releases the object", a[i].name);
+        diag_mark_warned (ctx, &a[i]);
+      } else if (a[i].state == OS_MAYBE_RELEASED && !a[i].warned_p && diag_active_p (ctx)) {
+        warning (ctx->c2m_ctx, POS (del),
+                 "double-free risk: `%s` names an object that is deleted on some paths "
+                 "reaching here", a[i].name);
+        diag_mark_warned (ctx, &a[i]);
+      } else if (ow_maybe_owned_p (a[i].state) && a[i].handed_p
+                 && !a[i].warned_p && diag_active_p (ctx)) {
+        warning (ctx->c2m_ctx, POS (del),
+               "double-free risk: `%s` may have been handed to an `owned` parameter "
+               "(on another path, or an earlier loop iteration), which releases it",
+               a[i].name);
+        diag_mark_warned (ctx, &a[i]);
+      } else if (a[i].state == OS_DETACHED && a[i].handed_p
+                 && !a[i].warned_p && diag_active_p (ctx)) {
+        error (ctx->c2m_ctx, POS (del),
+               "double-free risk: `%s` was handed to an `owned` parameter, which "
+               "releases it; `%s` is only a view now", a[i].name, a[i].name);
         diag_mark_warned (ctx, &a[i]);
       } else if (a[i].managed_p && a[i].state == OS_OWNED
                  && !a[i].warned_p && diag_active_p (ctx)) {
@@ -2482,6 +2948,8 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
       a[i].state = OS_RELEASED;
       a[i].released_p = 1; /* user released it here (sticky) */
       record_disposition (ctx, &a[i], POS (del), "deleted");
+      ow_release_aliases (ctx, (int) i, POS (del));
+      ow_release_owned_by (ctx, (int) i, POS (del));
     }
 }
 
@@ -2505,7 +2973,7 @@ static void transfer_detach (flowctx_t *ctx, node_t det) {
   node_t direct = id_resolves_to_decl (inner);
   if (direct == NULL) return;
   for (size_t i = 0; i < n; i++)
-    if (a[i].decl == direct) {
+    if (a[i].decl == direct && !a[i].holder_p) {
       a[i].state = OS_DETACHED;
       a[i].escapes_p = 1;
       a[i].unsafe_escape_p = 1;
@@ -2520,6 +2988,79 @@ static void transfer_detach (flowctx_t *ctx, node_t det) {
  *
  * The receiver's acquisition (it becomes Owned) is handled at the enclosing
  * N_SPEC_DECL / N_ASSIGN; this function only neutralizes the *source*. */
+/* After CALL: an argument `move x` given to an `owned` parameter that the
+   callee deletes on every path leaves every other name for x's object
+   dangling. */
+static void ow_moved_into_releaser (flowctx_t *ctx, node_t call) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
+  node_t callee = NL_HEAD (call->u.ops), args = callee != NULL ? NL_NEXT (callee) : NULL;
+  node_t def = callee_def_of (callee);
+  size_t pos = 0;
+  if (def == NULL || args == NULL || args->code != N_LIST) return;
+  for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg), pos++) {
+    node_t m = peel_casts (arg), inner;
+    if (m == NULL || m->code != N_MOVE || (inner = peel_casts (NL_HEAD (m->u.ops))) == NULL
+        || inner->code != N_ID)
+      continue;
+    if (classify_param_attr (param_at_pos (def, pos)) != PA_TAKES
+        || summary_param_attr (def, pos) != PA_RELEASES)
+      continue;
+    int idx = cand_lookup (ctx, id_resolves_to_decl (inner));
+    if (idx < 0) continue;
+    candidate_t *c = &VARR_ADDR (candidate_t, ctx->cands)[idx];
+    if (c->state != OS_DETACHED && c->state != OS_MOVED) continue;
+    /* x keeps its own state: its hand-over messages say more than a
+       plain use-after-free would */
+    ow_release_aliases (ctx, idx, POS (call));
+  }
+}
+
+/* After CALL `r.M (.., move x, ..)` with an `owned` parameter that M keeps:
+   r owns x's object now (x.owned_by).  A method on r that returns a
+   pointer may hand an object back out (Pop, TakeAt): it ends r's links. */
+static void ow_moved_into_receiver (flowctx_t *ctx, node_t call) {
+  node_t callee = NL_HEAD (call->u.ops), args = callee != NULL ? NL_NEXT (callee) : NULL;
+  node_t def = callee_def_of (callee);
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands), pos = 0;
+  if (callee == NULL || (callee->code != N_FIELD && callee->code != N_DEREF_FIELD)
+      || args == NULL || args->code != N_LIST || NL_HEAD (args->u.ops) == NULL)
+    return;
+  node_t recv = peel_casts (NL_HEAD (args->u.ops));
+  int r = recv != NULL && recv->code == N_ID ? cand_lookup (ctx, id_resolves_to_decl (recv)) : -1;
+  if (r < 0) return;
+  struct expr *ce = call->attr;
+  if (def == NULL || (ce != NULL && ce->type != NULL && ce->type->mode == TM_PTR)) {
+    for (size_t i = 0; i < n; i++)
+      if (a[i].owned_by == r + 1) a[i].owned_by = 0;
+    return;
+  }
+  for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg), pos++) {
+    node_t m = peel_casts (arg), inner;
+    if (m == NULL || m->code != N_MOVE || (inner = peel_casts (NL_HEAD (m->u.ops))) == NULL
+        || inner->code != N_ID)
+      continue;
+    if (classify_param_attr (param_at_pos (def, pos)) != PA_TAKES
+        || summary_param_attr (def, pos) == PA_RELEASES)
+      continue;
+    int x = cand_lookup (ctx, id_resolves_to_decl (inner));
+    if (x >= 0 && x != r) a[x].owned_by = r + 1;
+  }
+}
+
+/* Candidate R was just released: what it owned (and every other name for
+   those objects) is gone too. */
+static void ow_release_owned_by (flowctx_t *ctx, int r, pos_t pos) {
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands);
+  for (size_t i = 0; i < n; i++) {
+    if (a[i].owned_by != r + 1) continue;
+    if (a[i].state != OS_DETACHED && a[i].state != OS_MOVED) continue;
+    a[i].state = OS_RELEASED;
+    ow_release_aliases (ctx, (int) i, pos);
+  }
+}
+
 static void transfer_move (flowctx_t *ctx, node_t mov) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
   (void) c2m_ctx;
@@ -2554,7 +3095,22 @@ static void transfer_move (flowctx_t *ctx, node_t mov) {
     } else if (c->state == OS_RELEASED) {
       ow_report_uaf (ctx, POS (mov), c);
       diag_mark_warned (ctx, c);
+    } else if (ow_maybe_owned_p (c->state) && c->handed_p) {
+      warning (ctx->c2m_ctx, POS (mov),
+             "double-free risk: `%s` may already have been handed over (on another "
+             "path, or an earlier loop iteration); it can be handed over only once",
+             c->name);
+      diag_mark_warned (ctx, c);
     }
+  }
+  if (ow_move_keeps_alias_p (mov)) {
+    /* Handed to an `owned` parameter: no longer ours to delete, still
+       readable (a borrow of the new owner's object). */
+    c->state = OS_DETACHED;
+    c->escapes_p = 1;
+    c->handed_p = 1;
+    record_disposition (ctx, c, POS (mov), "handed to an owned parameter");
+    return;
   }
   /* Consumed move: the source binding is now dead (OS_MOVED).  gen nulls the
      source pointer, so the synthesized scope-exit delete is a safe no-op. */
@@ -2638,11 +3194,29 @@ static void analyze (flowctx_t *ctx, node_t n) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() macro hygiene */
   (void) c2m_ctx;
   if (n == NULL || ctx->dead_p) return;
+  if (ow_n_holders > 0 && diag_active_p (ctx)
+      && (n->code == N_FIELD || n->code == N_DEREF_FIELD || n->code == N_ID))
+    holder_read (ctx, n);
 
   switch (n->code) {
   case N_LAMBDA:
     /* A lambda's body is its own function (analyzed as such): its `return`
        is not this function's. */
+    return;
+  case N_ANDAND: case N_OROR:
+    /* `p && ..`, `p || ..`: a bare operand is a null test */
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+      node_t pc = c;
+      while (pc != NULL && pc->code == N_CAST) pc = NL_EL (pc->u.ops, 1);
+      if (pc != NULL && pc->code == N_ID) {
+        int saved = ctx->null_test_p;
+        ctx->null_test_p = 1;
+        analyze (ctx, pc);
+        ctx->null_test_p = saved;
+      } else {
+        analyze (ctx, c);
+      }
+    }
     return;
   case N_EQ: case N_NE: case N_NOT: {
     /* `p == 0`, `0 != p`, `!p`: p only compared with null (bugs/020). */
@@ -2699,11 +3273,6 @@ static void analyze (flowctx_t *ctx, node_t n) {
            real write — the `has_init` gate keeps uninit from looking live. */
         if (has_init || c->managed_p)
           c->state = OS_OWNED;
-      } else if (c->view_p && has_init) {
-        /* A live dict view.  DETACHED, not UNOWNED: at a join, UNOWNED
-           means "not bound yet" and would let one path's RELEASED win;
-           DETACHED meets RELEASED as DETACHED (maybe dangling: no report). */
-        c->state = OS_DETACHED;
       } else if (has_init && (c->state == OS_RELEASED || c->state == OS_MOVED)) {
         /* Reached again (a loop's next iteration): the declaration binds a
            fresh value, so last iteration's delete / move no longer applies. */
@@ -2712,7 +3281,24 @@ static void analyze (flowctx_t *ctx, node_t n) {
       if (has_init) c->da_state = DA_INIT;
       /* else leave c->da_state as seeded at candidate creation (typically
          DA_UNINIT for bare declarators). */
+      if (has_init && c->alias_root >= 0) {
+        /* A second name for the group's object: it may read it, not release
+           it (unless the source was already released). */
+        node_t r = SPEC_DECL_INIT (n);
+        while (r != NULL && r->code == N_CAST) r = NL_EL (r->u.ops, 1);
+        int s = (r != NULL && r->code == N_ID) ? cand_lookup (ctx, id_resolves_to_decl (r))
+                : alias_cond_src (ctx, r);
+        owstate_t ss = s >= 0 ? VARR_ADDR (candidate_t, ctx->cands)[s].state : OS_UNOWNED;
+        c = &VARR_ADDR (candidate_t, ctx->cands)[idx];
+        c->state = ss == OS_RELEASED ? OS_RELEASED
+                   : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
+                   : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
+                   : OS_UNOWNED;
+      }
     }
+    if (ow_n_holders > 0) holder_on_store (ctx, n);
+    if (ow_any_field_borrow_p && idx >= 0 && decl_has_real_init_p (SPEC_DECL_INIT (n)))
+      fb_on_write (ctx, idx, SPEC_DECL_INIT (n));
     return;
   }
   case N_BLOCK: {
@@ -2800,18 +3386,8 @@ static void analyze (flowctx_t *ctx, node_t n) {
     const char *release_kind_str = "deferred release";
     if (body->code == N_DELETE) {
       node_t expr = NL_EL (body->u.ops, 1);
-      int vi;
       target_decl = id_resolves_to_decl (expr);
       release_kind_str = "deferred delete";
-      vi = target_decl != NULL ? cand_lookup (ctx, target_decl) : -1;
-      if (vi >= 0) {
-        candidate_t *v = &VARR_ADDR (candidate_t, ctx->cands)[vi];
-        if (v->view_p && v->view_owner != NULL) {
-          /* `defer delete view;` frees part of another tree: same error. */
-          transfer_delete (ctx, body);
-          return;
-        }
-      }
     } else if (body->code == N_CALL) {
       node_t callee_n = NL_HEAD (body->u.ops);
       node_t args = callee_n != NULL ? NL_NEXT (callee_n) : NULL;
@@ -2840,11 +3416,11 @@ static void analyze (flowctx_t *ctx, node_t n) {
       candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
       size_t cn = VARR_LENGTH (candidate_t, ctx->cands);
       for (size_t i = 0; i < cn; i++)
-        if (a[i].decl == target_decl && defer_in_decl_block_p (target_decl, n))
+        if (a[i].decl == target_decl && !a[i].holder_p && defer_in_decl_block_p (target_decl, n))
           a[i].deferred_release_p = 1;
       for (size_t i = 0; i < cn; i++)
-        if (a[i].decl == target_decl
-            && (a[i].state == OS_OWNED || a[i].state == OS_MAYBE_OWNED)) {
+        if (a[i].decl == target_decl && !a[i].holder_p
+            && (a[i].state == OS_OWNED || a[i].state == OS_LENT || ow_maybe_owned_p (a[i].state))) {
           a[i].state = OS_DETACHED;
           a[i].escapes_p = 1;
           a[i].unsafe_escape_p = 1; /* user wired a defer release; don't double up */
@@ -2869,6 +3445,7 @@ static void analyze (flowctx_t *ctx, node_t n) {
     return;
   }
   case N_ASSIGN: {
+    if (ow_n_holders > 0) holder_overwrite (ctx, NL_HEAD (n->u.ops));
     /* Recurse into the RHS for nested effects (calls, reads).  For the
        LHS, recurse only if it's a complex expression (subscript, deref,
        field access) where reading the addressed value IS a real use; a
@@ -2906,6 +3483,11 @@ static void analyze (flowctx_t *ctx, node_t n) {
     if (rhs != NULL) analyze (ctx, rhs);
     if (lhs != NULL && lhs->code != N_ID) analyze (ctx, lhs);
     transfer_assign (ctx, n);
+    if (ow_n_holders > 0) holder_on_store (ctx, n);
+    if (ow_any_field_borrow_p && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID) {
+      int bi = cand_lookup (ctx, id_resolves_to_decl (NL_HEAD (n->u.ops)));
+      if (bi >= 0) fb_on_write (ctx, bi, NL_EL (n->u.ops, 1));
+    }
     return;
   }
   case N_CALL: {
@@ -2914,6 +3496,9 @@ static void analyze (flowctx_t *ctx, node_t n) {
        *before* the generic N_ID handler would fire a less specific UAF
        during recursive descent into the arg list. */
     transfer_call (ctx, n);
+    if (ow_n_holders > 0) holder_on_call (ctx, n);
+    for_out_stores (n, out_store_transfer, ctx);
+    if (ow_any_field_borrow_p) fb_on_call (ctx, n);
     /* Then recurse into nested expressions for their own effects.  Skip
        any arg that resolves to a direct binding reference — transfer_call
        already transitioned it and a recursive visit would re-fire the
@@ -2945,13 +3530,15 @@ static void analyze (flowctx_t *ctx, node_t n) {
             int new_binding
               = c->managed_p
                 || (c->release_fn != NULL && strcmp (c->release_fn, "delete") == 0);
-            if (new_binding && c->state == OS_OWNED)
+            if (new_binding && c->state == OS_OWNED && !c->addr_taken_p)
               ((struct expr *) first->attr)->own_deref_class = DEREF_GUARD_SAFE;
           }
         }
       }
       for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a))
         if (id_resolves_to_decl (a) == NULL) analyze (ctx, a);
+      ow_moved_into_releaser (ctx, n);
+      ow_moved_into_receiver (ctx, n);
     }
     return;
   }
@@ -2989,9 +3576,9 @@ static void analyze (flowctx_t *ctx, node_t n) {
         int new_binding
           = c->managed_p
             || (c->release_fn != NULL && strcmp (c->release_fn, "delete") == 0);
-        if (new_binding && c->state == OS_OWNED) {
+        if (new_binding && c->state == OS_OWNED && !c->addr_taken_p) {
           ((struct expr *) n->attr)->own_deref_class = DEREF_GUARD_SAFE;
-        } else if (new_binding && c->state == OS_MAYBE_OWNED) {
+        } else if (new_binding && ow_maybe_owned_p (c->state)) {
           ((struct expr *) n->attr)->own_deref_class = DEREF_GUARD_CHECK;
           if (ctx->verbose_p) {
             pos_t p = POS (n);
@@ -3021,6 +3608,9 @@ static void analyze (flowctx_t *ctx, node_t n) {
       } else if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
         ow_report_uaf (ctx, POS (n), c);
         diag_mark_warned (ctx, c);
+      } else if ((c->state == OS_MAYBE_RELEASED || c->state == OS_MAYBE_FREED) && !c->warned_p && diag_active_p (ctx)) {
+        ow_report_maybe_uaf (ctx, POS (n), c);
+        diag_mark_warned (ctx, c);
       } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
         /* Consumed-move: the moved-from binding is dead, so reading it is an
            error.  Use the new owner, or take a fresh `readonly` before moving. */
@@ -3039,8 +3629,12 @@ static void analyze (flowctx_t *ctx, node_t n) {
          Softened to warning (not error) so runtime safety guards can still
          catch the wild use under -fexceptions (bugs/010-uninit-read.cy).
          No blanket ".h" silence: the attribute is the intentional contract. */
+      /* once per binding: in an interpreter loop (sqlite's VDBE) one
+         register is read by dozens of cases */
       if (!c->da_ignore_p && !ctx->func_da_ignore_p && !c->param_p
-          && diag_active_p (ctx) && !c->warned_p) {
+          && diag_active_p (ctx) && !c->warned_p && !c->da_warned_p
+          && (c->da_state == DA_UNINIT || c->da_state == DA_MAYBE)) {
+        c->da_warned_p = 1;
         if (c->da_state == DA_UNINIT) {
           warning (ctx->c2m_ctx, POS (n),
                    "use of uninitialized value `%s`",
@@ -3158,6 +3752,14 @@ typedef struct cfg_builder {
   int             curr_bb;
   VARR (int)     *loop_continues; /* stack of continue-target BB ids */
   VARR (int)     *loop_breaks;    /* stack of break-target BB ids */
+  VARR (int)     *switch_heads;   /* stack of switch dispatch BB ids */
+  VARR (int)     *switch_dflts;   /* parallel: saw a `default:` label */
+  /* `goto`: a labelled statement's block, and gotos whose label comes later
+     (pairs: target statement, goto's block), linked once all are built */
+  VARR (node_t)  *label_stmts;
+  VARR (int)     *label_bbs;
+  VARR (node_t)  *goto_targets;
+  VARR (int)     *goto_bbs;
 } cfg_builder_t;
 
 /* Allocate a fresh BB.  All internal VARRs are created here; state arrays
@@ -3293,9 +3895,73 @@ static void bb_emit (cfg_builder_t *b, node_t n) {
   bb_emit_to (b, b->curr_bb, n);
 }
 
+static int ow_const_ull (node_t n, mir_ullong *out) {
+  struct expr *e;
+  if (n == NULL || n->attr == NULL) return 0;
+  e = (struct expr *) n->attr;
+  if (!e->const_p || e->type == NULL) return 0;
+  if (signed_integer_type_p (e->type)) {
+    if (e->c.i_val < 0) return 0;
+    *out = (mir_ullong) e->c.i_val;
+    return 1;
+  }
+  if (integer_type_p (e->type) || e->type->mode == TM_PTR) {
+    *out = e->c.u_val;
+    return 1;
+  }
+  return 0;
+}
+
+/* Forward gotos: their labels exist now.  A label never found (it is in a
+   nested lambda, or the code is malformed) goes to the exit, as before. */
+static void cfg_link_gotos (cfg_builder_t *b) {
+  for (size_t g = 0; g < VARR_LENGTH (node_t, b->goto_targets); g++) {
+    node_t target = VARR_GET (node_t, b->goto_targets, g);
+    int from = VARR_GET (int, b->goto_bbs, g), to = b->cfg->exit_bb;
+    for (size_t i = 0; i < VARR_LENGTH (node_t, b->label_stmts); i++)
+      if (VARR_GET (node_t, b->label_stmts, i) == target) to = VARR_GET (int, b->label_bbs, i);
+    bb_link (b, from, to, EDGE_FALL);
+  }
+}
+
 /* Recursive CFG builder.  Partitions the AST into basic blocks and edges. */
 static void cfg_build_node (cfg_builder_t *b, node_t n) {
   if (n == NULL) return;
+
+  /* A statement labelled `case` / `default` inside a switch starts a
+     block reached from the dispatch (and by fall-through from the case
+     before it).  Only statement label lists hold N_CASE / N_DEFAULT. */
+  if (VARR_LENGTH (int, b->switch_heads) > 0 && ownership_node_has_ops (n->code)
+      && n->code != N_LIST && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_LIST) {
+    int case_p = 0, dflt_p = 0;
+    for (node_t l = NL_HEAD (NL_HEAD (n->u.ops)->u.ops); l != NULL; l = NL_NEXT (l))
+      if (l->code == N_CASE) case_p = 1;
+      else if (l->code == N_DEFAULT) dflt_p = case_p = 1;
+    if (case_p) {
+      size_t top = VARR_LENGTH (int, b->switch_heads) - 1;
+      int case_bb = bb_new (b);
+      if (b->curr_bb >= 0) bb_link (b, b->curr_bb, case_bb, EDGE_FALL);
+      bb_link (b, VARR_GET (int, b->switch_heads, top), case_bb, EDGE_FALL);
+      if (dflt_p) VARR_SET (int, b->switch_dflts, top, 1);
+      b->curr_bb = case_bb;
+    }
+  }
+
+  /* A statement with a `name:` label starts a block that its gotos jump to
+     (and the statement before it falls into). */
+  if (ownership_node_has_ops (n->code) && n->code != N_LIST && NL_HEAD (n->u.ops) != NULL
+      && NL_HEAD (n->u.ops)->code == N_LIST) {
+    int label_p = 0;
+    for (node_t l = NL_HEAD (NL_HEAD (n->u.ops)->u.ops); l != NULL; l = NL_NEXT (l))
+      if (l->code == N_LABEL) label_p = 1;
+    if (label_p) {
+      int lbb = bb_new (b);
+      if (b->curr_bb >= 0) bb_link (b, b->curr_bb, lbb, EDGE_FALL);
+      VARR_PUSH (node_t, b->label_stmts, n);
+      VARR_PUSH (int, b->label_bbs, lbb);
+      b->curr_bb = lbb;
+    }
+  }
 
   switch (n->code) {
   case N_LAMBDA: return; /* its own function, see analyze () */
@@ -3317,20 +3983,28 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
        effects are part of the predecessor's transfer trace). */
     node_t cond = NL_EL (n->u.ops, 1);
     bb_emit_to (b, branch_bb, cond);
-    bb_link (b, branch_bb, then_bb, EDGE_TRUE);
-    bb_link (b, branch_bb, else_bb, EDGE_FALSE);
+    /* A constant condition (`if (0)`, a folded `__owns (0)` /
+       `is_pointer<T>()` in a generic body) has one live arm: link only that
+       edge, so the dead arm adds no path (it stays unreached: no
+       predecessors, so it contributes Unowned, the meet's identity). */
+    {
+      mir_ullong cv;
+      int const_p = ow_const_ull (cond, &cv);
+      if (!const_p || cv != 0) bb_link (b, branch_bb, then_bb, EDGE_TRUE);
+      if (!const_p || cv == 0) bb_link (b, branch_bb, else_bb, EDGE_FALSE);
+    }
     /* Path-condition narrowing: if the branch condition is a null check on
        a tracked binding, mark the corresponding outgoing edge so the
-       dataflow meet narrows the binding's state on that path.  We use
-       OS_DETACHED — "ownership effectively gone, no further action needed"
-       — because NULL doesn't need to be freed, and a subsequent N_ID use
-       on the narrowed path correctly doesn't trip the use-after-free
-       check (it would in OS_RELEASED). */
+       dataflow meet narrows the binding's state on that path.  A null
+       pointer holds nothing: OS_UNOWNED, the meet's identity, so the paths
+       merge to the non-null path's state (`if (p) use (p); free (p);` is
+       fine; with Detached the merge was MaybeOwned and the free a
+       "double-free risk").  NULL needs no free, and a use isn't a UAF. */
     {
       edge_kind_t narrow_kind;
       node_t narrow_decl = cond_null_check (cond, &narrow_kind);
       if (narrow_decl != NULL)
-        bb_narrow_edge (b, branch_bb, narrow_kind, narrow_decl, OS_DETACHED);
+        bb_narrow_edge (b, branch_bb, narrow_kind, narrow_decl, OS_UNOWNED);
     }
     /* then arm */
     b->curr_bb = then_bb;
@@ -3450,8 +4124,29 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     }
     b->curr_bb = -1;
     return;
-  case N_THROW:
   case N_GOTO:
+    /* An edge to the label's block (attr: the labelled statement); a label
+       not built yet is linked at the end (cfg_link_gotos). */
+    if (b->curr_bb >= 0) {
+      node_t target = n->attr;
+      bb_emit (b, n);
+      if (target == NULL) {
+        bb_link (b, b->curr_bb, b->cfg->exit_bb, EDGE_FALL);
+      } else {
+        int found = -1;
+        for (size_t i = 0; i < VARR_LENGTH (node_t, b->label_stmts); i++)
+          if (VARR_GET (node_t, b->label_stmts, i) == target) found = VARR_GET (int, b->label_bbs, i);
+        if (found >= 0) {
+          bb_link (b, b->curr_bb, found, EDGE_FALL);
+        } else {
+          VARR_PUSH (node_t, b->goto_targets, target);
+          VARR_PUSH (int, b->goto_bbs, b->curr_bb);
+        }
+      }
+    }
+    b->curr_bb = -1;
+    return;
+  case N_THROW:
     /* Coarse: just terminate the current block and connect to function exit. */
     if (b->curr_bb >= 0) {
       bb_emit (b, n);
@@ -3487,11 +4182,27 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     b->curr_bb = merge_bb;
     return;
   }
-  case N_SWITCH:
-    /* labels(0), expr(1), body(2).  Coarse: analyse body, no case-by-case
-       branching yet.  Proper switch handling is on the roadmap. */
+  case N_SWITCH: {
+    /* labels(0), expr(1), body(2).  The dispatch block evaluates the
+       expression and branches to every `case` / `default` block; without
+       a `default` it may also skip the body.  `break` leaves the switch
+       (not an enclosing loop); `continue` still targets the loop. */
+    int head_bb = b->curr_bb >= 0 ? b->curr_bb : bb_new (b);
+    int exit_bb = bb_new (b);
+    bb_emit_to (b, head_bb, NL_EL (n->u.ops, 1));
+    VARR_PUSH (int, b->loop_breaks, exit_bb);
+    VARR_PUSH (int, b->switch_heads, head_bb);
+    VARR_PUSH (int, b->switch_dflts, 0);
+    b->curr_bb = -1; /* code before the first label is unreachable */
     cfg_build_node (b, NL_EL (n->u.ops, 2));
+    if (b->curr_bb >= 0) bb_link (b, b->curr_bb, exit_bb, EDGE_FALL);
+    if (!VARR_LAST (int, b->switch_dflts)) bb_link (b, head_bb, exit_bb, EDGE_FALL);
+    VARR_POP (int, b->switch_dflts);
+    VARR_POP (int, b->switch_heads);
+    VARR_POP (int, b->loop_breaks);
+    b->curr_bb = exit_bb;
     return;
+  }
   case N_FUNC_DEF:
     /* Entry into the function: walk its body block (specs / decl / decls
        are operands 0-2; the block is operand 3.  Use the FUNC_DEF_BLOCK
@@ -3531,7 +4242,17 @@ static void cfg_apply_block (flowctx_t *ctx, basic_block_t *bb) {
   node_t *effects = VARR_ADDR (node_t, bb->effects);
   size_t ne = VARR_LENGTH (node_t, bb->effects);
   for (size_t e = 0; e < ne; e++) {
+    node_t ef = effects[e];
     if (ctx->dead_p) break;
+    while (ef != NULL && ef->code == N_CAST) ef = NL_EL (ef->u.ops, 1);
+    if (ef != NULL && ef->code == N_ID) {
+      /* a bare variable is a condition (`if (p)`, `while (p)`): a null test */
+      int saved = ctx->null_test_p;
+      ctx->null_test_p = 1;
+      analyze (ctx, ef);
+      ctx->null_test_p = saved;
+      continue;
+    }
     analyze (ctx, effects[e]);
   }
   /* Snapshot out_state for propagation to successors. */
@@ -3637,19 +4358,20 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
               int nidx = cand_lookup (ctx, pred_succs[s].narrow_decl);
               /* Apply narrowing whenever the pre-narrow state asserts the
                  binding *might* own a resource (Owned or MaybeOwned).  The
-                 narrowed value (Detached) says "on this path the binding
+                 narrowed value (Unowned) says "on this path the binding
                  is null and there's nothing to clean up".  Released and
                  Detached are left alone — they're already "disposed" so
                  narrowing is redundant. */
               if (nidx >= 0
-                  && (r_buf[nidx] == OS_OWNED || r_buf[nidx] == OS_MAYBE_OWNED))
+                  && (r_buf[nidx] == OS_OWNED || r_buf[nidx] == OS_LENT
+                      || ow_maybe_owned_p (r_buf[nidx])))
                 r_buf[nidx] = pred_succs[s].narrow_state;
               break;
             }
           if (pi == 0) memcpy (in_buf, r_buf, ncands * sizeof (owstate_t));
           else
             for (size_t k = 0; k < ncands; k++)
-              in_buf[k] = state_meet (in_buf[k], r_buf[k]);
+              in_buf[k] = state_meet_c (&VARR_ADDR (candidate_t, ctx->cands)[k], in_buf[k], r_buf[k]);
           /* Definite assignment has no edge narrowing. */
           da_state_t *po = pred->da_state_out;
           if (pi == 0) memcpy (da_in_buf, po, ncands * sizeof (da_state_t));
@@ -3903,7 +4625,7 @@ static void cfg_emit_diagnostics (flowctx_t *ctx, cfg_t *cfg) {
                             !released_p keeps us from double-freeing a
                             binding the user already frees on one branch. */
       int eligible = (c->state == OS_OWNED)
-                     || (c->state == OS_MAYBE_OWNED && !c->released_p);
+                     || (ow_maybe_owned_p (c->state) && !c->released_p);
       if (!eligible) continue;
       if (try_synthesize_auto_release (ctx, c)) c->warned_p = 1;
     }
@@ -3964,7 +4686,7 @@ static void cfg_emit_diagnostics (flowctx_t *ctx, cfg_t *cfg) {
         if (c->state == OS_RELEASED && !c->escapes_p) {
           inferred = PA_RELEASES;
         } else if ((c->state == OS_OWNED
-                    || (c->state == OS_MAYBE_OWNED && !c->released_p))
+                    || (ow_maybe_owned_p (c->state) && !c->released_p))
                    && !c->escapes_p) {
           /* Param wasn't released, never escaped, never had its state
              clobbered — the function read it (possibly) and that's it.
@@ -4124,7 +4846,7 @@ static void emit_ownership_report (flowctx_t *ctx, node_t func_def,
     }
     int has_non_param_candidate = 0;
     for (size_t k = 0; !has_non_param_candidate && k < n; k++)
-      if (!a[k].param_p) has_non_param_candidate = 1;
+      if (!a[k].param_p && !a[k].holder_p) has_non_param_candidate = 1;
     if (!has_non_param_candidate && !summary_has_info) return;
   }
 
@@ -4170,7 +4892,7 @@ static void emit_ownership_report (flowctx_t *ctx, node_t func_def,
 
   for (size_t i = 0; i < n; i++) {
     candidate_t *c = &a[i];
-    if (c->param_p) continue;  /* params are not user-facing allocations */
+    if (c->param_p || c->holder_p) continue;  /* not user-facing allocations */
     const char *indent = cname != NULL ? "    " : "  ";
     const char *kname = NULL;
     if (c->decl != NULL && c->decl->attr != NULL) {
@@ -4195,10 +4917,12 @@ static void emit_ownership_report (flowctx_t *ctx, node_t func_def,
                indent, c->release_kind,
                c->release_pos.fname != NULL ? c->release_pos.fname : "?",
                c->release_pos.lno);
-    } else if (c->state == OS_MAYBE_OWNED) {
+    } else if (ow_maybe_owned_p (c->state)) {
       fprintf (out, "%s  → POTENTIAL LEAK (owned on some paths)\n", indent);
     } else if (c->state == OS_OWNED) {
       fprintf (out, "%s  → LEAKED (still owned at function exit)\n", indent);
+    } else if (c->state == OS_LENT) {
+      fprintf (out, "%s  → passed to a function that may keep it\n", indent);
     } else {
       fprintf (out, "%s  → disposed (state=%s)\n",
                indent, owstate_name (c->state));
@@ -4255,6 +4979,772 @@ static int func_might_return_owned_inline (node_t func_def) {
 /* Per-function entry point.  Collects candidates, builds the CFG, runs the
  * worklist to fixpoint, then a single diagnostic pass that emits the real
  * warnings and errors. */
+/* ── Alias groups ───────────────────────────────────────────────────────
+   `Box *b = a;` makes b a second name for a's object.  b joins a's group
+   when every write to b copies a group member (through casts, `void *`
+   locals included) or null, b's address is never taken, and b is declared
+   inside the root's scope (so it can't carry an object from an earlier
+   loop iteration).  The root is the candidate that acquired the object:
+   written exactly once (its initializer), address never taken. */
+
+static int cand_index_of_decl (VARR (candidate_t) *cands, node_t decl) {
+  candidate_t *a = VARR_ADDR (candidate_t, cands);
+  if (decl == NULL) return -1;
+  for (size_t i = 0; i < VARR_LENGTH (candidate_t, cands); i++)
+    if (a[i].decl == decl && !a[i].holder_p) return (int) i;
+  return -1;
+}
+
+static int subtree_contains_p (node_t n, node_t target) {
+  if (n == NULL) return FALSE;
+  if (n == target) return TRUE;
+  if (!ownership_node_has_ops (n->code)) return FALSE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (subtree_contains_p (c, target)) return TRUE;
+  return FALSE;
+}
+
+/* A null pointer constant (`null`, `0`, `(T *) 0`). */
+static int ow_null_const_p (node_t n) {
+  mir_ullong v;
+  while (n != NULL && n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+  return n != NULL && ow_const_ull (n, &v) && v == 0;
+}
+
+typedef struct { int n_writes, src, bad; } alias_scan_t;
+
+/* Does every `return` in N return PRM (casts aside), and nothing assign
+   PRM?  *SEEN counts the returns. */
+static int ow_returns_only_p (node_t n, node_t prm, int *seen) {
+  if (n == NULL) return TRUE;
+  if (n->code == N_LAMBDA) return TRUE;
+  if (n->code == N_RETURN) {
+    node_t e = peel_casts (NL_EL (n->u.ops, 1));
+    (*seen)++;
+    return e != NULL && e->code == N_ID && id_resolves_to_decl (e) == prm;
+  }
+  if (n->code == N_ASSIGN || n->code == N_ADDR) {
+    node_t l = NL_HEAD (n->u.ops);
+    if (l != NULL && l->code == N_ID && id_resolves_to_decl (l) == prm) return FALSE;
+  }
+  if (!ownership_node_has_ops (n->code)) return TRUE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (!ow_returns_only_p (c, prm, seen)) return FALSE;
+  return TRUE;
+}
+
+/* For a call to a function that just returns one of its pointer
+   parameters (`T *same(T *x) { return x; }`), the argument it returns;
+   else NULL. */
+static node_t ow_identity_call_arg (node_t call) {
+  node_t callee, args, def;
+  size_t pos = 0;
+  call = peel_casts (call);
+  if (call == NULL || call->code != N_CALL) return NULL;
+  callee = NL_HEAD (call->u.ops);
+  args = NL_EL (call->u.ops, 1);
+  def = callee_def_of (callee);
+  if (def == NULL || def->code != N_FUNC_DEF || args == NULL || args->code != N_LIST) return NULL;
+  for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg), pos++) {
+    node_t prm = param_at_pos (def, pos);
+    int seen = 0;
+    if (prm == NULL || prm->code != N_SPEC_DECL || prm->attr == NULL) continue;
+    struct type *t = ((decl_t) prm->attr)->decl_spec.type;
+    if (t == NULL || t->mode != TM_PTR) continue;
+    if (ow_returns_only_p (FUNC_DEF_BLOCK (def), prm, &seen) && seen > 0) return arg;
+  }
+  return NULL;
+}
+
+static void alias_note_src (VARR (candidate_t) *cands, alias_scan_t *sc, int idx, node_t r) {
+  if (ow_null_const_p (r)) return;
+  while (r != NULL && r->code == N_CAST) r = NL_EL (r->u.ops, 1);
+  if (r != NULL && r->code == N_COND) { /* `c ? a : null` */
+    alias_note_src (cands, sc, idx, NL_EL (r->u.ops, 1));
+    alias_note_src (cands, sc, idx, NL_EL (r->u.ops, 2));
+    return;
+  }
+  if (ow_identity_call_arg (r) != NULL) { /* `same (a)` */
+    alias_note_src (cands, sc, idx, ow_identity_call_arg (r));
+    return;
+  }
+  int j = (r != NULL && r->code == N_ID) ? cand_index_of_decl (cands, id_resolves_to_decl (r)) : -1;
+  if (j < 0 || j == idx) { sc[idx].bad = 1; return; }
+  if (sc[idx].src < 0) sc[idx].src = j;
+  else if (sc[idx].src != j) sc[idx].bad = 1;
+}
+
+static void alias_note_write (VARR (candidate_t) *cands, alias_scan_t *sc, int idx, node_t rhs) {
+  if (idx < 0) return;
+  sc[idx].n_writes++;
+  alias_note_src (cands, sc, idx, rhs);
+}
+
+typedef struct { VARR (candidate_t) *cands; alias_scan_t *sc; } alias_out_t;
+static void alias_out_write (node_t xdecl, node_t src_arg, void *data) {
+  alias_out_t *ao = data;
+  alias_note_write (ao->cands, ao->sc, cand_index_of_decl (ao->cands, xdecl), src_arg);
+}
+
+static void alias_scan (node_t n, VARR (candidate_t) *cands, alias_scan_t *sc) {
+  if (n == NULL) return;
+  if (n->code == N_CALL) {
+    alias_out_t ao = {cands, sc};
+    for_out_stores (n, alias_out_write, &ao);
+  }
+  switch (n->code) {
+  case N_SPEC_DECL: {
+    int idx = cand_index_of_decl (cands, n);
+    if (idx >= 0 && decl_has_real_init_p (SPEC_DECL_INIT (n)))
+      alias_note_write (cands, sc, idx, SPEC_DECL_INIT (n));
+    break;
+  }
+  case N_ASSIGN:
+    alias_note_write (cands, sc, cand_index_of_decl (cands, id_resolves_to_decl (NL_HEAD (n->u.ops))),
+                      NL_EL (n->u.ops, 1));
+    break;
+  case N_ADD_ASSIGN: case N_SUB_ASSIGN: case N_MUL_ASSIGN: case N_DIV_ASSIGN:
+  case N_MOD_ASSIGN: case N_AND_ASSIGN: case N_OR_ASSIGN: case N_XOR_ASSIGN:
+  case N_LSH_ASSIGN: case N_RSH_ASSIGN:
+  case N_INC: case N_DEC: case N_POST_INC: case N_POST_DEC: {
+    int idx = cand_index_of_decl (cands, id_resolves_to_decl (NL_HEAD (n->u.ops)));
+    if (idx >= 0) { sc[idx].n_writes++; sc[idx].bad = 1; }
+    break;
+  }
+  default: break;
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) alias_scan (c, cands, sc);
+}
+
+static void compute_alias_groups (node_t body, VARR (candidate_t) *cands) {
+  size_t n = VARR_LENGTH (candidate_t, cands);
+  candidate_t *a = VARR_ADDR (candidate_t, cands);
+  alias_scan_t *sc;
+  for (size_t i = 0; i < n; i++) a[i].alias_root = -1;
+  if (n < 2 || (sc = calloc (n, sizeof (alias_scan_t))) == NULL) return;
+  for (size_t i = 0; i < n; i++) sc[i].src = -1;
+  alias_scan (body, cands, sc);
+  for (size_t i = 0; i < n; i++) {
+    int r = (int) i, steps = 0;
+    /* follow the copy chain to the acquiring candidate */
+    while (r >= 0 && steps <= (int) n) {
+      candidate_t *c = &a[r];
+      int member_ok = !sc[r].bad && sc[r].src >= 0 && !c->param_p && !c->addr_taken_p;
+      if (!member_ok) break;
+      r = sc[r].src;
+      steps++;
+    }
+    if (steps == 0 || steps > (int) n || r < 0) continue;
+    candidate_t *root = &a[r];
+    decl_t rd = root->decl != NULL ? (decl_t) root->decl->attr : NULL;
+    if (root->da_only_p || root->release_fn == NULL
+        || (root->param_p && !param_declared_owned_p (root->decl)) || root->addr_taken_p
+        || sc[r].n_writes != (root->param_p ? 0 : 1) || rd == NULL || rd->scope == NULL)
+      continue;
+    a[i].alias_root = r;
+  }
+  free (sc);
+  for (size_t i = 0; i < n; i++)
+    if (a[i].out_written_p && a[i].alias_root < 0) a[i].addr_taken_p = 1;
+}
+
+/* Does CALLEE_DEF keep its plain pointer parameter POS: store it into a
+   field of `this` (*FIELD) or into a global (*GDECL)?  `owned` parameters
+   are excluded: keeping those is taking ownership. */
+static int ow_retains_param_d (c2m_ctx_t c2m_ctx, node_t callee_def, size_t pos, const char **field, node_t *gdecl, int depth);
+
+static int ow_find_retaining_store (c2m_ctx_t c2m_ctx, node_t n, node_t prm, const char **field, node_t *gdecl, int depth) {
+  if (n == NULL) return FALSE;
+  if (n->code == N_CALL && depth > 0) {
+    /* PRM handed to a method on `this`, or to a function, that keeps it. */
+    node_t callee = NL_HEAD (n->u.ops), args = NL_EL (n->u.ops, 1);
+    int method_p = callee != NULL && (callee->code == N_FIELD || callee->code == N_DEREF_FIELD);
+    node_t def = callee_def_of (callee);
+    size_t pos = 0;
+    if (def != NULL && args != NULL && args->code == N_LIST
+        && (!method_p || this_id_p (NL_HEAD (args->u.ops))))
+      for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a), pos++) {
+        node_t r = a;
+        while (r != NULL && r->code == N_CAST) r = NL_EL (r->u.ops, 1);
+        if (r == NULL || r->code != N_ID || id_resolves_to_decl (r) != prm) continue;
+        if (ow_retains_param_d (c2m_ctx, def, pos, field, gdecl, depth - 1)
+            && (*field == NULL || method_p))
+          return TRUE;
+        *field = NULL; *gdecl = NULL;
+      }
+  }
+  if (n->code == N_ASSIGN) {
+    node_t lhs = NL_HEAD (n->u.ops), rhs = NL_EL (n->u.ops, 1);
+    while (rhs != NULL && rhs->code == N_CAST) rhs = NL_EL (rhs->u.ops, 1);
+    if (rhs != NULL && rhs->code == N_ID && id_resolves_to_decl (rhs) == prm && lhs != NULL) {
+      if (lhs->code == N_FIELD || lhs->code == N_DEREF_FIELD) {
+        node_t b = NL_HEAD (lhs->u.ops);
+        while (b != NULL && b->code == N_CAST) b = NL_EL (b->u.ops, 1);
+        if (b != NULL && b->code == N_ID && strcmp (b->u.s.s, "this") == 0
+            && field_name_of (lhs) != NULL) {
+          *field = field_name_of (lhs);
+          return TRUE;
+        }
+      } else if (lhs->code == N_ID) {
+        node_t d = id_resolves_to_decl (lhs);
+        decl_t dd = d != NULL && d->code == N_SPEC_DECL ? (decl_t) d->attr : NULL;
+        if (dd != NULL && dd->scope == top_scope) { *gdecl = d; return TRUE; }
+      }
+    }
+  }
+  if (!ownership_node_has_ops (n->code)) return FALSE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (ow_find_retaining_store (c2m_ctx, c, prm, field, gdecl, depth)) return TRUE;
+  return FALSE;
+}
+
+static int ow_retains_param_d (c2m_ctx_t c2m_ctx, node_t callee_def, size_t pos, const char **field, node_t *gdecl, int depth) {
+  node_t prm;
+  struct type *t;
+  *field = NULL; *gdecl = NULL;
+  if (callee_def == NULL || callee_def->code != N_FUNC_DEF) return FALSE;
+  prm = param_at_pos (callee_def, pos);
+  if (prm == NULL || prm->code != N_SPEC_DECL || prm->attr == NULL || param_declared_owned_p (prm))
+    return FALSE;
+  t = ((decl_t) prm->attr)->decl_spec.type;
+  if (t == NULL || t->mode != TM_PTR) return FALSE;
+  return ow_find_retaining_store (c2m_ctx, FUNC_DEF_BLOCK (callee_def), prm, field, gdecl, depth);
+}
+
+static int ow_retains_param (c2m_ctx_t c2m_ctx, node_t callee_def, size_t pos, const char **field, node_t *gdecl) {
+  return ow_retains_param_d (c2m_ctx, callee_def, pos, field, gdecl, 3);
+}
+
+/* Add a holder candidate for each call in N that keeps a tracked object. */
+static void push_holder (c2m_ctx_t c2m_ctx, VARR (candidate_t) *cands, node_t hdecl, const char *field,
+                         node_t key, const char *fn, int idx, int g) {
+  candidate_t h;
+  memset (&h, 0, sizeof (h));
+  h.decl = hdecl;
+  h.name = ownership_spec_decl_name (hdecl);
+  if (h.name == NULL) return;
+  h.acquire_fn = "<holder>";
+  h.acquire_pos = POS (key);
+  h.state = OS_UNOWNED;
+  h.da_state = DA_INIT;
+  h.da_only_p = 1;
+  h.da_ignore_p = 1;
+  h.alias_root = g;
+  h.holder_p = 1;
+  h.holder_field = field;
+  h.holder_call = key;
+  h.holder_fn = fn;
+  h.holder_src = idx;
+  VARR_PUSH (candidate_t, cands, h);
+}
+
+/* `T *v = new T (.., b, ..)` (KEY: the declaration or assignment, HDECL: v)
+   where T's constructor keeps b in a field: v.F is a holder of b. */
+static void collect_ctor_holders (c2m_ctx_t c2m_ctx, node_t key, node_t hdecl, node_t nw,
+                                  VARR (candidate_t) *cands) {
+  nw = peel_casts (nw);
+  if (hdecl == NULL || nw == NULL || nw->code != N_NEW || nw->attr == NULL) return;
+  node_t def = ((struct expr *) nw->attr)->def_node, args = NL_EL (nw->u.ops, 1);
+  if (def == NULL || def->code != N_FUNC_DEF || args == NULL || args->code != N_LIST) return;
+  node_t tid = NL_HEAD (nw->u.ops);
+  const char *cls = tid != NULL && tid->code == N_ID ? tid->u.s.s : "the constructor";
+  node_t p0 = param_at_pos (def, 0);
+  const char *p0n = p0 != NULL && p0->code == N_SPEC_DECL ? ownership_spec_decl_name (p0) : NULL;
+  size_t pos = p0n != NULL && strcmp (p0n, "this") == 0 ? 1 : 0;
+  for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg), pos++) {
+    node_t r = peel_casts (arg), gdecl;
+    const char *field;
+    int idx = r != NULL && r->code == N_ID ? cand_index_of_decl (cands, id_resolves_to_decl (r)) : -1;
+    if (idx < 0) continue;
+    candidate_t *a = VARR_ADDR (candidate_t, cands);
+    int g = a[idx].alias_root >= 0 ? a[idx].alias_root : idx;
+    if (a[g].da_only_p || a[g].release_fn == NULL || a[g].param_p) continue;
+    if (!ow_retains_param (c2m_ctx, def, pos, &field, &gdecl)) continue;
+    if (field != NULL) push_holder (c2m_ctx, cands, hdecl, field, key, cls, idx, g);
+    else push_holder (c2m_ctx, cands, gdecl, NULL, key, cls, idx, g);
+  }
+}
+
+/* The objects a closure body BODY names (captured by value): each makes
+   the closure variable HDECL a holder.  SEEN avoids duplicates. */
+static void collect_capture_holders (c2m_ctx_t c2m_ctx, node_t key, node_t hdecl, node_t body,
+                                     VARR (candidate_t) *cands, size_t n0) {
+  if (body == NULL) return;
+  if (body->code == N_ID) {
+    int idx = cand_index_of_decl (cands, id_resolves_to_decl (body));
+    if (idx >= 0 && (size_t) idx < n0) {
+      candidate_t *a = VARR_ADDR (candidate_t, cands);
+      int g = a[idx].alias_root >= 0 ? a[idx].alias_root : idx;
+      if (a[g].da_only_p || a[g].release_fn == NULL || a[g].param_p) return;
+      for (size_t i = n0; i < VARR_LENGTH (candidate_t, cands); i++)
+        if (a[i].holder_call == key && a[i].holder_src == idx) return;
+      push_holder (c2m_ctx, cands, hdecl, NULL, key, NULL, idx, g);
+      a = VARR_ADDR (candidate_t, cands);
+      a[VARR_LENGTH (candidate_t, cands) - 1].holder_closure_p = 1;
+    }
+    return;
+  }
+  if (!ownership_node_has_ops (body->code)) return;
+  for (node_t c = NL_HEAD (body->u.ops); c != NULL; c = NL_NEXT (c))
+    collect_capture_holders (c2m_ctx, key, hdecl, c, cands, n0);
+}
+
+/* `f = __closure_new_N (b, ..)` (what a lambda becomes: its captured
+   values, by value): f is a holder of each captured object. */
+static void collect_closure_holders (c2m_ctx_t c2m_ctx, node_t key, node_t hdecl, node_t init,
+                                     VARR (candidate_t) *cands) {
+  init = peel_casts (init);
+  if (hdecl == NULL || init == NULL || init->code != N_CALL) return;
+  node_t callee = NL_HEAD (init->u.ops), args = NL_EL (init->u.ops, 1);
+  if (callee == NULL || callee->code != N_ID || strncmp (callee->u.s.s, "__closure_new", 13) != 0
+      || args == NULL || args->code != N_LIST)
+    return;
+  size_t n0 = VARR_LENGTH (candidate_t, cands);
+  /* only real candidates (not holders) may be captured sources */
+  while (n0 > 0 && VARR_ADDR (candidate_t, cands)[n0 - 1].holder_p) n0--;
+  for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg)) {
+    node_t r = peel_casts (arg);
+    if (r != NULL && r->code == N_ID) collect_capture_holders (c2m_ctx, key, hdecl, r, cands, n0);
+  }
+}
+
+static void collect_holders_walk (c2m_ctx_t c2m_ctx, node_t n, VARR (candidate_t) *cands) {
+  if (n == NULL) return;
+  if (n->code == N_SPEC_DECL && SPEC_DECL_INIT (n) != NULL)
+    collect_closure_holders (c2m_ctx, n, n, SPEC_DECL_INIT (n), cands);
+  if (n->code == N_ASSIGN && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID)
+    collect_closure_holders (c2m_ctx, n, id_resolves_to_decl (NL_HEAD (n->u.ops)),
+                             NL_EL (n->u.ops, 1), cands);
+  if (n->code == N_SPEC_DECL && SPEC_DECL_INIT (n) != NULL)
+    collect_ctor_holders (c2m_ctx, n, n, SPEC_DECL_INIT (n), cands);
+  if (n->code == N_ASSIGN && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID)
+    collect_ctor_holders (c2m_ctx, n, id_resolves_to_decl (NL_HEAD (n->u.ops)),
+                          NL_EL (n->u.ops, 1), cands);
+  if (n->code == N_ASSIGN) {
+    /* A direct store `x.F = a` / `g = a` of a tracked object. */
+    node_t lhs = NL_HEAD (n->u.ops), r = peel_casts (NL_EL (n->u.ops, 1));
+    int idx = r != NULL && r->code == N_ID ? cand_index_of_decl (cands, id_resolves_to_decl (r)) : -1;
+    node_t hdecl = NULL;
+    const char *field = NULL;
+    if (idx >= 0 && lhs != NULL) {
+      if (lhs->code == N_FIELD || lhs->code == N_DEREF_FIELD) {
+        hdecl = holder_base_decl (NL_HEAD (lhs->u.ops));
+        field = field_name_of (lhs);
+        if (field == NULL) hdecl = NULL;
+      } else if (lhs->code == N_ID) {
+        node_t d = id_resolves_to_decl (lhs);
+        decl_t dd = d != NULL && d->code == N_SPEC_DECL ? (decl_t) d->attr : NULL;
+        if (dd != NULL && dd->scope == top_scope) hdecl = d;
+      }
+    }
+    candidate_t *a = VARR_ADDR (candidate_t, cands);
+    int g = idx >= 0 ? (a[idx].alias_root >= 0 ? a[idx].alias_root : idx) : -1;
+    if (hdecl != NULL && !a[g].da_only_p && a[g].release_fn != NULL && !a[g].param_p) {
+      candidate_t h;
+      memset (&h, 0, sizeof (h));
+      h.decl = hdecl;
+      h.name = ownership_spec_decl_name (hdecl);
+      if (h.name != NULL) {
+        h.acquire_fn = "<holder>";
+        h.acquire_pos = POS (n);
+        h.state = OS_UNOWNED;
+        h.da_state = DA_INIT;
+        h.da_only_p = 1;
+        h.da_ignore_p = 1;
+        h.alias_root = g;
+        h.holder_p = 1;
+        h.holder_field = field;
+        h.holder_call = n;
+        h.holder_fn = NULL;
+        h.holder_src = idx;
+        VARR_PUSH (candidate_t, cands, h);
+      }
+    }
+  }
+  if (n->code == N_CALL) {
+    node_t callee = NL_HEAD (n->u.ops), args = NL_EL (n->u.ops, 1);
+    node_t def = callee_def_of (callee);
+    size_t pos = 0;
+    if (def != NULL && args != NULL && args->code == N_LIST) {
+      node_t recv = NL_HEAD (args->u.ops);
+      for (node_t arg = recv; arg != NULL; arg = NL_NEXT (arg), pos++) {
+        node_t r = arg;
+        const char *field;
+        node_t gdecl, hdecl;
+        while (r != NULL && r->code == N_CAST) r = NL_EL (r->u.ops, 1);
+        if (r == NULL || r->code != N_ID) continue;
+        int idx = cand_index_of_decl (cands, id_resolves_to_decl (r));
+        if (idx < 0) continue;
+        candidate_t *a = VARR_ADDR (candidate_t, cands);
+        int g = a[idx].alias_root >= 0 ? a[idx].alias_root : idx;
+        if (a[g].da_only_p || a[g].release_fn == NULL || a[g].param_p) continue;
+        if (!ow_retains_param (c2m_ctx, def, pos, &field, &gdecl)) continue;
+        if (field != NULL) {
+          int method_p = callee != NULL && (callee->code == N_FIELD || callee->code == N_DEREF_FIELD);
+          if (!method_p || pos == 0) continue;
+          hdecl = holder_base_decl (recv);
+        } else {
+          hdecl = gdecl;
+        }
+        if (hdecl == NULL) continue;
+        candidate_t h;
+        memset (&h, 0, sizeof (h));
+        h.decl = hdecl;
+        h.name = ownership_spec_decl_name (hdecl);
+        if (h.name == NULL) continue;
+        h.acquire_fn = "<holder>";
+        h.acquire_pos = POS (n);
+        h.state = OS_UNOWNED;
+        h.da_state = DA_INIT;
+        h.da_only_p = 1;
+        h.da_ignore_p = 1;
+        h.alias_root = g;
+        h.holder_p = 1;
+        h.holder_field = field;
+        h.holder_call = n;
+        h.holder_fn = callee_name_of (callee) != NULL ? callee_name_of (callee) : "the call";
+        h.holder_src = idx;
+        VARR_PUSH (candidate_t, cands, h);
+      }
+    }
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) collect_holders_walk (c2m_ctx, c, cands);
+}
+
+static void collect_holders (c2m_ctx_t c2m_ctx, node_t body, VARR (candidate_t) *cands) {
+  size_t n0 = VARR_LENGTH (candidate_t, cands);
+  collect_holders_walk (c2m_ctx, body, cands);
+  ow_n_holders = (int) (VARR_LENGTH (candidate_t, cands) - n0);
+}
+
+/* Candidate IDX was just released: release every other member of its
+   alias group that still holds the object, so a later read or `delete`
+   through any name is reported. */
+static void ow_release_aliases (flowctx_t *ctx, int idx, pos_t pos) {
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands);
+  int g = a[idx].alias_root >= 0 ? a[idx].alias_root : idx;
+  for (size_t j = 0; j < n; j++) {
+    if ((int) j == idx || ((int) j != g && a[j].alias_root != g)) continue;
+    if (a[j].state != OS_OWNED && a[j].state != OS_LENT && !ow_maybe_owned_p (a[j].state)
+        && a[j].state != OS_DETACHED
+        && a[j].state != OS_MAYBE_RELEASED)
+      continue;
+    a[j].state = OS_RELEASED;
+    if ((int) j == g) {
+      a[j].released_p = 1;
+      record_disposition (ctx, &a[j], pos, "deleted through an alias");
+    }
+  }
+}
+
+/* Field borrows: a local whose every write copies the same `x.F` (casts
+   aside; null allowed), where x is a variable never reassigned.  A method
+   on x that deletes this.F, or `delete x.F`, leaves the local dangling. */
+
+static int fb_field_of (node_t r, node_t *fdecl, const char **field) {
+  r = peel_casts (r);
+  if (r == NULL || (r->code != N_FIELD && r->code != N_DEREF_FIELD)) return FALSE;
+  node_t base = peel_casts (NL_HEAD (r->u.ops));
+  if (base == NULL || base->code != N_ID || strcmp (base->u.s.s, "this") == 0) return FALSE;
+  *fdecl = id_resolves_to_decl (base);
+  *field = field_name_of (r);
+  return *fdecl != NULL && *field != NULL;
+}
+
+/* compute_field_borrows walks the body once (it was once per candidate:
+   quadratic in sqlite's interpreter loop).  Per eligible local: its writes
+   (all `x.F` of one x and F, or null) and whether its address is taken;
+   and the set of variables assigned anywhere (x must not be). */
+typedef struct { node_t decl, fdecl; const char *field; int bad, n; } fb_fact_t;
+typedef struct { fb_fact_t *facts; size_t nfacts; node_t *assigned; size_t nassigned, cap; } fb_walk_t;
+
+static int fb_ptr_cmp (const void *a, const void *b) {
+  uintptr_t x = (uintptr_t) ((const fb_fact_t *) a)->decl, y = (uintptr_t) ((const fb_fact_t *) b)->decl;
+  return x < y ? -1 : x > y;
+}
+static int fb_node_cmp (const void *a, const void *b) {
+  uintptr_t x = (uintptr_t) *(const node_t *) a, y = (uintptr_t) *(const node_t *) b;
+  return x < y ? -1 : x > y;
+}
+static fb_fact_t *fb_fact (fb_walk_t *w, node_t decl) {
+  fb_fact_t key;
+  if (decl == NULL || w->nfacts == 0) return NULL;
+  key.decl = decl;
+  return bsearch (&key, w->facts, w->nfacts, sizeof (fb_fact_t), fb_ptr_cmp);
+}
+static void fb_note_write (fb_fact_t *f, node_t rhs) {
+  node_t fd;
+  const char *fl;
+  if (f == NULL || f->bad || ow_null_const_p (rhs)) return;
+  if (!fb_field_of (rhs, &fd, &fl)) f->bad = 1;
+  else if (f->fdecl == NULL) { f->fdecl = fd; f->field = fl; }
+  else if (f->fdecl != fd || strcmp (f->field, fl) != 0) f->bad = 1;
+  f->n++;
+}
+static void fb_walk (node_t n, fb_walk_t *w, MIR_alloc_t alloc) {
+  if (n == NULL) return;
+  if (n->code == N_SPEC_DECL) {
+    fb_fact_t *f = fb_fact (w, n);
+    if (f != NULL && decl_has_real_init_p (SPEC_DECL_INIT (n))) fb_note_write (f, SPEC_DECL_INIT (n));
+  } else if (n->code == N_ASSIGN && NL_HEAD (n->u.ops) != NULL) {
+    node_t l = NL_HEAD (n->u.ops);
+    node_t ld = l->code == N_ID ? id_resolves_to_decl (l) : NULL;
+    if (ld != NULL) {
+      fb_note_write (fb_fact (w, ld), NL_EL (n->u.ops, 1));
+      if (w->nassigned == w->cap) {
+        size_t old = w->cap;
+        w->cap = old == 0 ? 64 : 2 * old;
+        w->assigned = w->assigned == NULL
+                        ? MIR_malloc (alloc, w->cap * sizeof (node_t))
+                        : MIR_realloc (alloc, w->assigned, old * sizeof (node_t),
+                                       w->cap * sizeof (node_t));
+      }
+      w->assigned[w->nassigned++] = ld;
+    }
+  } else if (n->code == N_ADDR && NL_HEAD (n->u.ops) != NULL) {
+    fb_fact_t *f = fb_fact (w, id_resolves_to_decl (NL_HEAD (n->u.ops)));
+    if (f != NULL) f->bad = 1;
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) fb_walk (c, w, alloc);
+}
+
+static void compute_field_borrows (MIR_alloc_t alloc, node_t body, VARR (candidate_t) *cands) {
+  candidate_t *a = VARR_ADDR (candidate_t, cands);
+  size_t n = VARR_LENGTH (candidate_t, cands), k = 0;
+  fb_walk_t w = {NULL, 0, NULL, 0, 0};
+  if (n == 0) return;
+  w.facts = MIR_malloc (alloc, n * sizeof (fb_fact_t));
+  for (size_t i = 0; i < n; i++) {
+    candidate_t *c = &a[i];
+    if (c->holder_p || c->alias_root >= 0 || c->param_p || c->addr_taken_p || !c->da_only_p
+        || c->decl == NULL || c->decl->code != N_SPEC_DECL || c->decl->attr == NULL)
+      continue;
+    struct type *t = ((decl_t) c->decl->attr)->decl_spec.type;
+    if (t == NULL || t->mode != TM_PTR) continue;
+    if (decl_has_real_init_p (SPEC_DECL_INIT (c->decl))) {
+      node_t fd;
+      const char *fl;
+      if (!ow_null_const_p (SPEC_DECL_INIT (c->decl))
+          && !fb_field_of (SPEC_DECL_INIT (c->decl), &fd, &fl))
+        continue; /* cheap rejection before the body walk */
+    }
+    w.facts[k].decl = c->decl;
+    w.facts[k].fdecl = NULL;
+    w.facts[k].field = NULL;
+    w.facts[k].bad = w.facts[k].n = 0;
+    k++;
+  }
+  w.nfacts = k;
+  if (k > 0) {
+    qsort (w.facts, k, sizeof (fb_fact_t), fb_ptr_cmp);
+    fb_walk (body, &w, alloc);
+    if (w.nassigned > 0) qsort (w.assigned, w.nassigned, sizeof (node_t), fb_node_cmp);
+    for (size_t i = 0; i < n; i++) {
+      fb_fact_t *f = fb_fact (&w, a[i].decl);
+      if (f == NULL || f->bad || f->fdecl == NULL || f->n == 0) continue;
+      if (w.nassigned > 0
+          && bsearch (&f->fdecl, w.assigned, w.nassigned, sizeof (node_t), fb_node_cmp) != NULL)
+        continue; /* x reassigned */
+      a[i].fb_decl = f->fdecl;
+      a[i].fb_field = f->field;
+    }
+  }
+  MIR_free (alloc, w.facts);
+  if (w.assigned != NULL) MIR_free (alloc, w.assigned);
+}
+
+/* Does the body N (of a method) delete this.FIELD?  *DEF set when it does
+   so outside any condition or loop, *MAYBE when only inside one.  Calls
+   to other methods on `this` are followed DEPTH deep. */
+static void fb_callee_deletes (node_t n, const char *field, int cond, int depth, int *def, int *maybe) {
+  if (n == NULL) return;
+  if (n->code == N_LAMBDA) return;
+  if (n->code == N_DELETE) {
+    node_t e = peel_casts (NL_EL (n->u.ops, 1));
+    if (e != NULL && (e->code == N_FIELD || e->code == N_DEREF_FIELD) && this_id_p (NL_HEAD (e->u.ops))
+        && field_name_of (e) != NULL && strcmp (field_name_of (e), field) == 0) {
+      if (cond) *maybe = 1; else *def = 1;
+    }
+  } else if (n->code == N_CALL && depth > 0) {
+    node_t callee = NL_HEAD (n->u.ops), args = NL_EL (n->u.ops, 1);
+    node_t cd = callee_def_of (callee);
+    if (callee != NULL && (callee->code == N_FIELD || callee->code == N_DEREF_FIELD)
+        && args != NULL && args->code == N_LIST && this_id_p (NL_HEAD (args->u.ops))
+        && cd != NULL && cd->code == N_FUNC_DEF)
+      fb_callee_deletes (FUNC_DEF_BLOCK (cd), field, cond, depth - 1, def, maybe);
+  }
+  int c2 = cond || n->code == N_IF || n->code == N_WHILE || n->code == N_DO || n->code == N_FOR
+           || n->code == N_FORIN || n->code == N_SWITCH || n->code == N_TRY || n->code == N_COND
+           || n->code == N_ANDAND || n->code == N_OROR;
+  if (!ownership_node_has_ops (n->code)) return;
+  int first = 1;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+    /* an `if`'s condition runs unconditionally; its arms don't */
+    int cc = n->code == N_IF && first ? cond : c2;
+    if (n->code == N_IF && c == NL_EL (n->u.ops, 1)) cc = cond;
+    fb_callee_deletes (c, field, cc, depth, def, maybe);
+    first = 0;
+  }
+}
+
+/* CALL ran: a method on x that deletes x.F (or `delete x.F`, via
+   fb_on_delete) leaves each field borrow of x.F dangling. */
+static void fb_release (flowctx_t *ctx, node_t xdecl, const char *field, int definite) {
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  for (size_t i = 0; i < VARR_LENGTH (candidate_t, ctx->cands); i++) {
+    if (a[i].fb_decl != xdecl || strcmp (a[i].fb_field, field) != 0) continue;
+    if (a[i].state == OS_DETACHED)
+      a[i].state = definite ? OS_RELEASED : OS_MAYBE_RELEASED;
+    else if (a[i].state == OS_MAYBE_RELEASED && definite)
+      a[i].state = OS_RELEASED;
+  }
+}
+
+
+static void fb_on_call (flowctx_t *ctx, node_t call) {
+  node_t callee = NL_HEAD (call->u.ops), args = NL_EL (call->u.ops, 1);
+  node_t def = callee_def_of (callee);
+  if (callee == NULL || (callee->code != N_FIELD && callee->code != N_DEREF_FIELD)
+      || args == NULL || args->code != N_LIST || def == NULL || def->code != N_FUNC_DEF)
+    return;
+  node_t xd = holder_base_decl (NL_HEAD (args->u.ops));
+  if (xd == NULL) return;
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  for (size_t i = 0; i < VARR_LENGTH (candidate_t, ctx->cands); i++) {
+    if (a[i].fb_decl != xd) continue;
+    int d = 0, m = 0;
+    fb_callee_deletes (FUNC_DEF_BLOCK (def), a[i].fb_field, 0, 3, &d, &m);
+    if (d || m) fb_release (ctx, xd, a[i].fb_field, d);
+  }
+}
+
+/* A write to a field borrow: `b = x.F` names a live object again. */
+static void fb_on_write (flowctx_t *ctx, int idx, node_t rhs) {
+  candidate_t *c = &VARR_ADDR (candidate_t, ctx->cands)[idx];
+  if (c->fb_decl == NULL || rhs == NULL) return;
+  c->state = ow_null_const_p (rhs) ? OS_UNOWNED : OS_DETACHED;
+}
+
+/* Set addr_taken_p on each candidate whose address (`&x`) N takes. */
+/* Count the uses of PRM in N, and those of the form `*PRM = <param>`
+   (*GOOD), noting the stored parameter in *SRC (-2: differing ones). */
+static void out_store_scan (node_t n, node_t def, node_t prm, int *uses, int *good, int *src) {
+  if (n == NULL) return;
+  if (n->code == N_ID && id_resolves_to_decl (n) == prm) { (*uses)++; return; }
+  if (n->code == N_ASSIGN) {
+    node_t lhs = NL_HEAD (n->u.ops), in = lhs != NULL && lhs->code == N_DEREF ? peel_casts (NL_HEAD (lhs->u.ops)) : NULL;
+    if (in != NULL && in->code == N_ID && id_resolves_to_decl (in) == prm) {
+      node_t r = peel_casts (NL_EL (n->u.ops, 1)), q;
+      int k = -1;
+      if (r != NULL && r->code == N_ID)
+        for (size_t i = 0; (q = param_at_pos (def, i)) != NULL; i++)
+          if (q == id_resolves_to_decl (r) && q != prm) k = (int) i;
+      (*uses)++;
+      if (k >= 0) {
+        (*good)++;
+        *src = *src == -1 || *src == k ? k : -2;
+      }
+      out_store_scan (NL_EL (n->u.ops, 1), def, prm, uses, good, src);
+      return;
+    }
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) out_store_scan (c, def, prm, uses, good, src);
+}
+
+/* For DEF's parameter J (a `T **`) used only as `*J = K` with K another
+   parameter, K's position; else -1: `put (&x, a)` is then `x = a`. */
+static int ow_out_store_src (node_t def, size_t j) {
+  node_t prm;
+  int uses = 0, good = 0, src = -1;
+  if (def == NULL || def->code != N_FUNC_DEF || (prm = param_at_pos (def, j)) == NULL
+      || prm->code != N_SPEC_DECL || prm->attr == NULL)
+    return -1;
+  struct type *t = ((decl_t) prm->attr)->decl_spec.type;
+  if (t == NULL || t->mode != TM_PTR || t->u.ptr_type == NULL || t->u.ptr_type->mode != TM_PTR)
+    return -1;
+  out_store_scan (FUNC_DEF_BLOCK (def), def, prm, &uses, &good, &src);
+  return uses > 0 && uses == good && src >= 0 ? src : -1;
+}
+
+/* Call CALL: for each argument `&x` in an out-store position, x's decl
+   and the argument stored into it (via FN). */
+static void for_out_stores (node_t call, out_store_fn fn, void *data) {
+  node_t callee = NL_HEAD (call->u.ops), args = NL_EL (call->u.ops, 1);
+  node_t def = callee_def_of (callee);
+  size_t j = 0;
+  if (def == NULL || args == NULL || args->code != N_LIST) return;
+  for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg), j++) {
+    node_t ad = peel_casts (arg);
+    if (ad == NULL || ad->code != N_ADDR) continue;
+    node_t x = peel_casts (NL_HEAD (ad->u.ops));
+    if (x == NULL || x->code != N_ID) continue;
+    int k = ow_out_store_src (def, j);
+    if (k < 0) continue;
+    node_t src = NL_EL (args->u.ops, k);
+    if (src == NULL) continue;
+    fn (id_resolves_to_decl (x), src, data);
+  }
+}
+
+static void mark_out_written (node_t xdecl, node_t src_arg, void *data) {
+  VARR (candidate_t) *cands = data;
+  node_t r = peel_casts (src_arg);
+  candidate_t *a = VARR_ADDR (candidate_t, cands);
+  (void) r;
+  for (size_t i = 0; i < VARR_LENGTH (candidate_t, cands); i++)
+    if (a[i].decl == xdecl) a[i].out_written_p = 1;
+}
+
+static void mark_addr_taken (node_t n, VARR (candidate_t) *cands) {
+  if (n == NULL) return;
+  if (n->code == N_CALL) {
+    /* `&x` given to an out-store parameter: a write to x, not an escape
+       (unless x doesn't become an alias, see compute_alias_groups) */
+    for_out_stores (n, mark_out_written, cands);
+    node_t callee = NL_HEAD (n->u.ops), args = NL_EL (n->u.ops, 1);
+    node_t def = callee_def_of (callee);
+    size_t j = 0;
+    mark_addr_taken (callee, cands);
+    if (args != NULL && args->code == N_LIST)
+      for (node_t arg = NL_HEAD (args->u.ops); arg != NULL; arg = NL_NEXT (arg), j++) {
+        node_t ad = peel_casts (arg);
+        if (ad != NULL && ad->code == N_ADDR && def != NULL && ow_out_store_src (def, j) >= 0
+            && peel_casts (NL_HEAD (ad->u.ops)) != NULL
+            && peel_casts (NL_HEAD (ad->u.ops))->code == N_ID)
+          continue;
+        mark_addr_taken (arg, cands);
+      }
+    return;
+  }
+  if (n->code == N_ADDR) {
+    node_t target = id_resolves_to_decl (NL_HEAD (n->u.ops));
+    if (target != NULL) {
+      candidate_t *a = VARR_ADDR (candidate_t, cands);
+      for (size_t i = 0; i < VARR_LENGTH (candidate_t, cands); i++)
+        if (a[i].decl == target) a[i].addr_taken_p = 1;
+    }
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) mark_addr_taken (c, cands);
+}
+
+/* TRUE when N contains a type-checked `new` expression.  (Bodies of
+   generic methods nothing calls are never checked: their nodes carry no
+   attributes, and the analysis must not walk them.) */
+static int subtree_has_new_p (node_t n) {
+  if (n == NULL) return FALSE;
+  if (n->code == N_NEW) return n->attr != NULL;
+  if (!ownership_node_has_ops (n->code)) return FALSE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (subtree_has_new_p (c)) return TRUE;
+  return FALSE;
+}
+
 static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   /* c2m_ctx parameter named so the POS()/check_decl_pos() macros expand. */
   VARR (candidate_t) *cands;
@@ -4273,6 +5763,13 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   collect_candidates (c2m_ctx, FUNC_DEF_BLOCK (func_def), cands);
   /* Seed param candidates so interprocedural summary inference can fire. */
   collect_param_candidates (c2m_ctx, func_def, cands);
+  mark_addr_taken (FUNC_DEF_BLOCK (func_def), cands);
+  compute_alias_groups (FUNC_DEF_BLOCK (func_def), cands);
+  collect_holders (c2m_ctx, FUNC_DEF_BLOCK (func_def), cands);
+  compute_field_borrows (alloc, FUNC_DEF_BLOCK (func_def), cands);
+  ow_any_field_borrow_p = 0;
+  for (size_t i = 0; i < VARR_LENGTH (candidate_t, cands); i++)
+    if (VARR_ADDR (candidate_t, cands)[i].fb_decl != NULL) ow_any_field_borrow_p = 1;
 
   /* Cheap pre-filter: if no candidates at all and the function cannot
      possibly set returns_owned_inline_p via a direct return-acquire shape,
@@ -4280,7 +5777,10 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
      CFG build + dataflow.  This preserves correctness for wrappers because
      we still let the inline detection run when it might fire. */
   if (VARR_LENGTH (candidate_t, cands) == 0 &&
-      !func_might_return_owned_inline (func_def)) {
+      !func_might_return_owned_inline (func_def)
+      /* a `new` that no binding holds (`show (new Box ())`,
+         `new Q ().M ()`) is checked by the walk */
+      && !subtree_has_new_p (FUNC_DEF_BLOCK (func_def))) {
     /* No ownership state to track and no inline acquire return → trivial summary. */
     ow_last_trivial_p = 1;
     summary_install (c2m_ctx, func_def, 0, NULL, 0, NULL);
@@ -4312,6 +5812,12 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   builder.curr_bb = -1;
   VARR_CREATE (int, builder.loop_continues, alloc, 4);
   VARR_CREATE (int, builder.loop_breaks,    alloc, 4);
+  VARR_CREATE (int, builder.switch_heads,   alloc, 4);
+  VARR_CREATE (int, builder.switch_dflts,   alloc, 4);
+  VARR_CREATE (node_t, builder.label_stmts, alloc, 4);
+  VARR_CREATE (int, builder.label_bbs,       alloc, 4);
+  VARR_CREATE (node_t, builder.goto_targets, alloc, 4);
+  VARR_CREATE (int, builder.goto_bbs,        alloc, 4);
   /* Entry first, then exit (so exit_bb id is stable for early returns). */
   cfg.entry_bb = bb_new (&builder);
   cfg.exit_bb  = bb_new (&builder);
@@ -4321,8 +5827,15 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
      live BB to the exit. */
   if (builder.curr_bb >= 0 && builder.curr_bb != cfg.exit_bb)
     bb_link (&builder, builder.curr_bb, cfg.exit_bb, EDGE_FALL);
+  cfg_link_gotos (&builder);
+  VARR_DESTROY (node_t, builder.label_stmts);
+  VARR_DESTROY (int, builder.label_bbs);
+  VARR_DESTROY (node_t, builder.goto_targets);
+  VARR_DESTROY (int, builder.goto_bbs);
   VARR_DESTROY (int, builder.loop_continues);
   VARR_DESTROY (int, builder.loop_breaks);
+  VARR_DESTROY (int, builder.switch_heads);
+  VARR_DESTROY (int, builder.switch_dflts);
 
   /* ---- Run analysis ---- */
   ctx.c2m_ctx   = c2m_ctx;
@@ -4432,22 +5945,6 @@ static mir_llong ow_fam_get_nelem (VARR (ow_fam_alloc_t) * allocs, node_t decl) 
   return -1;
 }
 
-static int ow_const_ull (node_t n, mir_ullong *out) {
-  struct expr *e;
-  if (n == NULL || n->attr == NULL) return 0;
-  e = (struct expr *) n->attr;
-  if (!e->const_p || e->type == NULL) return 0;
-  if (signed_integer_type_p (e->type)) {
-    if (e->c.i_val < 0) return 0;
-    *out = (mir_ullong) e->c.i_val;
-    return 1;
-  }
-  if (integer_type_p (e->type) || e->type->mode == TM_PTR) {
-    *out = e->c.u_val;
-    return 1;
-  }
-  return 0;
-}
 
 /* Constant byte count of malloc / calloc / realloc, or 0 if unknown. */
 static int ow_call_const_alloc_size (node_t call, mir_ullong *sz_out) {
@@ -4665,6 +6162,166 @@ static void ow_fam_analyze_func (c2m_ctx_t c2m_ctx, node_t func_def) {
  * pass marked as auto-defer candidates, and kicking off the per-function
  * leak check at each N_FUNC_DEF.  When `verbose_p` is set, prints one line
  * per candidate.  Never mutates the AST. */
+/* `x.Detach()` / `detach x` takes a String out of its scope's hands: the
+   caller then owns one reference and must c2m_str_drop it.  Passed to a
+   call or stored in a field, a global or through a pointer, it leaks: the
+   callee or the holder takes a reference of its own, and nothing drops the
+   detached one.  Only a local (released by hand) or a return wants it. */
+static int detach_expr_p (node_t e) {
+  while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+  if (e == NULL) return FALSE;
+  if (e->code == N_DETACH) { /* `detach new T` hands an object on: not a String */
+    struct expr *de = e->attr;
+    return de != NULL && de->type != NULL && builtin_string_type_p (de->type);
+  }
+  if (e->code == N_CALL) {
+    node_t f = NL_HEAD (e->u.ops);
+    if (f != NULL && (f->code == N_FIELD || f->code == N_DEREF_FIELD)) {
+      node_t m = NL_EL (f->u.ops, 1);
+      return m != NULL && m->code == N_ID && strcmp (m->u.s.s, "Detach") == 0;
+    }
+  }
+  return FALSE;
+}
+static int local_var_lvalue_p (c2m_ctx_t c2m_ctx, node_t lv) {
+  node_t def = id_resolves_to_decl (lv);
+  decl_t d;
+  if (def == NULL || def->code != N_SPEC_DECL || def->attr == NULL) return FALSE;
+  d = (decl_t) def->attr;
+  return d->scope != NULL && d->scope != top_scope && !d->decl_spec.static_p
+         && !d->decl_spec.extern_p && !d->decl_spec.thread_local_p;
+}
+/* The parameter of FUNC_DEF that ID names, or NULL. */
+static node_t param_named_by (node_t func_def, node_t id) {
+  node_t def = id_resolves_to_decl (id), p;
+  if (def == NULL) return NULL;
+  for (size_t i = 0; (p = param_at_pos (func_def, i)) != NULL; i++)
+    if (p == def) return p;
+  return NULL;
+}
+
+typedef struct { node_t decl, src; int bad, writes; } copy_scan_t;
+
+static void copy_scan (node_t n, copy_scan_t *sc_) {
+  if (n == NULL || sc_->bad) return;
+  node_t rhs = NULL;
+  int hit = 0;
+  if (n->code == N_SPEC_DECL && n == sc_->decl) {
+    rhs = SPEC_DECL_INIT (n);
+    hit = rhs != NULL && decl_has_real_init_p (rhs);
+  } else if (n->code == N_ASSIGN && NL_HEAD (n->u.ops) != NULL
+             && id_resolves_to_decl (NL_HEAD (n->u.ops)) == sc_->decl) {
+    rhs = NL_EL (n->u.ops, 1);
+    hit = 1;
+  } else if (n->code == N_ADDR && NL_HEAD (n->u.ops) != NULL
+             && id_resolves_to_decl (NL_HEAD (n->u.ops)) == sc_->decl) {
+    sc_->bad = 1;
+    return;
+  } else if ((n->code == N_ADD_ASSIGN || n->code == N_SUB_ASSIGN || n->code == N_INC
+              || n->code == N_DEC || n->code == N_POST_INC || n->code == N_POST_DEC)
+             && NL_HEAD (n->u.ops) != NULL && id_resolves_to_decl (NL_HEAD (n->u.ops)) == sc_->decl) {
+    sc_->bad = 1;
+    return;
+  }
+  if (hit) {
+    sc_->writes++;
+    if (!ow_null_const_p (rhs)) {
+      node_t r = peel_casts (rhs);
+      node_t d = r != NULL && r->code == N_ID ? id_resolves_to_decl (r) : NULL;
+      if (d == NULL || (sc_->src != NULL && sc_->src != d)) sc_->bad = 1;
+      else sc_->src = d;
+    }
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) copy_scan (c, sc_);
+}
+
+/* If the local DECL of FUNC_DEF only ever holds copies (casts aside) of one
+   parameter, directly or through other such locals, that parameter. */
+static node_t local_copy_of_param (node_t func_def, node_t decl, int depth) {
+  node_t p;
+  copy_scan_t sc_ = {decl, NULL, 0, 0};
+  if (decl == NULL || depth <= 0) return NULL;
+  for (size_t i = 0; (p = param_at_pos (func_def, i)) != NULL; i++)
+    if (p == decl) return NULL; /* the parameter itself */
+  if (decl->code == N_SPEC_DECL && decl_has_real_init_p (SPEC_DECL_INIT (decl))) {
+    /* cheap rejection before the body scan: `T *p = new T`, `= f ()` */
+    node_t r = peel_casts (SPEC_DECL_INIT (decl));
+    if (!ow_null_const_p (SPEC_DECL_INIT (decl)) && (r == NULL || r->code != N_ID)) return NULL;
+  }
+  copy_scan (FUNC_DEF_BLOCK (func_def), &sc_);
+  if (sc_.bad || sc_.src == NULL) return NULL;
+  for (size_t i = 0; (p = param_at_pos (func_def, i)) != NULL; i++)
+    if (p == sc_.src) return p;
+  return local_copy_of_param (func_def, sc_.src, depth - 1);
+}
+
+static node_t detach_func_def; /* the function check_detach_stores walks */
+
+static void check_detach_stores (c2m_ctx_t c2m_ctx, node_t n) {
+  if (n == NULL || !ownership_node_has_ops (n->code)) return;
+  if (n->code == N_IF) {
+    /* A constant condition (`if (__owns (0))` in a non-owning specialization)
+       has a dead arm: don't check code that can't run. */
+    mir_ullong cv;
+    if (ow_const_ull (NL_EL (n->u.ops, 1), &cv)) {
+      check_detach_stores (c2m_ctx, NL_EL (n->u.ops, cv != 0 ? 2 : 3));
+      return;
+    }
+  }
+  if (n->code == N_DELETE && detach_func_def != NULL) {
+    /* `delete p` of a parameter: the function must own it, which only its
+       signature can say (`owned T *p`); a plain parameter is borrowed. */
+    node_t e = NL_EL (n->u.ops, 1), prm;
+    while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+    if (e != NULL && e->code == N_ID && strcmp (e->u.s.s, "this") != 0
+        && strncmp (e->u.s.s, "__", 2) != 0 /* compiler thunks */
+        && (prm = param_named_by (detach_func_def, e)) != NULL) {
+      param_attr_t pa = classify_param_attr (prm);
+      struct expr *pe = e->attr;
+      if (pa != PA_TAKES && pa != PA_RELEASES && pe != NULL && pe->type != NULL
+          && pe->type->mode == TM_PTR)
+        error (c2m_ctx, POS (n),
+               "`delete %s`: the parameter `%s` is borrowed, so this function doesn't own "
+               "it\n  hint: declare it `owned` (`owned T *%s`) to take ownership; callers then "
+               "write `move x`",
+               e->u.s.s, e->u.s.s, e->u.s.s);
+    } else if (e != NULL && e->code == N_ID
+               && (prm = local_copy_of_param (detach_func_def, id_resolves_to_decl (e), 4)) != NULL) {
+      /* `void *p = b; delete (Box *) p;`: the same, through a copy */
+      param_attr_t pa = classify_param_attr (prm);
+      decl_t pd = prm->attr != NULL ? (decl_t) prm->attr : NULL;
+      const char *pn = ownership_spec_decl_name (prm);
+      if (pa != PA_TAKES && pa != PA_RELEASES && pd != NULL && pd->decl_spec.type != NULL
+          && pd->decl_spec.type->mode == TM_PTR && pn != NULL && strcmp (pn, "this") != 0)
+        error (c2m_ctx, POS (n),
+               "`delete %s`: `%s` is a copy of the parameter `%s`, which is borrowed, so this "
+               "function doesn't own it\n  hint: declare it `owned` (`owned T *%s`) to take "
+               "ownership; callers then write `move x`",
+               e->u.s.s, e->u.s.s, pn, pn);
+    }
+  }
+  if (n->code == N_CALL) {
+    node_t args = NL_EL (n->u.ops, 1);
+    for (node_t a = args != NULL ? NL_HEAD (args->u.ops) : NULL; a != NULL; a = NL_NEXT (a))
+      if (detach_expr_p (a))
+        warning (c2m_ctx, POS (a),
+                 "a detached String passed to a call is never released: the callee takes its own "
+                 "reference\n  hint: pass the String itself (drop `Detach()` / `detach`)");
+  } else if (n->code == N_ASSIGN && detach_expr_p (NL_EL (n->u.ops, 1))
+             && !local_var_lvalue_p (c2m_ctx, NL_HEAD (n->u.ops))) {
+    warning (c2m_ctx, POS (n),
+             "a detached String stored here is never released: a field, global or collection "
+             "takes its own reference\n  hint: store the String itself (drop `Detach()` / `detach`)");
+  } else if (n->code == N_RETURN && detach_expr_p (NL_EL (n->u.ops, 1))) {
+    warning (c2m_ctx, POS (n),
+             "a detached String returned is never released: a returned String already passes "
+             "to the caller\n  hint: return the String itself (drop `Detach()` / `detach`)");
+  }
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (c->code != N_FUNC_DEF) check_detach_stores (c2m_ctx, c);
+}
+
 static void ownership_walk (c2m_ctx_t c2m_ctx, node_t n, int *count, int verbose_p) {
   if (n == NULL) return;
 
@@ -4678,7 +6335,12 @@ static void ownership_walk (c2m_ctx_t c2m_ctx, node_t n, int *count, int verbose
     ow_fam_analyze_func (c2m_ctx, n);
     /* Diagnostics-only, single-function syntactic check -- run once, on the
        final pass, same as every other diagnostic emitted from this walk. */
-    if (!ownership_silent_pass_p) check_unowned_pointer_collections (c2m_ctx, n);
+    if (!ownership_silent_pass_p) {
+      check_unowned_pointer_collections (c2m_ctx, n);
+      detach_func_def = n;
+      check_detach_stores (c2m_ctx, FUNC_DEF_BLOCK (n));
+      detach_func_def = NULL;
+    }
   }
 
   if (n->code == N_SPEC_DECL) {
@@ -4754,6 +6416,7 @@ static int ownership_run (c2m_ctx_t c2m_ctx, node_t module) {
     HTAB_CLEAR (ow_fname_t, ow_fname_tab);
   }
   ow_collect_func_defs (module);
+  ow_callee_memo_clear ();
 
   /* ---- Inference (silent): one full walk + call-graph worklist drain ---- */
   ownership_silent_pass_p = 1;
@@ -4808,3 +6471,110 @@ static int ownership_run (c2m_ctx_t c2m_ctx, node_t module) {
 
   return 0;
 }
+
+/* ── -fno-ownership: the reduced pass ────────────────────────────────────
+ * The analysis also decides things the generated code relies on:
+ *   - the scope-exit `delete` of an `owned` local (auto_release_call);
+ *   - which `move x` arguments leave x readable (an `owned` parameter);
+ *   - flexible-array bounds (ow_fam_analyze_func).
+ * This pass computes just those, silently: flexible arrays everywhere, the
+ * move rule by a syntactic scan of the calls, and the full per-function
+ * analysis only in functions that declare an `owned` local (in every
+ * function under -fobject-guards, whose checks it places).  No inference
+ * across functions (summaries stay empty: an `owned` C allocation passed to
+ * a C function the body of which would show it borrows is then not
+ * auto-freed), no diagnostics, no syntactic checks, no report.  Null checks
+ * the analysis would have removed stay in. */
+
+static int ow_has_owned_local_p (node_t n) {
+  if (n == NULL) return FALSE;
+  if (n->code == N_LAMBDA) return FALSE;
+  if (n->code == N_SPEC_DECL && n->attr != NULL) {
+    decl_t d = (decl_t) n->attr;
+    if (d->owned_p && !d->unowned_p) return TRUE;
+  }
+  if (!ownership_node_has_ops (n->code)) return FALSE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (ow_has_owned_local_p (c)) return TRUE;
+  return FALSE;
+}
+
+/* `f (.., move x, ..)` with an `owned` parameter: x stays readable. */
+static void ow_lite_note_moves (node_t n) {
+  if (n == NULL) return;
+  if (n->code == N_CALL && n->attr != NULL) {
+    node_t callee = NL_HEAD (n->u.ops), args = NL_EL (n->u.ops, 1);
+    node_t def = callee_def_of (callee);
+    size_t pos = 0;
+    if (def != NULL && args != NULL && args->code == N_LIST)
+      for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a), pos++)
+        if (classify_param_attr (param_at_pos (def, pos)) == PA_TAKES) ow_note_alias_move (a);
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) ow_lite_note_moves (c);
+}
+
+static void ow_lite_walk (c2m_ctx_t c2m_ctx, node_t n) {
+  if (n == NULL) return;
+  if (n->code == N_FUNC_DEF) {
+    node_t body = FUNC_DEF_BLOCK (n);
+    ow_lite_note_moves (body);
+    /* -fobject-guards places its liveness checks where the analysis finds a
+       maybe-freed object: with guards on, every function is analysed. */
+    if (n->attr != NULL
+        && ((c2m_options != NULL && c2m_options->object_guards_p) || ow_has_owned_local_p (body)))
+      ow_analyze_function (c2m_ctx, n);
+    ow_fam_analyze_func (c2m_ctx, n);
+  }
+  if (!ownership_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) ow_lite_walk (c2m_ctx, c);
+}
+
+static int ownership_run_lite (c2m_ctx_t c2m_ctx, node_t module) {
+  MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
+  int saved_auto = 0, saved_report = 0;
+  report_curr_class_name = NULL;
+  report_header_emitted_p = 0;
+  ow_alloc = alloc;
+  if (func_summaries == NULL)
+    VARR_CREATE (func_summary_t, func_summaries, alloc, 64);
+  else
+    VARR_TRUNC (func_summary_t, func_summaries, 0);
+  if (ow_funcs == NULL) {
+    VARR_CREATE (ow_funcinfo_t, ow_funcs, alloc, 128);
+    VARR_CREATE (int, ow_worklist, alloc, 64);
+    HTAB_CREATE (ow_fidx_t, ow_fidx_tab, alloc, 512, ow_fidx_hash, ow_fidx_eq, NULL);
+    HTAB_CREATE (ow_fname_t, ow_fname_tab, alloc, 512, ow_fname_hash, ow_fname_eq, NULL);
+  } else {
+    for (size_t i = 0; i < VARR_LENGTH (ow_funcinfo_t, ow_funcs); i++)
+      VARR_DESTROY (int, VARR_ADDR (ow_funcinfo_t, ow_funcs)[i].dependents);
+    VARR_TRUNC (ow_funcinfo_t, ow_funcs, 0);
+    VARR_TRUNC (int, ow_worklist, 0);
+    HTAB_CLEAR (ow_fidx_t, ow_fidx_tab);
+    HTAB_CLEAR (ow_fname_t, ow_fname_tab);
+  }
+  ow_collect_func_defs (module);
+  ow_callee_memo_clear ();
+  /* final-pass mode (so `owned` locals get their scope-exit delete), muted;
+     -fauto-release needs the full analysis: off here */
+  if (c2m_options != NULL) {
+    saved_auto = c2m_options->auto_release_p;
+    saved_report = c2m_options->ownership_report_p;
+    c2m_options->auto_release_p = 0;
+    c2m_options->ownership_report_p = 0;
+  }
+  ownership_silent_pass_p = 0;
+  ow_inference_p = 0;
+  summaries_pass_idx = OWNERSHIP_MAX_PASSES;
+  ow_mute_p = 1;
+  ow_lite_walk (c2m_ctx, module);
+  ow_mute_p = 0;
+  if (c2m_options != NULL) {
+    c2m_options->auto_release_p = saved_auto;
+    c2m_options->ownership_report_p = saved_report;
+  }
+  return 0;
+}
+
+#undef warning
+#undef error

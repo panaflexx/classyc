@@ -168,8 +168,8 @@ printf("was %s\n", was);          // was closed1
 | `strdup((char *) s)` | hand a C function a buffer it will `free` |
 
 **Never `free()` a String** — not one you made, not one you detached. Its
-pointer is 8 bytes past the allocation. `examples/classy-map-bench-fibers.cy`
-still does this and aborts with "free(): invalid pointer".
+pointer is 8 bytes past the allocation, so `free` aborts with "free():
+invalid pointer".
 
 ## Pitfalls
 

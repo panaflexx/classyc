@@ -9,18 +9,15 @@
 
 #include <stdio.h>
 
-/* ---------- detach: String escape ---------- *
- * Without `detach`, a String built in a helper is tracked by the helper's
- * function-level arena; returning it is already protected by the existing
- * `release_keeping` logic at N_RETURN.  But once we start having callers
- * stash it long-term (e.g. into a heap class field across iterations), we
- * want a way to escape the value explicitly.  `detach` makes that explicit.
+/* ---------- returning a String ---------- *
+ * Strings are reference counted: a returned String passes to the caller,
+ * and a field or collection that stores it takes its own reference.
+ * `detach` is only for a String you will release by hand (c2m_str_drop).
  */
 String build_label(int i) {
-    /* `detach` here is redundant for `return` itself (release_keeping covers
-     * it) but exercises the parse + codegen path on a String value: it must
-     * still produce the correct string. */
-    return detach (String)"x#" + i;
+    /* A returned String passes to the caller; `detach` here would leak it
+     * (the compiler warns). */
+    return (String)"x#" + i;
 }
 
 /* ---------- detach: pointer-to-class escape ---------- */

@@ -6,7 +6,7 @@
  *   Domain   · Doc* owning stack List  · Hit by-value List (POD rank DTO)
  *            · Term* inverted map ownsValues · enums + nameof
  *   Memory   · stack List/Map RAII · value-returning Take/Copy/Where
- *            · List<Doc*>.owns() · Map<String,Term*>.ownsValues()
+ *            · List<owned Doc*> · Map<String, owned Term*>
  *            · unowned for malloc/popen buffers (C heap, not `new`)
  *   LINQ     · capturing Where (local min_score) · Take / Sort on ranked hits
  *   Map      · stack Map for O(1) term → Term*  · title-path scan fallback
@@ -587,7 +587,7 @@ String intern_word(const char* s, int len) {
 }
 
 /* Index every alphanumeric token in plain body into inv (owns Term*). */
-void map_doc_into(Doc* d, Map<String, Term*>* inv) {
+void map_doc_into(Doc* d, Map<String, owned Term*>* inv) {
     const char* p = d.body;
     if (!p) return;
     int i = 0;
@@ -605,7 +605,7 @@ void map_doc_into(Doc* d, Map<String, Term*>* inv) {
                     } else {
                         t = new Term(w);
                         t.docIds.Add(d.id);
-                        inv.Set(w, t);
+                        inv.Set(w, move t);
                     }
                 }
             }
@@ -631,7 +631,7 @@ void map_doc_into(Doc* d, Map<String, Term*>* inv) {
                     } else {
                         term = new Term(w);
                         term.docIds.Add(d.id);
-                        inv.Set(w, term);
+                        inv.Set(w, move term);
                     }
                 }
             }
@@ -677,7 +677,7 @@ String title_for(const char* path, DocKind kind) {
     return str_dup_c(base);
 }
 
-void ingest_file(const char* path, List<Doc*>* corpus, Map<String, Term*>* inv) {
+void ingest_file(const char* path, List<owned Doc*>* corpus, Map<String, owned Term*>* inv) {
     /* g_max_files == 0 → unlimited */
     if (g_max_files > 0 && g_files_indexed >= g_max_files) return;
     if (!path_safe(path)) return;
@@ -709,8 +709,8 @@ void ingest_file(const char* path, List<Doc*>* corpus, Map<String, Term*>* inv) 
     String body = (String)plain;   /* hand off malloc buffer as String */
 
     Doc* d = new Doc(id, title, pstr, sec, kind, body);
-    corpus.Add(d);
     map_doc_into(d, inv);
+    corpus.Add(move d);
 
     g_files_indexed++;
     g_bytes_indexed += (long)strlen(plain);
@@ -2023,7 +2023,7 @@ int save_index(List<Doc*>* corpus, Map<String, Term*>* inv) {
     return 1;
 }
 
-int load_index(List<Doc*>* corpus, Map<String, Term*>* inv) {
+int load_index(List<owned Doc*>* corpus, Map<String, owned Term*>* inv) {
     ui_set_status("loading cdb ← %s …", g_cdb_path);
     if (!g_tui_mode) {
         printf("  loading binary index ← %s\n", g_cdb_path);
@@ -2093,7 +2093,7 @@ int load_index(List<Doc*>* corpus, Map<String, Term*>* inv) {
         free(title); free(path); free(section);
         String body = str_dup_c("");
         Doc* d = new Doc((int)id, st, sp, ss, (DocKind)kind, body);
-        corpus.Add(d);
+        corpus.Add(move d);
         if (((int)i % 2000) == 0)
             ui_set_status("loading docs… %u / %u", i + 1, n_docs);
     }
@@ -2130,7 +2130,7 @@ int load_index(List<Doc*>* corpus, Map<String, Term*>* inv) {
             for (uint32_t r = 0; r < tf; r++) t.docIds.Add((int)doc_id);
             loaded_posts++;
         }
-        inv.Set(w, t);
+        inv.Set(w, move t);
         if ((ti % 2000) == 0 || (loaded_posts % 50000) == 0) {
             g_ui_n_terms = inv.Count();
             ui_set_status("loading postings… %u terms · %u pairs",
@@ -2200,11 +2200,8 @@ int main(int argc, char** argv) {
     resolve_cdb_path(db_override);
     ensure_parent_dir(g_cdb_path);
 
-    auto corpus = List<Doc*>();
-    corpus.Owns();
-
-    auto inv = Map<String, Term*>();
-    inv.OwnsValues();   /* ~Map deletes each Term* */
+    auto corpus = List<owned Doc*>();
+    auto inv = Map<String, owned Term*>();   /* ~Map deletes each Term* */
 
     if (roots.Count() == 0) {
         const char* defs[] = {
@@ -2265,10 +2262,8 @@ int main(int argc, char** argv) {
             if (!loaded) {
                 ui_set_status("cache unreadable — will reindex…");
                 /* drop any partial corpus from a failed load */
-                corpus = List<Doc*>();
-                corpus.Owns();
-                inv = Map<String, Term*>();
-                inv.OwnsValues();
+                corpus = List<owned Doc*>();
+                inv = Map<String, owned Term*>();
                 g_ui_corpus = &corpus;
                 g_ui_inv = &inv;
                 g_from_cdb = 0;
@@ -2291,10 +2286,8 @@ int main(int argc, char** argv) {
         g_files_seen = 0;
         g_from_cdb = 0;
 
-        auto corpus2 = List<Doc*>();
-        corpus2.Owns();
-        auto inv2 = Map<String, Term*>();
-        inv2.OwnsValues();
+        auto corpus2 = List<owned Doc*>();
+        auto inv2 = Map<String, owned Term*>();
 
         /* Point live search at the in-progress collections. */
         g_ui_corpus = &corpus2;

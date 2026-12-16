@@ -1,0 +1,23 @@
+M:	module
+	export	main
+f:	func	i64, i64:p
+	local	i64:a, i64:b, i64:c, i64:u
+	mov	a, 1590294
+	uext16	b, -7
+	mov	c, b
+	bges	L2, c, 54
+L1:
+	uext32	u, a
+	and	u, u, 65535
+	mov	a, u
+	blts	L1, c, 54
+L2:
+	ret	c
+	endfunc
+main:	func	i32
+	local	i64:r
+	call	fp, f, r, 0
+	ret	0
+	endfunc
+fp:	proto	i64, i64:p
+	endmodule

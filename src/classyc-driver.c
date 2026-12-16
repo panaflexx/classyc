@@ -10,11 +10,12 @@
 #include <limits.h>
 #include <stdint.h>
 
+/* Include cstring.h to make the UTF-8 String runtime available to the resolver.
+   Before dict.h: dict nodes share its reference counts and scope registry. */
+#include "cstring.h"
 /* Include dict.h to make dict runtime functions available to the import resolver */
 #define DICT_CLASSYC_INTERNAL
 #include "dict.h"
-/* Include cstring.h to make the UTF-8 String runtime available to the resolver */
-#include "cstring.h"
 /* Include cobjarena.h for the scope-bound object arena (Any<I> handles) */
 #include "cobjarena.h"
 /* Include cyexc.h for the try/catch/throw exception runtime */
@@ -413,7 +414,7 @@ static void init_options (int argc, char *argv[]) {
   options.auto_release_p = FALSE; /* -fauto-release: synthesize free for definite leaks */
   options.ownership_report_p = FALSE; /* -fownership-report: dump alloc/release map */
   options.check_whole_allocs_p = FALSE; /* -fcheck-whole-allocs: whole-program ownership analysis */
-  options.no_ownership_p = FALSE; /* -fno-ownership: skip the ownership analysis pass entirely */
+  options.no_ownership_p = FALSE; /* -fno-ownership: no ownership checking (ownership_run_lite keeps what codegen needs) */
   options.object_guards_p = FALSE; /* -fobject-guards: side-table UAF/double-free guards on `new` objects */
   options.no_midopt_p = FALSE; /* midopt on by default; -fno-midopt disables */
   options.no_devirt_p = FALSE; /* -fno-devirt: keep virtual calls indirect */
@@ -607,7 +608,7 @@ static void init_options (int argc, char *argv[]) {
       fprintf (stderr, "  -fownership-report, -fno-ownership-report -- dump the alloc/release map\n");
       fprintf (stderr, "  -fcheck-whole-allocs, -fno-check-whole-allocs -- whole-program ownership analysis\n");
       fprintf (stderr, "  -fsafety-errors, -fno-safety-errors -- definite null/OOB findings are errors\n");
-      fprintf (stderr, "  -fno-ownership -- disable ownership analysis (no leak/UAF/double-free diagnostics)\n");
+      fprintf (stderr, "  -fno-ownership -- no ownership checking (leak/UAF/double-free), for fast compiles; `owned` locals, `move` and -fobject-guards still work\n");
       fprintf (stderr, "  -fobject-guards, -fno-object-guards -- runtime use-after-free / double-free guards on `new` class objects (opt-in)\n");
       fprintf (stderr, "  -fno-devirt -- keep every virtual call indirect (by default a call to a method no\n"
                        "                 subclass overrides is a direct, inlinable call)\n");
@@ -797,6 +798,12 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "dict_create_string") == 0) return (void *) dict_create_string;
     if (strcmp (name, "dict_create_array") == 0) return (void *) dict_create_array;
     if (strcmp (name, "dict_object_set") == 0) return (void *) dict_object_set;
+    if (strcmp (name, "atexit") == 0) return (void *) atexit; /* __cy_global_dtors (libc_nonshared) */
+    if (strcmp (name, "dict_object_set_keep") == 0) return (void *) dict_object_set_keep;
+    if (strcmp (name, "dict_array_append_keep") == 0) return (void *) dict_array_append_keep;
+    if (strcmp (name, "dict_release_noop") == 0) return (void *) dict_release_noop;
+    if (strcmp (name, "dict_ref") == 0) return (void *) dict_ref;
+    if (strcmp (name, "dict_refcount") == 0) return (void *) dict_refcount;
     if (strcmp (name, "dict_object_get") == 0) return (void *) dict_object_get;
     if (strcmp (name, "dict_value_copy") == 0) return (void *) dict_value_copy;
     if (strcmp (name, "dict_object_remove") == 0) return (void *) dict_object_remove;
@@ -848,10 +855,19 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "c2m_str_block") == 0) return (void *) c2m_str_block;
     if (strcmp (name, "c2m_str_block_raw") == 0) return (void *) c2m_str_block_raw;
     if (strcmp (name, "c2m_str_block_resize") == 0) return (void *) c2m_str_block_resize;
+    if (strcmp (name, "c2m_env_block") == 0) return (void *) c2m_env_block;
+    if (strcmp (name, "cy_new_unwind_free") == 0) return (void *) cy_new_unwind_free;
+    if (strcmp (name, "c2m_env_block_raw") == 0) return (void *) c2m_env_block_raw;
+    if (strcmp (name, "c2m_env_adopt") == 0) return (void *) c2m_env_adopt;
+    if (strcmp (name, "c2m_env_release") == 0) return (void *) c2m_env_release;
+    if (strcmp (name, "c2m_env_hold") == 0) return (void *) c2m_env_hold;
+    if (strcmp (name, "c2m_evt_block_raw") == 0) return (void *) c2m_evt_block_raw;
+    if (strcmp (name, "c2m_evt_adopt") == 0) return (void *) c2m_evt_adopt;
     if (strcmp (name, "c2m_str_cleanup") == 0) return (void *) c2m_str_cleanup;
     if (strcmp (name, "c2m_str_checkpoint") == 0) return (void *) c2m_str_checkpoint;
     if (strcmp (name, "c2m_str_release_to") == 0) return (void *) c2m_str_release_to;
     if (strcmp (name, "c2m_str_release_keeping") == 0) return (void *) c2m_str_release_keeping;
+    if (strcmp (name, "c2m_rc_delete") == 0) return (void *) c2m_rc_delete;
     /* Object arena (Any<I> handles / arena-managed collections) */
     if (strcmp (name, "c2m_obj_track") == 0) return (void *) c2m_obj_track;
     if (strcmp (name, "c2m_obj_checkpoint") == 0) return (void *) c2m_obj_checkpoint;
@@ -1609,6 +1625,7 @@ int main (int argc, char *argv[], char *env[]) {
         cstktr_mir_ctx = main_ctx; /* enable lazy lookup for -el/-eb */
         classyc_install_crash_handlers ();
         cy__exc_trace_hook = classyc_exc_stacktrace;
+        cy__mem_where_hook = classyc_mem_where; /* CY_MEM_STATS=2 object sites */
         cy__exc_capture_hook = classyc_exc_capture;
         if (options.verbose_p)
           fprintf (stderr, "stack-trace handlers installed (%zu funcs registered)\n",

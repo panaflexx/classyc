@@ -30,7 +30,6 @@
 #include "chan.h"
 #include <time.h>
 
-extern void c2m_str_drop(const char *s);
 
 #ifndef BENCH_N
 #define BENCH_N 100000
@@ -192,12 +191,12 @@ int main(int argc, char **argv) {
 
     /* ──────────────────────── Map<String,int> ─────────────────────── */
 
-    /* Pre-materialize N distinct detached String keys (same arena rule as
-       classy-map-bench.cy: an f-string built in a loop lives in the per-
-       iteration arena — detach escapes it to the heap).  Keys ride channels
-       as indexes only; the String pointers never cross fibers. */
-    g_skeys = (String*) malloc(sizeof(String) * g_n);
-    for (long i = 0; i < g_n; i++) g_skeys[i] = (f"key_{i}").Detach();
+    /* Pre-materialize N distinct String keys; the list holds a reference to
+       each, and workers read them through its buffer.  Keys ride channels as
+       indexes only; the String pointers never cross fibers. */
+    List<String>* key_list = new List<String>((int)g_n);
+    for (long i = 0; i < g_n; i++) key_list->Add(f"key_{i}");
+    g_skeys = key_list->data;
 
     for (long w = 0; w < g_workers; w++)
         g_smaps[w] = new Map<String, int>((int)(g_n / g_workers) + 64);
@@ -222,8 +221,7 @@ int main(int argc, char **argv) {
     printf("  remove   : %9.2f ms   %6.2f M ops/s\n", sdel,  mops(g_n, sdel));
 
     for (long w = 0; w < g_workers; w++) delete g_smaps[w];
-    for (long i = 0; i < g_n; i++) c2m_str_drop(g_skeys[i]);
-    free((void*) g_skeys);
+    delete key_list;
 
     if (failures == 0) printf("\n=== all checks passed ===\n");
     else               printf("\n=== %d CHECK(S) FAILED ===\n", failures);

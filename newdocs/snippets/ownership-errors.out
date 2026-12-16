@@ -1,2 +1,3 @@
-ownership-errors.cy:14:5: error -- double-free: `p` was already `free()`d on this path
-ownership-errors.cy:17:12: error -- `delete` of a `readonly` view: `x` owns the object and releases it
+ownership-errors.cy:13:13: error -- use-after-free: `alias` was released earlier on this path
+ownership-errors.cy:17:5: error -- double-free: `p` was already `free()`d on this path
+ownership-errors.cy:20:12: error -- `delete` of a `readonly` view: `x` owns the object and releases it

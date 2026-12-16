@@ -111,13 +111,25 @@ C2M_STR_API int c2m__str_atexit_registered = 0;
    has none: a char * that reached a String without the copy). */
 #define C2M__STR_MAGIC 0x5c2a7e11u
 #define C2M__STR_IMMORTAL 0xffffffffu
+/* A dict node (include/dict.h) has the same header with this magic: the
+   registry, own / drop and the collection helpers hold dict handles too, and
+   the last unref frees the node through c2m__str_dict_free (set by dict.h). */
+#define C2M__DICT_MAGIC 0xd1c7a110u
+/* A closure environment: a String block whose words at the offsets listed in
+   its handle table are counted handles (dicts) it holds a reference to. */
+#define C2M__ENV_MAGIC 0xe1c105edu
+/* An Event's handler block: entries {fn, target, env size, env bytes}. */
+#define C2M__EVT_MAGIC 0xe7e47b1cu
 typedef struct { unsigned int magic, rc; } c2m__str_hdr_t;
+C2M_STR_API void (*c2m__str_dict_free) (void *) = NULL;
 C2M_STR_API c2m__str_hdr_t *c2m__str_hdr (const void *s) {
   c2m__str_hdr_t *h;
   if (s == NULL) return NULL;
   h = (c2m__str_hdr_t *) s - 1;
 #ifdef C2M_STR_CHECK
-  if (((unsigned long) s & 7) != 0 || h->magic != C2M__STR_MAGIC) {
+  if (((unsigned long) s & 7) != 0
+      || (h->magic != C2M__STR_MAGIC && h->magic != C2M__DICT_MAGIC && h->magic != C2M__ENV_MAGIC
+          && h->magic != C2M__EVT_MAGIC)) {
     fprintf (stderr, "ClassyC: String %p has no header (a char * that became a String "
              "without a copy?)\n", s);
     abort ();
@@ -129,16 +141,81 @@ C2M_STR_API void c2m__str_ref (const void *s) {
   c2m__str_hdr_t *h = c2m__str_hdr (s);
   if (h != NULL && h->rc != C2M__STR_IMMORTAL) __atomic_fetch_add (&h->rc, 1, __ATOMIC_RELAXED);
 }
+/* Heap Strings (and String-headed blocks) alive: CY_MEM_STATS (cyexc.h). */
+C2M_STR_API size_t c2m__str_live = 0;
+/* `new` objects alive (and runtime-made ones `delete` frees, such as the
+   List<String> Split returns): cy_safe_alloc / cy_safe_free count them. */
+C2M_STR_API size_t c2m__obj_live = 0;
+/* CY_MEM_STATS=2: also remember each live String and `new` object (an
+   open-addressing map from the pointer to where it was made, spin-locked) so
+   the exit report can list the ones still alive. */
+C2M_STR_API int c2m__mem_trace = 0;
+C2M_STR_API int c2m__mem_on = 0; /* CY_MEM_STATS set: keep the live counts */
+typedef struct { void *p, *where; } c2m__mt_ent;
+static c2m__mt_ent *c2m__mt_tab;
+static size_t c2m__mt_cap, c2m__mt_n;
+static char c2m__mt_lock;
+#define C2M__MT_GONE ((void *) 1)
+static void c2m__mt_put (void *p, void *where, int add) {
+  size_t i, mask;
+  while (__atomic_test_and_set (&c2m__mt_lock, __ATOMIC_ACQUIRE)) ;
+  if (add && (c2m__mt_n + 1) * 2 > c2m__mt_cap) {
+    size_t ncap = c2m__mt_cap == 0 ? 1024 : c2m__mt_cap * 2, k;
+    c2m__mt_ent *nt = (c2m__mt_ent *) calloc (ncap, sizeof (c2m__mt_ent));
+    if (nt != NULL) {
+      for (k = 0; k < c2m__mt_cap; k++)
+        if (c2m__mt_tab[k].p != NULL && c2m__mt_tab[k].p != C2M__MT_GONE) {
+          i = ((uintptr_t) c2m__mt_tab[k].p >> 4) & (ncap - 1);
+          while (nt[i].p != NULL) i = (i + 1) & (ncap - 1);
+          nt[i] = c2m__mt_tab[k];
+        }
+      free (c2m__mt_tab);
+      c2m__mt_tab = nt;
+      c2m__mt_cap = ncap;
+    }
+  }
+  if (c2m__mt_cap != 0) {
+    mask = c2m__mt_cap - 1;
+    i = ((uintptr_t) p >> 4) & mask;
+    if (add) {
+      while (c2m__mt_tab[i].p != NULL && c2m__mt_tab[i].p != C2M__MT_GONE) i = (i + 1) & mask;
+      c2m__mt_tab[i].p = p;
+      c2m__mt_tab[i].where = where;
+      c2m__mt_n++;
+    } else {
+      size_t probes = 0;
+      while (c2m__mt_tab[i].p != NULL && c2m__mt_tab[i].p != p && probes++ < c2m__mt_cap)
+        i = (i + 1) & mask;
+      if (c2m__mt_tab[i].p == p) { c2m__mt_tab[i].p = C2M__MT_GONE; c2m__mt_n--; }
+    }
+  }
+  __atomic_clear (&c2m__mt_lock, __ATOMIC_RELEASE);
+}
+C2M_STR_API void c2m__env_each (void *e, int ref);
+C2M_STR_API void c2m__evt_each (void *b, int ref);
 C2M_STR_API void c2m__str_unref (void *p) {
   c2m__str_hdr_t *h = c2m__str_hdr (p);
   if (h == NULL || h->rc == C2M__STR_IMMORTAL) return;
-  if (__atomic_sub_fetch (&h->rc, 1, __ATOMIC_ACQ_REL) == 0) { h->magic = 0; free (h); }
+  if (__atomic_sub_fetch (&h->rc, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (h->magic == C2M__DICT_MAGIC) {
+      if (c2m__str_dict_free != NULL) c2m__str_dict_free (p);
+      return;
+    }
+    if (h->magic == C2M__ENV_MAGIC) c2m__env_each (p, 0); /* release its handles */
+    if (h->magic == C2M__EVT_MAGIC) c2m__evt_each (p, 0);
+    h->magic = 0;
+    if (c2m__mem_trace) c2m__mt_put (p, NULL, 0);
+    free (h);
+    if (c2m__mem_on) __atomic_fetch_sub (&c2m__str_live, 1, __ATOMIC_RELAXED);
+  }
 }
 C2M_STR_API void *c2m__str_raw (size_t n) { /* a headed block, count 1, untracked */
   c2m__str_hdr_t *h = (c2m__str_hdr_t *) malloc (n + sizeof (c2m__str_hdr_t));
   if (h == NULL) return NULL;
+  if (c2m__mem_on) __atomic_fetch_add (&c2m__str_live, 1, __ATOMIC_RELAXED);
   h->magic = C2M__STR_MAGIC;
   h->rc = 1;
+  if (c2m__mem_trace) c2m__mt_put (h + 1, NULL, 1);
   return h + 1;
 }
 #define c2m__str_release_entry(p) c2m__str_unref (p)
@@ -238,6 +315,27 @@ C2M_STR_API void *c2m_str_release_keeping (size_t mark, void *keep) {
   }
   c2m__str_reg_len = w;
   return keep;
+}
+
+/* `delete d;` of a dict local (or a String): D's reference goes away now if
+   the only one left is an entry of the current function's scope (at or
+   above MARK); otherwise something else still holds D (another variable's
+   entry, a dict slot, a field, a collection, the caller's scope for a
+   parameter) and it stays alive, as with Python's `del`.  The caller sets the
+   variable to null either way. */
+C2M_STR_API void c2m_rc_delete (size_t mark, void *d) {
+  c2m__str_hdr_t *h = c2m__str_hdr (d);
+  size_t i;
+  if (h == NULL || h->rc != 1 || mark > c2m__str_reg_len) return;
+  for (i = c2m__str_reg_len; i > mark; i--)
+    if (c2m__str_registry[i - 1] == d) {
+      /* Fill the hole with the newest entry: it moves to an older (outer)
+         part of the registry, so it is released no earlier than before, and
+         a loop that reassigns a dict doesn't grow the registry. */
+      c2m__str_registry[i - 1] = c2m__str_registry[--c2m__str_reg_len];
+      c2m__str_unref (d);
+      return;
+    }
 }
 
 /* ---- internal byte-level primitives (no libc str* used) ---- */
@@ -659,6 +757,8 @@ C2M_STR_API char *c2m_str_attach (const char *p) {
   memmove (h + 1, h, n);
   h->magic = C2M__STR_MAGIC;
   h->rc = 1;
+  if (c2m__mem_on) __atomic_fetch_add (&c2m__str_live, 1, __ATOMIC_RELAXED);
+  if (c2m__mem_trace) c2m__mt_put (h + 1, NULL, 1);
   return (char *) c2m__str_track (h + 1);
 }
 
@@ -690,12 +790,67 @@ C2M_STR_API void *c2m_str_block_raw (long n) {
   return r;
 }
 C2M_STR_API void *c2m_str_block (long n) { return c2m__str_track (c2m_str_block_raw (n)); }
+
+/* Closure environments (check.c build_closure).  Layout:
+     long size;   bytes, handle table included
+     long htab;   offset of the handle table, 0 when it holds no handles
+     ...captures...
+     long count; long offset[count];   the handle table
+   Nested Func environments are copied inline, their handles listed again
+   (shifted) in the outer table. */
+C2M_STR_API void c2m__env_each (void *e, int ref) {
+  long ht, cnt, *offs;
+  if (e == NULL || (ht = ((long *) e)[1]) <= 0) return;
+  cnt = *(long *) ((char *) e + ht);
+  offs = (long *) ((char *) e + ht) + 1;
+  for (long i = 0; i < cnt; i++) {
+    void *h = *(void **) ((char *) e + offs[i]);
+    if (h == NULL) continue;
+    if (ref) c2m__str_ref (h);
+    else c2m__str_unref (h);
+  }
+}
+C2M_STR_API void *c2m_env_block_raw (long n) {
+  void *r = c2m_str_block_raw (n);
+  if (r != NULL) c2m__str_hdr (r)->magic = C2M__ENV_MAGIC;
+  return r;
+}
+C2M_STR_API void *c2m_env_block (long n) { return c2m__str_track (c2m_env_block_raw (n)); }
+/* A copy of environment E's bytes now holds its own references. */
+C2M_STR_API void c2m_env_adopt (void *e) { c2m__env_each (e, 1); }
+C2M_STR_API void c2m_env_release (void *e) { c2m__env_each (e, 0); }
+/* Event blocks (parser.c __event_*): {long used, count, cap} then entries
+   {long fn, target, env_size; env bytes}; each inline env holds references. */
+C2M_STR_API void c2m__evt_each (void *b, int ref) {
+  long off = 24, n;
+  if (b == NULL) return;
+  n = ((long *) b)[1];
+  for (long i = 0; i < n; i++) {
+    long *h = (long *) ((char *) b + off);
+    if (h[2] != 0) c2m__env_each (h + 3, ref);
+    off += 24 + h[2];
+  }
+}
+C2M_STR_API void *c2m_evt_block_raw (long n) {
+  void *r = c2m_str_block_raw (n);
+  if (r != NULL) c2m__str_hdr (r)->magic = C2M__EVT_MAGIC;
+  return r;
+}
+C2M_STR_API void c2m_evt_adopt (void *b) { c2m__evt_each (b, 1); }
+/* Copy the handle at SRC into environment slot DST, taking a reference. */
+C2M_STR_API void c2m_env_hold (void *dst, void *src) {
+  void *h = *(void **) src;
+  if (h != NULL) c2m__str_ref (h);
+  *(void **) dst = h;
+}
 /* Grow an owned (untracked, count 1) block to N bytes; the new bytes are
    not cleared. */
 C2M_STR_API void *c2m_str_block_resize (void *p, long n) {
   c2m__str_hdr_t *h;
   if (p == NULL) return c2m_str_block_raw (n);
+  if (c2m__mem_trace) c2m__mt_put (p, NULL, 0);
   h = (c2m__str_hdr_t *) realloc (c2m__str_hdr (p), (size_t) n + sizeof (c2m__str_hdr_t));
+  if (h != NULL && c2m__mem_trace) c2m__mt_put (h + 1, NULL, 1);
   return h == NULL ? NULL : (void *) (h + 1);
 }
 
@@ -878,6 +1033,8 @@ typedef struct c2m__list_str {
 C2M_STR_API c2m__list_str *c2m__list_str_new (int cap) {
   c2m__list_str *lst = (c2m__list_str *) malloc (sizeof *lst);
   if (lst == NULL) return NULL;
+  if (c2m__mem_on) __atomic_fetch_add (&c2m__obj_live, 1, __ATOMIC_RELAXED); /* `delete` frees it */
+  if (c2m__mem_trace) c2m__mt_put (lst, __builtin_return_address (0), 1);
   if (cap < 1) cap = 1;
   lst->data = (char **) malloc (sizeof (char *) * (size_t) cap);
   lst->length = 0;

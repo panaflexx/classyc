@@ -61,8 +61,7 @@ A dynamic JSON value:
 
 ```c
 dict cfg = { "host": "localhost", "port": 8080, "tags": ["a", "b"] };
-defer delete cfg;            // see Lifetime below
-cfg["debug"] = 1;
+cfg["debug"] = 1;            // freed automatically: see Lifetime below
 cfg.host                     // a dict; cast leaves to read them
 (char *) cfg.host            // "localhost"
 (int) cfg.port               // 8080
@@ -80,24 +79,23 @@ nests arrays/objects more than 512 deep. The reason isn't reported.
 
 ### Lifetime
 
-A dict is freed by hand. The one that a brace literal, `json(text)` or
-`new dict(N)` made is yours: `defer delete d;`. The ownership analyzer
-warns when such a local is never deleted, returned or stored, and a use
-after `delete d` is an error ([12](12-memory.md)).
+A dict is reference counted, with Python's semantics: there is nothing to
+free. The scope that makes or reads a dict holds a reference, and so does
+every dict slot, field, global and collection element that stores it; the
+tree is freed when the last one goes ([12](12-memory.md)).
 
 ```c
-dict cfg = { "host": "localhost" };
-defer delete cfg;
-dict tags = cfg.tags;        // a view into cfg: never delete it
+dict cfg = { "host": "localhost", "tags": ["a", "b"] };
+dict tags = cfg.tags;        // another reference to the array, not a copy
 dict same = cfg;             // the same tree, not a copy
+cfg.tags = 5;                // tags still holds the old array
 cfg["backup"] = other;       // stores a copy of other
+delete cfg;                  // optional: unbinds cfg; same still holds the tree
 ```
 
-A view (`cfg.tags`) dangles once `cfg` is deleted or `cfg["tags"]` is
-overwritten. The analyzer reports a use after either as use-after-free,
-and `delete tags;` as an error (`cfg` releases it). It can't follow a
-replacement on only some paths, a non-constant key (`cfg[k] = x`), or a
-view of a dict parameter or field.
+`delete d;` frees the tree early when nothing else holds it;
+`delete d.key;` removes a key. Reassigning a variable releases its old
+tree, so `d = json(next);` in a loop stays bounded.
 
 Pitfalls (`SHORTCOMINGS.md` gotchas 3, 4, 6):
 

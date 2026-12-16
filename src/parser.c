@@ -2079,6 +2079,12 @@ struct parse_ctx {
   int last_member_prop_p;
   VARR (cstr_t) * prop_names; /* every property name declared (check: cheap pre-test) */
   VARR (cstr_t) * failed_specs; /* Name<Args> rejected by a constraint: check stays quiet */
+  /* `List<owned T*>`: the type-argument nodes written `owned`, and each
+     specialization's mask of owned arguments (bit i: argument i).  A
+     collection deletes the pointers it holds in an owned argument. */
+  VARR (node_t) * owned_targs;
+  VARR (cstr_t) * owned_spec_names;
+  VARR (char) * owned_spec_masks; /* one mask byte per name */
   VARR (cstr_t) * sealed_classes;   /* `sealed class Name` */
   VARR (node_t) * is_bindings; /* `x is C v` in the current if / while condition: (C, v) id pairs */
   int is_bind_ok;              /* parsing an if / while condition */
@@ -2762,15 +2768,40 @@ static int type_arg_move_only_p (node_t a) {
 }
 
 /* Build a mangled specialization name, e.g. List + String -> __generic_List_String */
+static int owned_targ_p (c2m_ctx_t c2m_ctx, node_t a) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (parse_ctx->owned_targs == NULL) return FALSE;
+  for (size_t i = 0; i < VARR_LENGTH (node_t, parse_ctx->owned_targs); i++)
+    if (VARR_GET (node_t, parse_ctx->owned_targs, i) == a) return TRUE;
+  return FALSE;
+}
+
+/* The owned-argument mask of specialization NAME (0: none). */
+int owned_spec_mask (c2m_ctx_t c2m_ctx, const char *name) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  if (name == NULL || parse_ctx == NULL || parse_ctx->owned_spec_names == NULL) return 0;
+  for (size_t i = 0; i < VARR_LENGTH (cstr_t, parse_ctx->owned_spec_names); i++)
+    if (strcmp (VARR_GET (cstr_t, parse_ctx->owned_spec_names, i), name) == 0)
+      return VARR_GET (char, parse_ctx->owned_spec_masks, i);
+  return 0;
+}
+
 static const char *mangle_generic_name (c2m_ctx_t c2m_ctx,
                                          const char *base_name,
                                          int n_args, node_t *args) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  int owned_mask = 0;
+  const char *res;
   VARR_TRUNC (char, temp_string, 0);
   add_to_temp_string (c2m_ctx, "__generic_");
   add_to_temp_string (c2m_ctx, base_name);
   for (int i = 0; i < n_args; i++) {
     add_to_temp_string (c2m_ctx, "_");
     node_t a = args[i];
+    if (owned_targ_p (c2m_ctx, a)) {
+      owned_mask |= 1 << i;
+      add_to_temp_string (c2m_ctx, "owned");
+    }
     /* Count and strip pointer wrappers: int* -> "intP", int** -> "intPP" */
     int ptr_depth = 0;
     while (a->code == N_POINTER) {
@@ -2797,7 +2828,12 @@ static const char *mangle_generic_name (c2m_ctx_t c2m_ctx,
     for (int p = 0; p < ptr_depth; p++)
       add_to_temp_string (c2m_ctx, "P");
   }
-  return uniq_cstr (c2m_ctx, VARR_ADDR (char, temp_string)).s;
+  res = uniq_cstr (c2m_ctx, VARR_ADDR (char, temp_string)).s;
+  if (owned_mask != 0 && owned_spec_mask (c2m_ctx, res) == 0) {
+    VARR_PUSH (cstr_t, parse_ctx->owned_spec_names, res);
+    VARR_PUSH (char, parse_ctx->owned_spec_masks, (char) owned_mask);
+  }
+  return res;
 }
 
 /* Returns 1 for nodes that carry scalar data in u rather than children in u.ops. */
@@ -3299,11 +3335,34 @@ static node_t make_http_route_reg (c2m_ctx_t c2m_ctx, pos_t pos,
 
 /* Deep-copy `n`, substituting type-parameter N_IDs with concrete type-arg nodes.
    Also renames `orig_name` -> `spec_name` and __ctor_/dtor_ accordingly. */
+int owned_spec_mask (c2m_ctx_t c2m_ctx, const char *name);
 static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
                                 const char *orig_name, const char *spec_name,
                                 int n_params, const char **params, node_t *args) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   if (n == NULL) return NULL;
+
+  /* __owns (i): does this specialization own the pointers of type argument
+     i (`List<owned T*>`)?  A constant per specialization. */
+  if (n->code == N_CALL && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID
+      && strcmp (NL_HEAD (n->u.ops)->u.s.s, "__owns") == 0) {
+    node_t al = NL_NEXT (NL_HEAD (n->u.ops)), a0 = al != NULL ? NL_HEAD (al->u.ops) : NULL;
+    long idx = a0 != NULL && a0->code == N_I ? (long) a0->u.l : 0;
+    return new_i_node (c2m_ctx, (owned_spec_mask (c2m_ctx, spec_name) >> idx) & 1, POS (n));
+  }
+  /* __attribute__((owned_if (i))) on an element parameter: `owned` in a
+     specialization that owns type argument i (List<owned T*>.Add takes the
+     object), plain (borrowing) otherwise. */
+  if (n->code == N_ATTR && NL_HEAD (n->u.ops) != NULL && NL_HEAD (n->u.ops)->code == N_ID
+      && strcmp (NL_HEAD (n->u.ops)->u.s.s, "owned_if") == 0) {
+    node_t al = NL_NEXT (NL_HEAD (n->u.ops)), a0 = al != NULL ? NL_HEAD (al->u.ops) : NULL;
+    long idx = a0 != NULL && a0->code == N_I ? (long) a0->u.l : 0;
+    int on = (owned_spec_mask (c2m_ctx, spec_name) >> idx) & 1;
+    return new_pos_node2 (c2m_ctx, N_ATTR, POS (n),
+                          new_str_node (c2m_ctx, N_ID,
+                                        uniq_cstr (c2m_ctx, on ? "owned" : "element"), POS (n)),
+                          new_node (c2m_ctx, N_LIST));
+  }
 
   if (n->code == N_ID) {
     const char *s = n->u.s.s;
@@ -3363,6 +3422,9 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
           while (_nr < _t->n_type_params && *_cur != '\0' && _ok) {
             node_t _res = NULL;
             int _depth = 0;
+            /* `owned` argument (List<owned T*> inside a template body). */
+            int _owned_seg = strncmp (_cur, "owned", 5) == 0;
+            if (_owned_seg) _cur += 5;
 
             /* Nested generic placeholder as a single type arg. */
             if (strncmp (_cur, "__generic_", 10) == 0) {
@@ -3408,7 +3470,8 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
                     break;
                   }
                   if (_npi >= 0) {
-                    _nres[_nn++] = args[_npi];
+                    _nres[_nn++] = owned_targ_p (c2m_ctx, args[_npi])
+                                     ? copy_node (c2m_ctx, args[_npi]) : args[_npi];
                     /* Only the LAST type-arg's trailing P's count as outer on
                        the nested generic (e.g. List_VP).  Intermediate args keep
                        them as pointer typeargs if ever multi-arg nested. */
@@ -3440,7 +3503,9 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
                 const char *_nested_name
                   = mangle_generic_name (c2m_ctx, _nt->name, _nn, _nres);
                 /* Materialize nested class (List_int). */
-                if (strcmp (_nt->name, orig_name) != 0) {
+                if (strcmp (_nt->name, orig_name) != 0
+                    || (owned_spec_mask (c2m_ctx, spec_name) != 0
+                        && strcmp (_nested_name, spec_name) != 0)) {
                   generic_crossref_t _ncr;
                   _ncr.ref_name = _nt->name;
                   _ncr.n_args = _nn;
@@ -3478,18 +3543,27 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
                 for (int _d = 0; _d < _depth; _d++)
                   _res = new_pos_node1 (c2m_ctx, N_POINTER, POS (n), _res);
               } else {
-                _res = args[_pi];
+                /* `T` never carries `owned`: inside List<owned T*>, `List<T>`
+                   (Filter, Slice, Copy ...) is a borrowing List<T*>. */
+                _res = owned_targ_p (c2m_ctx, args[_pi]) ? copy_node (c2m_ctx, args[_pi])
+                                                          : args[_pi];
                 for (int _d = 0; _d < _depth; _d++)
                   _res = new_pos_node1 (c2m_ctx, N_POINTER, POS (n), _res);
               }
               _cur = _us != NULL ? _us + 1 : _cur + _len;
             }
             if (_res == NULL || _nr >= 4) { _ok = 0; break; }
+            if (_owned_seg) {
+              for (int _ai = 0; _ai < n_params; _ai++)
+                if (args[_ai] == _res) { _res = copy_node (c2m_ctx, _res); break; }
+              VARR_PUSH (node_t, parse_ctx->owned_targs, _res);
+            }
             _resolved[_nr++] = _res;
           }
           if (_ok && _nr == _t->n_type_params) {
             const char *_new = mangle_generic_name (c2m_ctx, _t->name, _nr, _resolved);
-            if (strcmp (_t->name, orig_name) != 0) {
+            if (strcmp (_t->name, orig_name) != 0
+                || (owned_spec_mask (c2m_ctx, spec_name) != 0 && strcmp (_new, spec_name) != 0)) {
               /* Cross-reference to a different generic class: record for
                  deferred materialization (avoids recursive
                  get_or_create_specialization that corrupts state). */
@@ -3651,7 +3725,36 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
 static node_t parse_generic_instantiation (c2m_ctx_t c2m_ctx, const char *base_name, pos_t pos);
 
 /* Parse one generic type argument after '<': a primitive keyword or an N_ID class name. */
+static node_t parse_generic_type_arg_1 (c2m_ctx_t c2m_ctx);
+/* A type argument, optionally `owned T*`: the collection owns (deletes)
+   the pointers it holds in that argument. */
 static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
+  parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
+  pos_t pos = curr_token->pos;
+  int owned_p = FALSE;
+  node_t r;
+  if (C_SOFT ("owned")) {
+    size_t mark = record_start (c2m_ctx);
+    M_SOFT ("owned");
+    if (curr_token->code == T_ID || curr_token->code == T_CHAR || curr_token->code == T_VOID) {
+      record_stop (c2m_ctx, mark, FALSE);
+      owned_p = TRUE;
+    } else {
+      record_stop (c2m_ctx, mark, TRUE);
+    }
+  }
+  r = parse_generic_type_arg_1 (c2m_ctx);
+  if (owned_p && r != NULL) {
+    if (r->code != N_POINTER && r->code != N_ID) /* N_ID: a pointer typedef */
+      error (c2m_ctx, pos, "`owned` needs a pointer type argument (`owned T*`): a "
+                           "collection owns the objects its pointers point to");
+    else
+      VARR_PUSH (node_t, parse_ctx->owned_targs, r);
+  }
+  return r;
+}
+
+static node_t parse_generic_type_arg_1 (c2m_ctx_t c2m_ctx) {
   parse_ctx_t parse_ctx = c2m_ctx->parse_ctx;
   node_t r;
   pos_t pos = curr_token->pos;
@@ -8421,6 +8524,24 @@ D (param_type_list) {
   list = new_node (c2m_ctx, N_LIST);
   if (C (')')) return list;
   for (;;) { /* parameter-list, parameter-declaration */
+    /* `owned T *p`: the function takes ownership of what it is passed (the
+       ownership analyzer reads it as the parameter attribute `owned`).  Soft
+       keyword: rewind unless a type follows, so a parameter named `owned`
+       stays legal. */
+    int owned_param_p = FALSE;
+    pos_t owned_param_pos = curr_token->pos;
+    if (C_SOFT ("owned")) {
+      size_t mark = record_start (c2m_ctx);
+      M_SOFT ("owned");
+      if (curr_token->code == T_ID || curr_token->code == T_STRUCT || curr_token->code == T_CLASS
+          || curr_token->code == T_VOID || curr_token->code == T_CHAR || curr_token->code == T_CONST
+          || curr_token->code == T_UNION || curr_token->code == T_INT || curr_token->code == T_LONG) {
+        record_stop (c2m_ctx, mark, FALSE);
+        owned_param_p = TRUE;
+      } else {
+        record_stop (c2m_ctx, mark, TRUE);
+      }
+    }
     PA (declaration_specs, NULL);
     op1 = r;
     if (C (',') || C (')') || C ('=')) {
@@ -8455,9 +8576,19 @@ D (param_type_list) {
         def_val = r;
         r = decl_r;
       }
+      if (owned_param_p) {
+        node_t oa = new_pos_node2 (c2m_ctx, N_ATTR, owned_param_pos,
+                                   new_str_node (c2m_ctx, N_ID, uniq_cstr (c2m_ctx, "owned"),
+                                                 owned_param_pos),
+                                   new_node (c2m_ctx, N_LIST));
+        if (attrs->code != N_LIST) attrs = new_node (c2m_ctx, N_LIST);
+        op_append (c2m_ctx, attrs, oa);
+      }
       r = new_pos_node5 (c2m_ctx, N_SPEC_DECL, POS (op2), op1, r, attrs,
                          new_node (c2m_ctx, N_IGNORE), def_val);
     }
+    if (owned_param_p && r->code == N_TYPE)
+      error (c2m_ctx, owned_param_pos, "an `owned` parameter needs a name");
     op_append (c2m_ctx, list, r);
     comma_p = FALSE;
     if (!M (',')) break;
@@ -10190,16 +10321,38 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_
                "void *c2m_str_block_raw (long __n);\n"
                "void *c2m_str_block_resize (void *__p, long __n);\n"
                "void c2m_str_drop (const char *__s);\n"
+               /* Environments: String-headed blocks whose dict handles are
+                  listed in a table and counted (include/cstring.h). */
+               "void *c2m_env_block (long __n);\n"
+               "void *c2m_env_block_raw (long __n);\n"
+               "void c2m_env_adopt (void *__e);\n"
+               "void c2m_env_release (void *__e);\n"
+               "void c2m_env_hold (void *__dst, void *__src);\n"
+               "void *c2m_evt_block_raw (long __n);\n"
+               "void c2m_evt_adopt (void *__b);\n"
                /* String, so gen's scope release keeps the block it returns */
                "static String __func_env_new (long __n) {\n"
-               "  return (String) c2m_str_block (__n); }\n"
+               "  return (String) c2m_env_block (__n); }\n"
                "static void __func_env_copy (char *__d, const char *__s, long __n) {\n"
                "  for (long __i = 0; __i < __n; __i++) __d[__i] = __s[__i]; }\n"
                "static long __func_env_size (void *__e) { return __e == 0 ? 0 : *(long *) __e; }\n"
                "static void *__func_env_clone (void *__e) {\n"
                "  void *__c; if (__e == 0) return 0;\n"
-               "  __c = c2m_str_block_raw (*(long *) __e);\n"
-               "  __func_env_copy ((char *) __c, (const char *) __e, *(long *) __e); return __c; }\n"
+               "  __c = c2m_env_block_raw (*(long *) __e);\n"
+               "  __func_env_copy ((char *) __c, (const char *) __e, *(long *) __e);\n"
+               "  c2m_env_adopt (__c); return __c; }\n"
+               /* handles listed in environment E's table */
+               "static long __func_env_nh (void *__e) {\n"
+               "  return __e == 0 || ((long *) __e)[1] == 0 ? 0\n"
+               "         : *(long *) ((char *) __e + ((long *) __e)[1]); }\n"
+               /* E was copied to BASE in an outer environment: list its
+                  handles in the outer table (shifted) and count them again. */
+               "static void __func_env_list (long *__tab, long *__ti, void *__e, long __base) {\n"
+               "  long __n = __func_env_nh (__e), *__o;\n"
+               "  if (__n == 0) return;\n"
+               "  __o = (long *) ((char *) __e + ((long *) __e)[1]) + 1;\n"
+               "  for (long __i = 0; __i < __n; __i++) __tab[1 + (*__ti)++] = __base + __o[__i];\n"
+               "  c2m_env_adopt (__e); }\n"
                "static void __func_env_free (void *__e) { c2m_str_drop ((const char *) __e); }\n"
                "static int __func_env_eq (void *__a, void *__b) {\n"
                "  long __n; if (__a == __b) return 1; if (__a == 0 || __b == 0) return 0;\n"
@@ -10309,8 +10462,9 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_
                "static void __event_unshare (char **__pb, char **__po, int __busy) {\n"
                "  char *__b = *__pb, *__c;\n"
                "  if (__busy == 0 || *__po != 0 || __b == 0) return;\n"
-               "  __c = (char *) c2m_str_block_raw (((long *) __b)[2]);\n"
+               "  __c = (char *) c2m_evt_block_raw (((long *) __b)[2]);\n"
                "  __func_env_copy (__c, __b, ((long *) __b)[0]);\n"
+               "  c2m_evt_adopt (__c);\n"
                "  *__po = __b; *__pb = __c; }\n"
                "static void __event_add (char **__pb, char **__po, int __busy, void *__fn, void *__t,\n"
                "                         void *__env) {\n"
@@ -10320,7 +10474,7 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_
                "  __es = __env == 0 ? 0 : ((*(long *) __env + 7) & ~7L);\n"
                "  __b = *__pb;\n"
                "  if (__b == 0) {\n"
-               "    __b = (char *) c2m_str_block_raw (88 + __es);\n"
+               "    __b = (char *) c2m_evt_block_raw (88 + __es);\n"
                "    ((long *) __b)[0] = 24; ((long *) __b)[2] = 88 + __es; }\n"
                "  __need = ((long *) __b)[0] + 24 + __es;\n"
                "  if (__need > ((long *) __b)[2]) {\n"
@@ -10328,7 +10482,9 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_
                "    __b = (char *) c2m_str_block_resize (__b, __c); ((long *) __b)[2] = __c; }\n"
                "  __h = (long *) (__b + ((long *) __b)[0]);\n"
                "  __h[0] = (long) __fn; __h[1] = __env == 0 ? (long) __t : 0; __h[2] = __es;\n"
-               "  if (__es != 0) __func_env_copy ((char *) (__h + 3), (const char *) __env, *(long *) __env);\n"
+               "  if (__es != 0) {\n"
+               "    __func_env_copy ((char *) (__h + 3), (const char *) __env, *(long *) __env);\n"
+               "    c2m_env_adopt (__h + 3); }\n"
                "  ((long *) __b)[0] = __need; ((long *) __b)[1]++;\n"
                "  *__pb = __b; }\n"
                "static int __event_remove (char **__pb, char **__po, int __busy, void *__fn, void *__t,\n"
@@ -10346,6 +10502,7 @@ static node_t parse_func_instantiation (c2m_ctx_t c2m_ctx, pos_t pos, int event_
                "  if (__hit < 0) return 0;\n"
                "  __event_unshare (__pb, __po, __busy);\n"
                "  __b = *__pb; __used = ((long *) __b)[0];\n"
+               "  if (((long *) (__b + __hit))[2] != 0) c2m_env_release ((long *) (__b + __hit) + 3);\n"
                "  for (long __i = __hit; __i + __hsz < __used; __i++) __b[__i] = __b[__i + __hsz];\n"
                "  ((long *) __b)[0] = __used - __hsz; ((long *) __b)[1]--;\n"
                "  return 1; }\n"
@@ -10931,6 +11088,7 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
 
   VARR_CREATE (char, sb, alloc, 1024);
   SB_PUTS ("void* malloc(unsigned long);\n");
+  SB_PUTS ("void* cy_safe_alloc(unsigned long);\n");
   SB_PUTS ("void* c2m_obj_track(void*, void(*)(void*));\n");
 
   /* The forwarding thunks and the destructor thunk are keyed on the concrete
@@ -11076,7 +11234,9 @@ static node_t synthesize_any_thunks (c2m_ctx_t c2m_ctx, const char *iface_name,
   SB_PUTS (struct_name);
   SB_PUTS ("* __h = (");
   SB_PUTS (struct_name);
-  SB_PUTS ("*)malloc(sizeof(");
+  /* `delete handle` frees through cy_safe_free under -fexceptions, which
+     counts live objects (CY_MEM_STATS): allocate through its pair. */
+  SB_PUTS (c2m_options->exceptions_p ? "*)cy_safe_alloc(sizeof(" : "*)malloc(sizeof(");
   SB_PUTS (struct_name);
   SB_PUTS ("));\n");
   SB_PUTS ("__h->data = (void*)__obj;\n");
@@ -11617,6 +11777,9 @@ static void parse_init (c2m_ctx_t c2m_ctx) {
   parse_ctx->last_member_prop_p = FALSE;
   VARR_CREATE (cstr_t, parse_ctx->prop_names, alloc, 16);
   VARR_CREATE (cstr_t, parse_ctx->failed_specs, alloc, 4);
+  VARR_CREATE (node_t, parse_ctx->owned_targs, alloc, 4);
+  VARR_CREATE (cstr_t, parse_ctx->owned_spec_names, alloc, 4);
+  VARR_CREATE (char, parse_ctx->owned_spec_masks, alloc, 4);
   VARR_CREATE (cstr_t, parse_ctx->sealed_classes, alloc, 4);
   VARR_CREATE (node_t, parse_ctx->is_bindings, alloc, 4);
   parse_ctx->is_bind_ok = 0;
@@ -11957,6 +12120,9 @@ static void parse_finish (c2m_ctx_t c2m_ctx) {
     if (parse_ctx->curr_vmeths != NULL) VARR_DESTROY (node_t, parse_ctx->curr_vmeths);
     if (parse_ctx->prop_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->prop_names);
     if (parse_ctx->failed_specs != NULL) VARR_DESTROY (cstr_t, parse_ctx->failed_specs);
+    if (parse_ctx->owned_targs != NULL) VARR_DESTROY (node_t, parse_ctx->owned_targs);
+    if (parse_ctx->owned_spec_names != NULL) VARR_DESTROY (cstr_t, parse_ctx->owned_spec_names);
+    if (parse_ctx->owned_spec_masks != NULL) VARR_DESTROY (char, parse_ctx->owned_spec_masks);
     if (parse_ctx->sealed_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->sealed_classes);
     if (parse_ctx->is_bindings != NULL) VARR_DESTROY (node_t, parse_ctx->is_bindings);
     if (parse_ctx->abstract_classes != NULL) VARR_DESTROY (cstr_t, parse_ctx->abstract_classes);

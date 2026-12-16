@@ -177,7 +177,7 @@ class Set<T> {
         this->count    = 0;
         this->capacity = cap > 4 ? cap : 4;
         this->dense    = (T*)malloc(sizeof(T) * this->capacity);
-        this->_owns_ptrs = 0;
+        this->_owns_ptrs = __owns(0);   /* Set<owned T*> */
         this->top   = 0;
         this->holes = 0;
         this->dead  = (unsigned char*)calloc((size_t)this->capacity, 1);
@@ -246,11 +246,16 @@ class Set<T> {
     }
 
     /* Returns 1 if newly inserted, 0 if already present. */
-    int Add(T item) {
+    int Add(T item __attribute__((owned_if(0)))) {
         this->ensure_table();
 
         int slot = this->find_slot(item);
-        if (this->table[slot] >= 0) return 0;   /* duplicate */
+        if (this->table[slot] >= 0) {           /* duplicate */
+            /* Set<owned T*>: pointers match by identity, so this is the very
+               object the set already owns: nothing to release. */
+            if (__owns(0)) move item;
+            return 0;
+        }
 
         if (this->top == this->capacity) {
             int old_cap = this->capacity;

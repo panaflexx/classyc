@@ -39,6 +39,9 @@ Any<Shape>* make_named(double r) {
     return h;
 }
 
+/* takes the handle: reads it, then deletes it */
+double area_of(owned Any<Shape>* h) { double r = h->area(); delete h; return r; }
+
 int main() {
     printf("=== val-014 Any<I> return memory ===\n\n");
 
@@ -48,7 +51,7 @@ int main() {
     check(strcmp((char*)a->name(), "circle") == 0, "returned handle String method ok");
 
     /* 2. nested as a call argument (the form that crashed in val-013) */
-    check(approx(make_circle(2.0)->area(), 12.56636), "return value method as nested call arg");
+    check(approx(area_of(make_circle(2.0)), 12.56636), "return value as nested call arg");
 
     /* 3. return through two frames */
     Any<Shape>* b = make_circle_2(3.0);
@@ -59,7 +62,7 @@ int main() {
     check(approx(c->area(), 3.14159), "return <local var> handle survives");
 
     /* 5. store returned handles in a collection, use later */
-    List<Any<Shape>*>* shapes = new List<Any<Shape>*>();
+    List<owned Any<Shape>*>* shapes = new List<owned Any<Shape>*>();
     defer delete shapes;
     for (int i = 1; i <= 4; i++) shapes->Add(make_circle((double)i));
     double total = 0; for (auto s in shapes) total += s->area();
@@ -76,6 +79,7 @@ int main() {
         delete h;   /* caller owns the returned handle now */
     }
     check(ok == 1, "20k returned-handle alloc/delete loop stays correct");
+    delete a; delete b; delete c;
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;

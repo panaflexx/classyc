@@ -15,7 +15,7 @@ and [`CLASSYC-CLEANUP.md`](CLASSYC-CLEANUP.md).
 |------------------|:----:|:---:|:-------:|-------|
 | scalars | ✅ | ✅ | ✅ | inline |
 | `String` | ✅ | ✅ | ✅ | content hash/eq for keys |
-| pointers / `MyClass*` | ✅ | ✅ | ✅ | identity; optional `.owns()` |
+| pointers / `MyClass*` | ✅ | ✅ | ✅ | identity; `List<owned T*>` owns them |
 | **by-value class** | ✅ | ✅ | ✅ | inline + `__destroy` on Clear/delete; dtor-bearing `T` needs `[[copyable_no_release]]` |
 
 | Shell (the collection object) | Status |
@@ -31,8 +31,7 @@ and [`CLASSYC-CLEANUP.md`](CLASSYC-CLEANUP.md).
 
 ```c
 // Domain identity — owning list of pointers
-auto grid = List<Pilot*>();
-grid.owns();
+auto grid = List<owned Pilot*>();
 grid.Add(new Pilot(...));
 
 // DTOs — by-value elements, stack list
@@ -51,12 +50,12 @@ auto top   = quick.Take(3);
 Rule of thumb:
 
 * **Shell** — prefer stack value; `owned`/`new` when it must escape.  
-* **Elements** — POD/DTO by value; domain objects as `T*` with **one** `.owns()` owner.
+* **Elements** — POD/DTO by value; domain objects as `T*` with **one** owning `List<owned T*>`.
   A class with a **resource-freeing destructor** is a compile error as a
   by-value element (bitwise relocation would double-free) — mark it
   `[[copyable_no_release]]` if its dtor is quiet (counting/log-only), or use
-  `List<T*>.owns()` (BY-VALUE.md P1).  
-* **Views** — never copy `_owns_ptrs` onto Where/Copy/Take results.
+  `List<owned T*>` (BY-VALUE.md P1).  
+* **Views** — Where/Copy/Take results are plain `List<T*>` (T never carries `owned`).
 
 ---
 
@@ -70,7 +69,7 @@ A `List<T>` buffer is `sizeof(T) * capacity`.
    `__destroy` (user dtor if any) on Clear / Set overwrite / RemoveAt / `~List`.
 
 Prefer **no user dtor** (or only quiet counters) on list-element DTOs if the type
-is bitwise relocated; use `List<T*>.owns()` when `T` needs a real destructor.
+is bitwise relocated; use `List<owned T*>` when `T` needs a real destructor.
 The compiler **enforces** this: a dtor-bearing class element is rejected unless
 marked `[[copyable_no_release]]`.
 
@@ -201,7 +200,7 @@ b = move a;     // OK — a emptied
 ```c
 auto by_pace = OrderByPace(&grid);   // returns List by value
 auto top3    = by_pace.Take(3);      // value shell; Pilot* non-owning
-// grid.owns() still owns the pilots
+// grid (List<owned Pilot*>) still owns the pilots
 ```
 
 ---

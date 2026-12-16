@@ -17,18 +17,43 @@ A collection value is **move-only**: `auto ys = xs;` is an error; use
 `List<Shape*>` works directly; the `typedef Shape *ShapeP;` in older
 examples isn't needed.
 
-## Elements that are pointers: Owns()
+## Elements that are pointers: `owned`
 
-A collection of pointers doesn't free what they point to unless you say so:
+Whether a collection owns the objects its pointers point to is part of its
+type:
 
 ```c
-ptrs.Owns();          // List / Set: delete the elements with the collection
-map.OwnsKeys();  map.OwnsValues();  map.Owns();   // Map: keys, values, both
+List<owned Shape*> *scene = new List<owned Shape*>();   // deletes its Shapes
+Set<owned Item*> s;                                     // the same for a Set
+Map<String, owned Term*> inv;                           // owns the values
+Map<owned Key*, int> byKey;                             // owns the keys
+List<Shape*> *view;                                     // owns nothing: a view
 ```
 
-The ownership analyzer warns about a pointer collection that never calls
-`Owns()` ("its pointer elements will never be freed"), also when you delete
-the elements yourself.
+An owning collection deletes an element when it is removed (`RemoveAt`,
+`Remove`, `Clear`, a `Set` that replaces it) and every element when the
+collection itself goes. Its `Add` / `Insert` / `Set` take ownership, so a
+named object is handed over with `move` ([12](12-memory.md)):
+
+```c
+scene.Add(new Rect("floor", 0, 9, 40, 2));   // a new object: nothing to write
+Group *house = new Group("house");
+scene.Add(move house);                       // `house` stays readable, not deletable
+Shape *s = scene.TakeAt(0);                  // taken out: yours to delete
+```
+
+`List<owned T*>*` converts to `List<T*>*`, so a function that only reads
+the elements takes the plain type. Filter, Slice, Copy and the other views
+of an owning list are plain (non-owning) lists over the same objects.
+
+The analyzer warns when a `new` object goes into a collection that doesn't
+own it ("this `new` object is lent to a method that doesn't take
+ownership"), and about a local pointer collection that holds new objects
+without owning them.
+
+`.Owns()` / `.OwnsValues()` / `.OwnsKeys()`, the older run-time switch, still
+work but are deprecated (a warning): calls can't see ownership that is
+turned on at run time.
 
 Strings and class values in a collection are always owned by it: storing
 copies (a String adds a reference), removing or deleting releases.

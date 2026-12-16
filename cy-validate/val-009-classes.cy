@@ -62,9 +62,11 @@ int main() {
     delete gandalf;
     check(banished == 1,        "delete invokes destructor");
 
-    /* method call chained directly on a new-expression */
-    int pw = new Wizard(5, 1, 'X').study(1)->power();
-    check(pw == 5 + 20, "chain a method on a new-expression");
+    /* fluent method chain on a new object (bound, so it can be deleted) */
+    Wizard *wz = new Wizard(5, 1, 'X');
+    int pw = wz.study(1)->power();
+    check(pw == 5 + 20, "chain a method on a new object");
+    delete wz;
 
     /* named constructor arguments, in and out of declared order */
     Wizard* n1 = new Wizard(mana = 5, level = 2);

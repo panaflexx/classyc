@@ -1,0 +1,7 @@
+== -O3 rc=124
+  [mir-gen] func_28: 66 ms, 5211 insns
+  [mir-gen] func_34: 685 ms, 25863 insns
+  [mir-gen] func_36: 464 ms, 17836 insns
+  [mir-gen] func_56: 62 ms, 6236 insns
+1d0
+< checksum = 6E30F6AA

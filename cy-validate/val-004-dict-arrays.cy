@@ -32,7 +32,6 @@ int main() {
 
     /* scalar array */
     dict d = json("{\"nums\":[10,20,30]}");
-    defer delete d;
     check("nums" in d,                              "array key present");
     check(strcmp((char*)json(d.nums), "[10,20,30]") == 0, "json(array value) serializes");
     check((int)d.nums[0] == 10,                     "d.nums[0] integer subscript");
@@ -46,7 +45,6 @@ int main() {
 
     /* array of objects: the exact 'name.array[0].value' form */
     dict r = json("{\"items\":[{\"value\":7,\"name\":\"a\"},{\"value\":9,\"name\":\"b\"}]}");
-    defer delete r;
     check(strcmp((char*)r.items[0].name, "a") == 0, "r.items[0].name (string leaf) works");
     check(strcmp((char*)r.items[1].name, "b") == 0, "r.items[1].name (string leaf) works");
     /* numeric leaf via explicit cast (the supported, lossless form) */
@@ -65,7 +63,6 @@ int main() {
 
     /* round-trip whole structure preserves the nested array */
     dict d2 = json((char*)r.Json());
-    defer delete d2;
     check("items" in d2,                            "round-trip preserves array key");
 
     /* C3: for-in over a dict array iterates N times.
@@ -115,7 +112,6 @@ int main() {
         "rows": [ { "v": 1 }, { "v": 2 } ],
         "nested": [ [1, 2], [3] ]
     };
-    defer delete lit;
     check((int)lit.nums.Length() == 3 && (int)lit.nums[1] == 20,
           "C4: [10,20,30] brace-init array");
     check(strcmp((char*)lit.tags[0], "a") == 0,     "C4: string array element");
@@ -128,8 +124,6 @@ int main() {
 
     /* Assignment form */
     dict m = {};
-    defer delete m;
-    delete m;                            /* free the {} before replacing it */
     m = { "powers": [1, 2, 3, 4] };
     check((int)m.powers.Length() == 4 && (int)m.powers[3] == 4,
           "C4: assign dict = { \"k\": [...] }");

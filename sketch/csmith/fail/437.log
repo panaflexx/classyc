@@ -1,0 +1,14 @@
+== -O2 rc=124
+  [mir-gen] func_1: 93 ms, 3491 insns
+  [mir-gen] func_5: 70 ms, 6407 insns
+1d0
+< checksum = ECB0CD46
+== -O3 rc=124
+  [mir-gen] func_5: 125 ms, 8039 insns
+1d0
+< checksum = ECB0CD46
+== -O2 -fmidopt-audit rc=124
+  [mir-gen] func_1: 94 ms, 3514 insns
+  [mir-gen] func_5: 85 ms, 7058 insns
+1d0
+< checksum = ECB0CD46

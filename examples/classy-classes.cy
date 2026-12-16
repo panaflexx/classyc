@@ -41,8 +41,10 @@ int main() {
     defer delete q;
     printf("q:        x=%d y=%d\n", q->x, q->y);
 
-    /* 3. method call chained directly on a new-expression */
-    printf("sum:      %d\n", new Point(3, 4).sum());
+    /* 3. method call on a heap object (bind it: a bare `new P(..).sum()` leaks) */
+    Point *hp = new Point(3, 4);
+    printf("sum:      %d\n", hp.sum());
+    delete hp;
 
     /* 4. Go-style fluent chaining (each setter returns this) */
     Point *fluent = new Point(0, 0).withX(11).withY(22);

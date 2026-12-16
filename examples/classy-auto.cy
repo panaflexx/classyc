@@ -111,14 +111,12 @@ int main() {
     printf("\n-- explicit dict coexistence --\n");
 
     dict explicit = { "a": 1, "b": 2 };
-    defer delete explicit;
     check(explicit.a != 0, "4a  explicit dict.a");
     check(explicit.b != 0, "4b  explicit dict.b");
 
     /* mix: auto array of ints and a dict in the same scope */
     auto ids = {10, 20, 30};
     dict reg = { "count": 3 };
-    defer delete reg;
     check(ids[2] == 30,    "4c  auto array next to dict");
     check(reg.count != 0,  "4d  dict next to auto array");
 

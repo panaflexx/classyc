@@ -73,9 +73,9 @@ typedef Shape *ShapeP;
 
 /* A group is a shape made of shapes: moving it moves its children. */
 class Group : Shape {
-    List<ShapeP> *Children;
-    Group(String name) : base(name, 0, 0) { Children = new List<ShapeP>(); Children.Owns(); }
-    void Add(Shape *s) { Children.Add(s); }
+    List<owned ShapeP> *Children;
+    Group(String name) : base(name, 0, 0) { Children = new List<owned ShapeP>(); }
+    void Add(owned Shape *s) { Children.Add(move s); }
     override double Area() {
         double a = 0;
         for (ShapeP s in Children) a += s.Area();
@@ -103,14 +103,14 @@ class Group : Shape {
 };
 
 /* ---- the scene ------------------------------------------------------ */
-Shape *hit(List<ShapeP> *scene, double px, double py) {
+Shape *hit(List<owned ShapeP> *scene, double px, double py) {
     /* topmost first: the last shape drawn is on top */
     for (int i = scene.Count() - 1; i >= 0; i--)
         if (scene[i].Contains(px, py)) return scene[i];
     return 0;
 }
 
-void render_ascii(List<ShapeP> *scene, int w, int h) {
+void render_ascii(List<owned ShapeP> *scene, int w, int h) {
     for (int y = 0; y < h; y++) {
         printf("    |");
         for (int x = 0; x < w; x++) {
@@ -127,15 +127,14 @@ void render_ascii(List<ShapeP> *scene, int w, int h) {
 }
 
 int main() {
-    auto scene = new List<ShapeP>();
-    scene.Owns();                       /* deleting the scene deletes its shapes */
+    auto scene = new List<owned ShapeP>();
     scene.Add(new Rect("floor", 0, 9, 40, 2));
     scene.Add(new Circle("sun", 33, 3, 2.5));
     Group *house = new Group("house");
     house.Add(new Square("walls", 6, 4, 5));
     house.Add(new Rect("door", 8, 6, 1, 3));
     house.Add(new Circle("window", 10, 5.5, 0.8));
-    scene.Add(house);
+    scene.Add(move house);
 
     printf("== the scene ==\n");
     render_ascii(scene, 40, 11);

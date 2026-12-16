@@ -1,5 +1,6 @@
 /* val-060-owns-warning.cy — compile-time reminder for a pointer-holding
- * collection that's never marked .owns()/.ownsValues()/.ownsKeys().
+ * collection that doesn't own its elements (`List<owned T*>`; the old
+ * .Owns() call still works, with a deprecation warning).
  *
  * This is the compiler check requested after examples/test-any-arena.cy and
  * examples/test-any-implicit.cy crashed at process exit: both built a
@@ -40,8 +41,8 @@ class Square {
 int main() {
     printf("=== val-060 unowned-collection warning shapes ===\n\n");
 
-    /* (a) .owns() called separately, after declaration -- no warning, and
-       elements are correctly freed by the collection's own destructor. */
+    /* (a) the deprecated .Owns() call (warns, still works): elements are
+       freed by the collection's own destructor. */
     {
         List<Any<Shape>*>* a = new List<Any<Shape>*>();
         a->Owns();
@@ -50,12 +51,11 @@ int main() {
         delete a;
     }
 
-    /* (b) .owns() chained directly onto `new` in the initializer -- no
-       warning (this is the idiom cy-validate/val-017 already uses). */
+    /* (b) the ownership in the type -- no warning: Add takes the handle. */
     {
-        List<Any<Shape>*>* b = new List<Any<Shape>*>().Owns();
+        List<owned Any<Shape>*>* b = new List<owned Any<Shape>*>();
         b->Add(any<Shape>(new Square(3.0)));
-        check(approx_eq (b->Get(0)->area(), 9.0), "(b) chained .owns() -- element correct");
+        check(approx_eq (b->Get(0)->area(), 9.0), "(b) List<owned T*> -- element correct");
         delete b;
     }
 

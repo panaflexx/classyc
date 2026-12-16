@@ -1,0 +1,4 @@
+== -O3 rc=139
+timeout: the monitored command dumped core
+1d0
+< checksum = 255D88E

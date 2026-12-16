@@ -8,6 +8,10 @@
 # Each bugs/*.cy is built with -g -I include and JIT-run with -eg.  A file
 # whose first lines hold "CY-FLAGS: <flags>" gets those flags as well.
 # Exit status 0 = process exit 0; non-zero = failure; >=132 = crash/signal.
+#
+# Memory: every program runs with CY_MEM_STATS=check, so one that leaves a
+# String, dict or `new` object alive at exit fails (exit 70) unless it says
+# `MEM-ALIVE: reason` in a comment (a deliberate leak).
 
 CLASSYC="${1:-./bin/classyc}"
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -15,6 +19,7 @@ INCLUDE="-I include"
 PASS=0
 FAIL=0
 CRASH=0
+LEAK=0
 
 banner() {
     line=$(printf '=%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50)
@@ -26,10 +31,14 @@ for f in "$DIR"/*.cy; do
     name=$(basename "$f")
     banner "$name"
     flags=$(head -5 "$f" | sed -n 's/.*CY-FLAGS: *\([^*]*\).*/\1/p')
-    $CLASSYC -g $INCLUDE $flags "$f" -eg
+    mem=check; grep -q 'MEM-ALIVE:' "$f" && mem=
+    CY_MEM_STATS=$mem $CLASSYC -g $INCLUDE $flags "$f" -eg
     status=$?
     if [ $status -eq 0 ]; then
         PASS=$((PASS + 1))
+    elif [ $status -eq 70 ]; then
+        printf "\n[LEAKED: %s (memory alive at exit)]\n" "$name"
+        LEAK=$((LEAK + 1))
     elif [ $status -ge 132 ]; then
         printf "\n[CRASHED: %s (signal, exit %d)]\n" "$name" "$status"
         CRASH=$((CRASH + 1))
@@ -39,5 +48,5 @@ for f in "$DIR"/*.cy; do
     fi
 done
 
-printf "\nbugs: %d passed, %d failed, %d crashed\n" "$PASS" "$FAIL" "$CRASH"
-exit $((FAIL + CRASH))
+printf "\nbugs: %d passed, %d failed, %d crashed, %d leaked\n" "$PASS" "$FAIL" "$CRASH" "$LEAK"
+exit $((FAIL + CRASH + LEAK))

@@ -63,7 +63,7 @@ class Item {
 };
 
 class Cart {
-    List<Item *> *Items { get; } = new List<Item *>();
+    List<owned Item *> *Items { get; } = new List<owned Item *>();
     double Discount { get; set; }
     double Subtotal {
         get {
@@ -74,7 +74,7 @@ class Cart {
     }
     double Total => Subtotal * (1 - Discount);
     int Count => Items.Count();
-    ~Cart() { for (Item *it in Items) delete it; delete Items; }
+    ~Cart() { delete Items; }                   /* the list deletes its Items */
 };
 
 /* ---- interface property, two implementations -------------------------- */

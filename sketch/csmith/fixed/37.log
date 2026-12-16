@@ -1,0 +1,5 @@
+== -O2 rc=139
+  [mir-gen] func_11: 149 ms, 9663 insns
+timeout: the monitored command dumped core
+1d0
+< checksum = 54759BF

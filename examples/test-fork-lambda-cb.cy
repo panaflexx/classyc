@@ -187,5 +187,6 @@ int main() {
         printf("\nFAIL: zero callbacks received — lambda was never called\n");
         result = 1;
     }
+    delete h;
     return result;
 }

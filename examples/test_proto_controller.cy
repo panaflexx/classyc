@@ -7,16 +7,21 @@
 class List<T> {
     T*  data; int length; int capacity;
     List() { this.length=0; this.capacity=4; this.data=(T*)malloc(sizeof(T)*4); }
-    ~List() { if(this.data) free((void*)this.data); }
+    ~List() {
+        for (int i = 0; i < this.length; i++) __destroy(this.data[i]);  /* dict elements */
+        if (this.data) free((void*)this.data);
+    }
     int Count() { return this.length; }
-    T   Get(int i) { return this.data[i]; }
+    T   Get(int i) { return __share(this.data[i]); }
     void Add(T item) {
         if (this.length >= this.capacity) {
             int nc = this.capacity*2; T* nd=(T*)malloc(sizeof(T)*nc);
-            for(int i=0;i<this.length;i++) nd[i]=this.data[i];
+            for(int i=0;i<this.length;i++) nd[i]=move this.data[i];
             free((void*)this.data); this.data=nd; this.capacity=nc;
         }
-        this.data[this.length++] = item;
+        this.data[this.length] = item;
+        __adopt(this.data[this.length]);
+        this.length++;
     }
 };
 
@@ -84,7 +89,6 @@ int main() {
     /* 6. response builder: status line + JSON body */
     int status = 201;
     dict created = { "id": 4, "name": "Dave", "email": "dave@example.com", "role": "viewer" };
-    defer delete created;
     printf("\nHTTP/1.1 %d Created\n", status);
     printf("Content-Type: application/json\n\n%s\n", created.Json());
 

@@ -6,8 +6,8 @@ mechanisms on top of ordinary C11, and a compile-time analyzer that proves each
 heap resource is released exactly once.
 
 The guiding rule: **you opt into as much automation as you want.** Plain C11 and
-raw pointers always work as an escape hatch; on top of that sit arena-managed
-`String`, explicitly freed `dict`, owning collections, and finally a single-owner `owned` / `move`
+raw pointers always work as an escape hatch; on top of that sit reference-counted
+`String` and `dict`, owning collections, and finally a single-owner `owned` / `move`
 / `readonly` layer that behaves like C#/Java references — but checked at compile
 time, freed deterministically, and with zero GC.
 
@@ -20,8 +20,8 @@ time, freed deterministically, and with zero GC.
 | **C11** | `malloc`/`free`, raw pointers | you call `free` | always available |
 | **String arena** | heap `String`s (`+`, `substr`, helper results) | automatically at scope/loop exit | on by default for `String` |
 | **Value-semantic String fields** | a `String` stored in a **class field** | with the object (destructor) | automatic for class fields |
-| **dict** | `dict` trees | `delete d` (whole tree) | explicit |
-| **Collections** | `List`/`Map`/`Set` + their elements | `delete` (+ `.owns()` for pointer elements) | explicit |
+| **dict** | `dict` trees | reference counted: when the last reference goes | automatic |
+| **Collections** | `List`/`Map`/`Set` + their elements | `delete` (`List<owned T*>` also deletes its pointer elements) | explicit |
 | **Objects** | `new T(...)` instances | `delete`, destructor cascade | explicit, or `owned` |
 | **Managed ownership** | single-owner heap objects | auto at scope exit (no `defer delete`) | `owned` keyword |
 | **Static analyzer** | proves the above is correct | reports leak / UAF / double-free | runs between check and gen |
@@ -133,61 +133,61 @@ literal used as a String is emitted with a static one, and a `char *` or
 - **`detach <expr>`** removes a `String` (or pointer-to-class) from the current
   arena and yields the same value — now owned by whoever receives it (a C
   array of keys, another thread). Release a detached String with
-  `c2m_str_drop (s)`, or let it live until exit.
+  `c2m_str_drop (s)`, or let it live until exit. Passing a detached String to
+  a ClassyC call, storing it in a field or global, or returning it warns: those
+  take their own reference, so the detached one is never released.
 - **`String.attach (p)`** adopts a malloc'd `char *` (from `strdup`, a C
   library) into the current arena as a String; `p` is not usable afterwards.
   The `attach <expr>` keyword is reserved (parses + type-checks today).
 
 ---
 
-## 3. dict — JSON-like trees, freed explicitly
+## 3. dict — JSON-like trees, reference counted
 
-A `dict` is a heterogeneous, string-keyed tree. A `dict` variable holds a
-pointer to its root. Its lifetime is **explicit**: whoever makes a tree
-deletes it.
+A `dict` is a heterogeneous, string-keyed tree. A `dict` value is a counted
+reference to a node, with Python's semantics: nothing to free by hand, and
+no view can dangle.
 
 ```c
-dict cfg = { "host": "localhost", "port": 8080 };   // brace literal
-defer delete cfg;                                    // frees the whole tree
+dict cfg = { "host": "localhost", "tags": ["a", "b"] };   // the scope holds it
+dict p = json(text);                 // so does a parse, or new dict(N)
 
-dict p = json(text);                 // a parse makes a tree too
-defer delete p;
-
-auto big = new dict(256 * 1024);     // root node in a pre-sized block
-defer delete big;
+dict tags = cfg.tags;                // another reference to the same array
+cfg.tags = 5;                        // the slot lets go; tags keeps the array
+dict same = cfg;                     // the same tree, not a copy
+delete cfg;                          // unbinds cfg; same still holds the tree
 ```
 
-`delete d` frees the dict and everything inside it, node by node. Only the
-`new dict(N)` root sits in a pre-allocated block; keys, values and nested
-nodes are separate allocations in every form.
+Every node carries the same `{magic, count}` header a `String` has, so a dict
+is held exactly like a `String` (section 1):
 
-The analyzer tracks a local that a brace literal, `json(text)` or
-`new dict(N)` initializes, the same way it tracks `new`:
+- the **scope** that made or read it holds a reference, released at scope or
+  loop-iteration exit (a returned dict moves to the caller's scope);
+- a dict **slot** holds a reference to its value: replacing or removing the
+  key releases it, and a view of the old value keeps it alive;
+- an object **field**, a **global** and a **collection** element
+  (`List<dict>`, `Map<K, dict>`) hold their own reference, released with
+  the object, on reassignment, or on removal;
+- a dict stored through a raw pointer (`this.data[i] = d` in a hand-written
+  container) takes a reference that is never released: a leak, never a
+  dangling pointer. The library collections count properly.
 
-- a **leak** warning when it is never deleted, returned or stored
-  (`-fauto-release` inserts the `delete`);
-- a **use-after-free** error for a use after `delete d` on the same path.
+When the count reaches zero the node is freed, and so is every child
+nothing else references (iteratively: a deep tree can't overflow the stack).
 
-`json(d)` (serialize) only reads the tree. A function that deletes its
-`dict` parameter releases the caller's dict, so a use afterwards is an
-error too. Passing the dict to a function the analyzer can't see, storing
-it in a field, or returning it hands it on, and ends the tracking.
+`delete d;` on a local is optional: it unbinds `d` (it becomes null) and
+frees the tree right away when nothing else holds it. On a field or global
+it drops that reference. `delete d.key;` / `delete d["key"];` removes the
+key. `delete` of any other dict expression (`delete list->Get(i);`) does
+nothing and draws a warning. Reassigning a local (`d = json(next);`) also
+frees the old tree when nothing else holds it, so a loop that reparses into
+the same variable stays bounded.
 
-**Views.** `dict t = cfg.tags;` is a view of a subtree `cfg` owns, and
-`dict b = a;` is a second name for the same tree. Neither is a copy. The
-analyzer follows a view of a tracked dict (or of another view) and reports:
+`d["k"] = other;` stores a **copy** of `other` (so a tree can never contain
+itself, and counting needs no cycle collector).
 
-- `delete t;` or `defer delete t;` — an error: `cfg` releases that tree;
-- a use of `t` after `delete cfg;` — use-after-free;
-- a use of `t` after a store replaced the value it points into
-  (`cfg.tags = 5;`, `cfg["tags"] = x;`, or `db.opts = 0;` through another
-  view) — use-after-free. A store to another key leaves it alone.
-
-It stays quiet when the store happened on only some paths, when the key
-isn't a constant (`cfg[k] = x`), and for views of a dict it doesn't track
-(a parameter, a field, a function's result).
-
-`d["k"] = other;` stores a **copy** of `other`, which you still delete.
+A program run with `CY_MEM_STATS=1` prints how many dict nodes are still
+alive at exit: 0, except for trees a global holds.
 
 > Note: a `String` read out of a dict (`String n = d["name"];`, a typed bind)
 > is a copy, so it outlives the dict. A `char *` read keeps pointing into the
@@ -195,7 +195,7 @@ isn't a constant (`cfg[k] = x`), and for views of a dict it doesn't track
 
 ---
 
-## 4. Collections — explicit, with `.owns()` for elements
+## 4. Collections — explicit, `owned` in the type for elements
 
 `new List<T>` / `Map<K,V>` / `Set<T>` are heap objects you own; pair them with
 `defer delete` (or make the binding `owned`, see §6):
@@ -205,20 +205,30 @@ List<int>* nums = new List<int>{ 1, 2, 3 };
 defer delete nums;
 ```
 
-For collections of **pointers**, the container is non-owning by default. Add
-`.owns()` (`.ownsValues()` / `.ownsKeys()` on `Map`) to transfer element
-ownership — `delete` then also destroys each element:
+For collections of **pointers**, ownership of the elements is part of the
+type. `List<T*>` (and `Set<T*>`, `Map<K, V*>`) only points; `List<owned T*>`
+(`Set<owned T*>`, `Map<K, owned V*>`, `Map<owned K*, V>`) owns its elements:
+removing one deletes it, and `delete` destroys each element too:
 
 ```c
-auto library = new List<Track*>().owns();   // owns the Tracks
-library->Add(new Track("Kashmir", 508));
+auto library = new List<owned Track*>();     // owns the Tracks
+library->Add(new Track("Kashmir", 508));     // Add takes ownership
+Track *t = new Track("Ramble On", 263);
+library->Add(move t);                        // a named one is handed over with move
 defer delete library;                        // frees the list AND every Track
 ```
 
-- **One owner per object.** Make the owning collection `.owns()`; leave sharing
-  views and transform results (`Filter`/`Slice`/`Copy`/…) non-owning.
+- **One owner per object.** Make the owning collection `List<owned T*>`;
+  functions that only read take the plain `List<T*>*` (an owning list
+  converts to it). Views and transform results (`Filter`/`Slice`/`Copy`/…)
+  are plain, non-owning lists.
+- `Add` / `Insert` / `Set` of an owning collection are `owned` parameters
+  (§6); `TakeAt(i)` and `Pop()` hand an element back to the caller.
+- `.Owns()` / `.OwnsValues()` / `.OwnsKeys()`, the older run-time switch,
+  still work but warn: ownership switched on at run time is invisible to the
+  analyzer at the call sites.
 - **By-value elements** (`List<Track>`, not `List<Track*>`) are destroyed
-  automatically via the `__destroy` intrinsic — no `.owns()` needed. Their
+  automatically via the `__destroy` intrinsic — no `owned` needed. Their
   `String` fields are freed too (value semantics, §2b).
 
 > Strings stored into a collection inside a loop are kept alive at function
@@ -233,13 +243,14 @@ defer delete library;                        // frees the list AND every Track
 (if any) and frees. `delete` is **null-safe** (deleting `null` is a no-op).
 
 Ownership inside an object tree lives in its destructors: each node deletes the
-children it owns. A `.owns()` collection field makes that a one-liner:
+children it owns. An owning collection field makes that a one-liner:
 
 ```c
 class Team {
-    String name;                  // owned String field (value semantics)
-    List<Employee*>* members;     // the Team owns its employees
-    Team(String n) { this.name = n; this.members = new List<Employee*>().owns(); }
+    String name;                       // owned String field (value semantics)
+    List<owned Employee*>* members;    // the Team owns its employees
+    Team(String n) { this.name = n; this.members = new List<owned Employee*>(); }
+    void Hire(owned Employee *e) { this.members->Add(move e); }
     ~Team() { delete this.members; }   // cascade: frees every Employee
 };
 ```
@@ -261,7 +272,7 @@ Mark a local binding `owned` and the compiler guarantees it is released
 
 ```c
 owned auto repo = new Repo();    // released at scope exit, automatically
-owned auto users = new List<User*>().owns();   // also frees its elements
+owned auto users = new List<owned User*>();   // also frees its elements
 ```
 
 The release runs through the same `defer` machinery, so it unwinds on every
@@ -277,7 +288,7 @@ single-owner cleanup never double-frees.
 
 ```c
 owned auto u = new User(1, "Ada", "admin");
-repo->add(move u);          // ownership u -> repo; u is now dead
+repo->add(move u);          // add (owned User *u): ownership u -> repo; u is now dead
 // u->id  // <- compile error: use of moved value
 ```
 
@@ -294,6 +305,41 @@ Response* createUser(Repo* repo, int id, String name) {
     return new Response(201, "ok");                      // u not freed (moved)
 }
 ```
+
+### Parameters — borrowed unless `owned`
+
+What a call does with a pointer is what the callee's signature says; the
+analyzer doesn't guess from the body:
+
+```c
+void Show(Box *b);              // borrows: may read b, may not delete it
+void Keep(owned Box *b);        // takes ownership: deletes it or hands it on
+Box *b = new Box(1);
+Show(b);                        // lent; b is still the caller's to delete
+Keep(move b);                   // handed over (plain `Keep(b)` is an error)
+```
+
+- `delete p` of a plain (borrowed) parameter is a compile error, and so is
+  `move p` of one into an `owned` parameter (giving away a borrow).
+- An `owned` parameter must be deleted, handed on or stored before the
+  function returns or throws (a leak warning otherwise).
+- Passing a named binding to an `owned` parameter needs `move`; a fresh
+  value (`Keep(new Box(2))`, `Keep(make())`) needs nothing.
+- After `move b` to an `owned` parameter, a plain pointer local stays
+  **readable** — the new owner keeps the object alive — but is no longer the
+  caller's: deleting it is an error. (An `owned` local is nulled and dead
+  instead, as above.) This keeps the common "add it, keep using it" code
+  working: `list.Add(move b); b.Name = ...;`.
+- `move b` to a parameter that only borrows is a leak warning, and so is a
+  `new` passed to one, or a `new` used only as a call's receiver
+  (`new Q().Where(..).ToList()` — use a value, `Q().Where(..)`).
+- Plain C memory (`malloc`, `strdup`, `fopen`) keeps C's rules: a C function
+  that frees its parameter on every path is recognised from its body (also
+  through a local copy: `T *p = (T *) param; free (p);`). Passed to a
+  function whose body isn't visible, it is "lent": maybe kept, so no leak
+  report, and a later `free` is fine; a second `free` is still an error.
+- `goto` is followed to its label, so error paths (`goto err; ... err:
+  free (p);`) are checked like any other.
 
 ### `readonly` — non-owning borrow
 
@@ -330,7 +376,12 @@ dataflow over every function. It tracks each owned resource through a lattice:
 | **Detached** | ownership transferred out (`detach`, return, store) |
 | **Released** | explicitly released; further use is use-after-free |
 | **MaybeOwned** | join-point conflict (owned on some paths, gone on others) |
+| **MaybeFreed** | MaybeOwned whose other paths released it; a use warns |
+| **Lent** | owned, but passed to a C function whose body isn't visible: maybe kept (no leak report), still freeable |
 | **Moved** | consumed by `move`; the binding is dead — any use is an error |
+
+A null check narrows: on the null side the binding holds nothing (Unowned),
+so `if (p) use (p); free (p);` is fine, and `free (p); p = NULL;` empties it.
 
 Tracked acquisitions include `malloc`/`calloc`/`realloc`/`strdup`/`strndup`,
 ClassyC `new T(...)`, `owned` bindings, and `move` targets. The analyzer emits:
@@ -338,12 +389,33 @@ ClassyC `new T(...)`, `owned` bindings, and `move` targets. The analyzer emits:
 - `warning: leak` — still Owned at a function exit, never released/returned/stored
 - `warning: potential leak` — MaybeOwned on some path
 - `error: use-after-free` — used after Released
+- `warning: use after free` — used when Released on some paths (MaybeFreed)
 - `error: double-free` (and `double-free risk` on Detached / loop back-edges)
 - `error: use of moved value` — used after `move` (consumed)
 
-It is **interprocedural**: it infers per-parameter `((borrows))` / `((releases))`
-and whether a function returns an owned pointer, then consults those summaries at
-call sites. Null-check narrowing (`if (!p) ...`) refines paths.
+**Aliases**: `Box *b = a;` (casts, `void *` locals, `k ? a : null` and
+functions that only return their argument included) puts `b` in `a`'s alias
+group; releasing any member releases all of them, so a later use or `delete`
+through another name is an error. Moving a member into an `owned` parameter
+the callee always deletes releases the rest. A field or global that holds
+the object (a direct store `c.Last = b`, a call that keeps a plain pointer
+argument such as `c.Remember (b)`, or a constructor `new View (b)`) joins
+the group; reading it after the delete, or calling a method that reads it,
+warns. Assigning it, assigning the holding variable, or a later call that
+may change it ends that. Closures that captured the object, out parameters
+(`put (&b, a)`), the list an object was moved into (`delete l`), and a copy
+of a field a method deletes (`b = o.Item; o.Reset ()`) are followed too; a
+delete on only some paths makes a later read through another name warn.
+Deleting a copy of a borrowed parameter is the same error as deleting it.
+
+`switch` is followed case by case (`break` leaves the switch; a switch
+without `default` may skip every case).
+
+It is **interprocedural** where C needs it: it infers whether a function
+returns an owned pointer, and which parameters plain C code frees. For `new`
+objects a parameter borrows unless it is declared `owned` (§6). `s.Split(..)`
+and `arr.ToList()` count as acquisitions (the caller deletes the list).
+Null-check narrowing (`if (!p) ...`) refines paths.
 
 ### Driver flags
 
@@ -357,6 +429,22 @@ call sites. Null-check narrowing (`if (!p) ...`) refines paths.
 `owned` bindings are auto-released **unconditionally** (it's the type's
 contract), regardless of `-fauto-release`.
 
+### Leaks at exit: `CY_MEM_STATS`
+
+The run time counts live Strings, dict nodes and `new` objects. Set
+`CY_MEM_STATS` to see what a program left behind:
+
+| value | report at exit |
+|---|---|
+| `1` | `mem: S strings, D dict nodes, O objects alive at exit` |
+| `2` | the same, then each allocation still alive (`file:line` in a JIT run with `-g`, the address in an AOT binary) |
+| `check` | silent when everything was freed, else the counts and exit status 70 |
+
+Globals are released and global class values destroyed first, so a correct
+program prints `0 0 0`; a program that ends with an unhandled exception isn't
+checked. Every test runner uses `check`; a program that leaks on purpose
+carries a `MEM-ALIVE: reason` comment.
+
 ---
 
 ## 8. Keyword & operator reference
@@ -367,12 +455,14 @@ contract), regardless of `-fauto-release`.
 | `delete p` | statement | run destructor + free (null-safe) |
 | `defer <stmt>` | statement | run `<stmt>` at enclosing scope exit (LIFO) |
 | `owned <decl>` | declaration prefix | single-owner, move-only, auto-released at scope exit |
+| `owned T *p` | parameter | the callee takes ownership; callers pass `move x` |
+| `List<owned T*>` | type argument | the collection owns (and deletes) its pointer elements |
 | `move <expr>` | expression | transfer ownership; **consumes** the source (it becomes dead) |
 | `readonly <expr>` | expression | non-owning read-only borrow/view |
 | `unowned <decl>` | declaration prefix | opt out of all tracking; you manage it manually |
 | `detach <expr>` | expression | remove value from the current arena; caller now owns it |
 | `attach <expr>` | statement | adopt an external value into the current arena (reserved) |
-| `.owns()` | method | collection owns (and frees) its pointer elements |
+| `.Owns()` | method | deprecated run-time form of `List<owned T*>` |
 
 Soft-keyword notes: `move` / `readonly` / `detach` are **expression-leading**
 soft keywords — they only shadow an identifier when they start an expression
@@ -388,11 +478,13 @@ expressions.
 - **String in an object?** Just assign it — the object copies and owns it; freed
   with the object. Use `(String)` to hint a literal-led concat.
 - **One heap object, scoped lifetime?** `owned auto x = new T(...);` — done.
-- **Hand an object to a long-lived owner?** `owner->take(move x);` — `x` is then
-  dead; use the new owner.
+- **Hand an object to a long-lived owner?** Declare the parameter
+  `owned T *p`, call `owner->Take(move x);`.
+- **Pass an object just to be read?** A plain parameter borrows: `Show(x);`.
 - **Read without taking ownership?** `auto v = readonly x;`.
-- **Collection of pointers you own?** `new List<T*>().owns();`.
-- **A `dict`?** `defer delete d;` after a brace literal, `json(text)` or `new dict(N)`; never delete a view (`cfg.tags`).
+- **Collection of pointers you own?** `new List<owned T*>()`.
+- **Did anything leak?** `CY_MEM_STATS=2` at exit (build with `-g` for lines).
+- **A `dict`?** Just use it: it is reference counted, like Python's. `delete d;` frees it early if nothing else holds it.
 - **Going fully manual?** `unowned` + raw `malloc`/`free`.
 
 Run `-fownership-report` to see exactly what the analyzer proved, and build

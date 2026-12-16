@@ -9,6 +9,9 @@
 # A snippet may give extra compiler flags on a line `// FLAGS: ...` and an
 # expected exit status on `// EXIT: n` (default 0).  Compiler diagnostics are
 # part of the recorded output, so a new warning shows up as a difference.
+# Memory: every program runs with CY_MEM_STATS=check, so one that leaves a
+# String, dict or `new` object alive at exit fails (exit 70) unless it says
+# `MEM-ALIVE: reason` in a comment (a deliberate leak).
 # Run from the repository root.
 
 CLASSYC=${CLASSYC:-./bin/classyc}
@@ -28,7 +31,8 @@ for f in $files; do
   flags=$(sed -n 's|^// FLAGS: *||p' "$f" | head -1)
   want_exit=$(sed -n 's|^// EXIT: *||p' "$f" | head -1)
   [ -n "$want_exit" ] || want_exit=0
-  out=$(timeout 60 $CLASSYC -I include $flags "$f" -eg 2>&1)
+  mem=check; grep -q 'MEM-ALIVE:' "$f" && mem=
+  out=$(CY_MEM_STATS=$mem timeout 60 $CLASSYC -I include $flags "$f" -eg 2>&1)
   status=$?
   # the snippet path in diagnostics: keep it stable
   out=$(printf '%s\n' "$out" | sed "s|$DIR/||g")

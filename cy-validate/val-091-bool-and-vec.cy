@@ -23,7 +23,6 @@ int builtin_bool_tests() {
     if (sizeof(at) != sizeof(bool) || sizeof(af) != sizeof(bool)) return 0;
     if ((int)at != 1 || (int)af != 0) return 0;
     dict d = { "ok": true, "bad": false };
-    defer delete d;
     String dj = d.Json();
     if (dj != "{\"ok\":true,\"bad\":false}") return 0;
     return 1;

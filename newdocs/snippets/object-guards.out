@@ -1,6 +1,4 @@
-object-guards.cy:8:5: warning -- potential leak: `p` allocated by `new T(...)` may be owned on some path reaching this return (some branches `delete` or escape it, others do not)
-  hint: add `delete p;` on the branch that misses it, or mark the binding `unowned`
+object-guards.cy:11:26: warning -- double-free risk: `p` may have been handed to an `owned` parameter (on another path, or an earlier loop iteration), which releases it
 live: 5
 freed: RuntimeException: use-after-free
-alias delete: RuntimeException: double free of object
-alias read after delete is not checked (undefined behaviour)
+slot delete: RuntimeException: double free of object

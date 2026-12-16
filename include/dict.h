@@ -128,6 +128,133 @@ C2M_DICT_API char *dict_strdup(const char *src) {
     return dst;
 }
 
+/* ===== Reference counts =====
+ * Every node carries the String header {magic, count} just before it
+ * (include/cstring.h), with its own magic.  A dict value is a counted
+ * reference to a node: a scope (the String registry), a dict slot, an object
+ * field, a global or a collection element each hold one.  The String
+ * runtime's ref / unref / scope release work on dict handles unchanged; when
+ * a dict node's count reaches zero cstring.h calls back here
+ * (c2m__str_dict_free) to free it.  Freeing a node releases its children:
+ * a child something else still references (a view, `dict t = cfg.tags;`)
+ * lives on.  Nodes allocated from a DictArena are immortal. */
+#define DICT__MAGIC 0xd1c7a110u
+#define DICT__IMMORTAL 0xffffffffu
+typedef struct { unsigned int magic, rc; } dict__hdr_t;
+
+C2M_DICT_API size_t dict__live_nodes = 0; /* heap nodes alive (CY_MEM_STATS, cyexc.h) */
+#ifdef C2M_CSTRING_H
+#define DICT__COUNTING c2m__mem_on
+#else
+#define DICT__COUNTING 0
+#endif
+
+C2M_DICT_API void dict__free_node(void *p);
+
+C2M_DICT_API DictValue *dict__node_new(DictArena *arena) {
+    dict__hdr_t *h;
+    if (arena) {
+        h = (dict__hdr_t *)dict_alloc(arena, sizeof(dict__hdr_t) + sizeof(DictValue));
+        if (!h) return NULL;
+        memset(h, 0, sizeof(dict__hdr_t) + sizeof(DictValue));
+        h->magic = DICT__MAGIC;
+        h->rc = DICT__IMMORTAL;
+        return (DictValue *)(h + 1);
+    }
+    h = (dict__hdr_t *)calloc(1, sizeof(dict__hdr_t) + sizeof(DictValue));
+    if (!h) return NULL;
+    h->magic = DICT__MAGIC;
+    h->rc = 1;
+    if (DICT__COUNTING) __atomic_fetch_add(&dict__live_nodes, 1, __ATOMIC_RELAXED);
+#ifdef C2M_CSTRING_H
+    c2m__str_dict_free = dict__free_node; /* scope release of a dict lands here */
+#endif
+    return (DictValue *)(h + 1);
+}
+
+C2M_DICT_API dict__hdr_t *dict__hdr(const DictValue *v) {
+    return v == NULL ? NULL : (dict__hdr_t *)v - 1;
+}
+
+/* One more reference to V (NULL-safe).  Returns V. */
+C2M_DICT_API DictValue *dict_ref(DictValue *v) {
+    dict__hdr_t *h = dict__hdr(v);
+    if (h != NULL && h->rc != DICT__IMMORTAL) __atomic_fetch_add(&h->rc, 1, __ATOMIC_RELAXED);
+    return v;
+}
+
+/* The number of references to V (0 for NULL; immortal nodes report a huge count). */
+C2M_DICT_API unsigned int dict_refcount(const DictValue *v) {
+    dict__hdr_t *h = dict__hdr(v);
+    return h == NULL ? 0 : __atomic_load_n(&h->rc, __ATOMIC_RELAXED);
+}
+
+/* Drop one reference to V; free it (and release its children) at zero. */
+C2M_DICT_API void dict_unref(DictValue *v) {
+    dict__hdr_t *h = dict__hdr(v);
+    if (h == NULL || h->rc == DICT__IMMORTAL) return;
+    if (__atomic_sub_fetch(&h->rc, 1, __ATOMIC_ACQ_REL) == 0) dict__free_node(v);
+}
+
+/* Free node P, whose count reached zero: its string, its child arrays, and
+   every child whose count this drops to zero.  Iterative, with an explicit
+   stack, so a deep tree can't overflow the C stack. */
+C2M_DICT_API void dict__free_node(void *p) {
+    DictValue **stk = NULL, *cur = (DictValue *)p;
+    size_t n = 0, cap = 0;
+    if (cur == NULL) return;
+    for (;;) {
+        size_t nkids = 0, i;
+        if (cur->type == DICT_ARRAY) nkids = cur->array_value.length;
+        else if (cur->type == DICT_OBJECT) nkids = cur->object_value.count;
+        if (n + nkids > cap) {
+            size_t ncap = cap == 0 ? 64 : cap;
+            while (ncap < n + nkids) ncap *= 2;
+            DictValue **ns = (DictValue **)realloc(stk, ncap * sizeof(*ns));
+            if (ns != NULL) { stk = ns; cap = ncap; }
+        }
+        switch (cur->type) {
+            case DICT_STRING:
+                free(cur->string_value);
+                break;
+            case DICT_ARRAY:
+                for (i = 0; i < cur->array_value.length; i++) {
+                    DictValue *kid = cur->array_value.items[i];
+                    dict__hdr_t *kh = dict__hdr(kid);
+                    if (kh == NULL || kh->rc == DICT__IMMORTAL) continue;
+                    if (__atomic_sub_fetch(&kh->rc, 1, __ATOMIC_ACQ_REL) != 0) continue;
+                    if (n < cap) stk[n++] = kid;
+                    else dict__free_node(kid); /* out of memory: recurse */
+                }
+                free(cur->array_value.items);
+                break;
+            case DICT_OBJECT:
+                for (i = 0; i < cur->object_value.count; i++) {
+                    DictValue *kid = cur->object_value.pairs[i].value;
+                    dict__hdr_t *kh = dict__hdr(kid);
+                    free(cur->object_value.pairs[i].key);
+                    if (kh == NULL || kh->rc == DICT__IMMORTAL) continue;
+                    if (__atomic_sub_fetch(&kh->rc, 1, __ATOMIC_ACQ_REL) != 0) continue;
+                    if (n < cap) stk[n++] = kid;
+                    else dict__free_node(kid);
+                }
+                free(cur->object_value.pairs);
+                break;
+            default:
+                break;
+        }
+        {
+            dict__hdr_t *h = dict__hdr(cur);
+            h->magic = 0;
+            free(h);
+            if (DICT__COUNTING) __atomic_fetch_sub(&dict__live_nodes, 1, __ATOMIC_RELAXED);
+        }
+        if (n == 0) break;
+        cur = stk[--n];
+    }
+    free(stk);
+}
+
 C2M_DICT_API void dict_value_free(DictValue *val);
 
 C2M_DICT_API void dict_object_init(DictObject *obj) {
@@ -144,8 +271,7 @@ C2M_DICT_API void dict_object_clear(DictObject *obj) {
     if (!obj) return;
     for (size_t i = 0; i < obj->count; i++) {
         free(obj->pairs[i].key);
-        dict_value_free(obj->pairs[i].value);
-        free(obj->pairs[i].value);
+        dict_unref(obj->pairs[i].value);
     }
     free(obj->pairs);
     obj->pairs = NULL;
@@ -199,26 +325,26 @@ C2M_DICT_API DictValue *dict_create_array(){ return dict_create_array_arena(NULL
 
 /* ===== Arena implementations ===== */
 C2M_DICT_API DictValue *dict_create_object_arena(DictArena *arena) {
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_OBJECT;
     dict_object_init(&val->object_value);
     if (!val->object_value.pairs && val->object_value.capacity == 0) {
-        if (!arena) free(val);
+        if (!arena) dict_unref(val);
         return NULL;
     }
     return val;
 }
 
 C2M_DICT_API DictValue *dict_create_null_arena(DictArena *arena) {
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_NULL;
     return val;
 }
 
 C2M_DICT_API DictValue *dict_create_bool_arena(DictArena *arena, int b) {
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_BOOL;
     val->bool_value = b ? 1 : 0;
@@ -226,7 +352,7 @@ C2M_DICT_API DictValue *dict_create_bool_arena(DictArena *arena, int b) {
 }
 
 C2M_DICT_API DictValue *dict_create_number_arena(DictArena *arena, double n) {
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_NUMBER;
     val->number_value = n;
@@ -234,7 +360,7 @@ C2M_DICT_API DictValue *dict_create_number_arena(DictArena *arena, double n) {
 }
 
 C2M_DICT_API DictValue *dict_create_int64_arena(DictArena *arena, int64_t n) {
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_INT64;
     val->int64_value = n;
@@ -248,19 +374,19 @@ C2M_DICT_API DictValue *dict_create_string_arena(DictArena *arena, const char *s
         return NULL;
     }
 
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_STRING;
     val->string_value = dict_strdup_arena(arena, s);
     if (!val->string_value) {
-        if (!arena) free(val);
+        if (!arena) dict_unref(val);
         return NULL;
     }
     return val;
 }
 
 C2M_DICT_API DictValue *dict_create_array_arena(DictArena *arena) {
-    DictValue *val = (DictValue *)dict_alloc(arena, sizeof(DictValue));
+    DictValue *val = dict__node_new(arena);
     if (!val) return NULL;
     val->type = DICT_ARRAY;
     val->array_value.length = 0;
@@ -296,61 +422,21 @@ C2M_DICT_API int dict_array_append(DictValue *array_val, DictValue *new_val) {
     return 1;
 }
 
-/* Free what a DictValue holds (its string, items or pairs, and every node
-   below it); VAL itself stays for the caller to free.  Iterative, with an
-   explicit stack, so a deep tree can't overflow the C stack. */
-C2M_DICT_API void dict_value_free(DictValue *val) {
-    DictValue **stk = NULL, *cur = val;
-    size_t n = 0, cap = 0;
-    if (!val) return;
-    for (;;) {
-        size_t nkids = 0, i;
-        if (cur->type == DICT_ARRAY) nkids = cur->array_value.length;
-        else if (cur->type == DICT_OBJECT) nkids = cur->object_value.count;
-        if (n + nkids > cap) {
-            size_t ncap = cap == 0 ? 64 : cap;
-            while (ncap < n + nkids) ncap *= 2;
-            DictValue **ns = (DictValue **)realloc(stk, ncap * sizeof(*ns));
-            if (ns != NULL) { stk = ns; cap = ncap; }
-        }
-        switch (cur->type) {
-            case DICT_STRING:
-                free(cur->string_value);
-                cur->string_value = NULL;
-                break;
-            case DICT_ARRAY:
-                for (i = 0; i < cur->array_value.length; i++) {
-                    DictValue *kid = cur->array_value.items[i];
-                    if (kid == NULL) continue;
-                    if (n < cap) stk[n++] = kid;
-                    else { dict_value_free(kid); free(kid); } /* out of memory: recurse */
-                }
-                free(cur->array_value.items);
-                cur->array_value.items = NULL;
-                cur->array_value.length = 0;
-                break;
-            case DICT_OBJECT:
-                for (i = 0; i < cur->object_value.count; i++) {
-                    DictValue *kid = cur->object_value.pairs[i].value;
-                    free(cur->object_value.pairs[i].key);
-                    if (kid == NULL) continue;
-                    if (n < cap) stk[n++] = kid;
-                    else { dict_value_free(kid); free(kid); }
-                }
-                free(cur->object_value.pairs);
-                cur->object_value.pairs = NULL;
-                cur->object_value.count = 0;
-                cur->object_value.capacity = 0;
-                break;
-            default:
-                break;
-        }
-        if (cur != val) free(cur);
-        if (n == 0) break;
-        cur = stk[--n];
-    }
-    free(stk);
+/* .cy-facing: the array keeps its own reference to NEW_VAL. */
+C2M_DICT_API int dict_array_append_keep(DictValue *array_val, DictValue *new_val) {
+    int ok;
+    dict_ref(new_val);
+    ok = dict_array_append(array_val, new_val);
+    if (!ok) dict_unref(new_val);
+    return ok;
 }
+
+/* .cy calls of dict_destroy / dict_value_free (src/gen.c rc_api_import_name):
+   the scope that holds the tree releases it, so nothing to do here. */
+C2M_DICT_API void dict_release_noop(DictValue *val) { (void) val; }
+
+/* Old name for dict_unref, kept for code that links against it. */
+C2M_DICT_API void dict_value_free(DictValue *val) { dict_unref(val); }
 
 /* Find key index in object */
 C2M_DICT_API size_t dict_object_find_key(const DictObject *obj, const char *key) {
@@ -375,8 +461,8 @@ C2M_DICT_API int dict_object_set(DictValue *obj_val, const char *key, DictValue 
          * same pointer would leave a dangling value (use-after-free). */
         if (obj->pairs[idx].value == new_val)
             return 1;
-        dict_value_free(obj->pairs[idx].value);
-        free(obj->pairs[idx].value);
+        /* The slot's reference goes; a view of the old value keeps it. */
+        dict_unref(obj->pairs[idx].value);
         obj->pairs[idx].value = new_val;
         return 1;
     }
@@ -391,6 +477,20 @@ C2M_DICT_API int dict_object_set(DictValue *obj_val, const char *key, DictValue 
     obj->pairs[obj->count].value = new_val;
     obj->count++;
     return 1;
+}
+
+/* The .cy-facing variants (src/gen.c rc_api_import_name): the dict keeps
+   its own reference to NEW_VAL, the caller keeps theirs. */
+C2M_DICT_API int dict_object_set_keep(DictValue *obj_val, const char *key, DictValue *new_val) {
+    int ok;
+    if (obj_val != NULL && obj_val->type == DICT_OBJECT && key != NULL) {
+        size_t idx = dict_object_find_key(&obj_val->object_value, key);
+        if (idx != (size_t)-1 && obj_val->object_value.pairs[idx].value == new_val) return 1;
+    }
+    dict_ref(new_val);
+    ok = dict_object_set(obj_val, key, new_val);
+    if (!ok) dict_unref(new_val);
+    return ok;
 }
 
 /* Get value by key */
@@ -409,8 +509,7 @@ C2M_DICT_API int dict_object_remove(DictValue *obj_val, const char *key) {
     size_t idx = dict_object_find_key(obj, key);
     if (idx == (size_t)-1) return 0;
     free(obj->pairs[idx].key);
-    dict_value_free(obj->pairs[idx].value);
-    free(obj->pairs[idx].value);
+    dict_unref(obj->pairs[idx].value);
     for (size_t i = idx; i + 1 < obj->count; i++) {
         obj->pairs[i] = obj->pairs[i + 1];
     }
@@ -688,53 +787,15 @@ C2M_DICT_API size_t dict_iter_count(const DictValue *d) {
     return 0;
 }
 
-C2M_DICT_API void dict_destroy(DictValue *val) {
-    if (!val) return;
-    DictArena *arena = val->owned_arena;
-    /* Always free the heap-allocated contents (keys, pair arrays, nested
-       values) regardless of whether an arena backs the root. */
-    val->owned_arena = NULL; /* prevent re-entry */
-    dict_value_free(val);
-    if (arena) {
-        /* Arena-backed root: the DictArena header and its buffer were
-           co-allocated in a single malloc() by dict_create_heap_arena().
-           One free() reclaims everything. */
-        free(arena);
-    } else {
-        /* Standard path: root DictValue was individually malloc'd. */
-        free(val);
-    }
-}
+/* Drop one reference (the old `delete d` entry point, and parse-failure
+   cleanup).  Frees the tree when it was the last one. */
+C2M_DICT_API void dict_destroy(DictValue *val) { dict_unref(val); }
 
-/* Create a dict whose root DictValue is backed by a heap-owned arena.
- *
- * The DictArena header and its buffer are co-allocated in one malloc() call:
- *   [ DictArena header ][ arena buffer (bytes) ]
- *
- * The root DictValue is bump-allocated from the start of the arena buffer.
- * Keys, nested values, and pair arrays added via dict_object_set() still use
- * individual malloc() calls (the full arena path is future work), so
- * dict_destroy() still recurses to free those — but the single free(arena)
- * at the end reclaims the arena block rather than free(root_val).
- *
- * Typical use:
- *   dict d = dict_create_heap_arena(256 * 1024);
- *   defer_delete(d);           // dict_destroy(d) frees everything cleanly
- */
+/* `new dict(N)`: an empty object.  N was the size of an arena the root was
+   carved from; nodes are reference counted now, so it is ignored. */
 C2M_DICT_API DictValue *dict_create_heap_arena(size_t bytes) {
-    if (bytes == 0) bytes = 256 * 1024; /* 256 KB default */
-    /* Single allocation: [DictArena header][arena buffer] */
-    size_t total = sizeof(DictArena) + bytes;
-    char *block = (char *)malloc(total);
-    if (!block) return NULL;
-    DictArena *a = (DictArena *)block;
-    a->buf  = block + sizeof(DictArena);
-    a->size = bytes;
-    a->used = 0;
-    DictValue *root = dict_create_object_arena(a);
-    if (!root) { free(block); return NULL; }
-    root->owned_arena = a;
-    return root;
+    (void) bytes;
+    return dict_create_object();
 }
 
 /* Deep-copy a DictValue onto the heap (recursive).  Returns a fully

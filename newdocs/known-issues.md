@@ -78,7 +78,7 @@ null ([02](02-language.md)).
   default). `new Endpoint(port = 9000)` sets the port and leaves the local
   alone ([02](02-language.md)).
 - A throw runs no cleanup in a function that contains a `goto`. The
-  compiler warns once in that function (`throw-goto.cy`: the `goto` path
+  compiler warns once in a function that has a destructor or `defer` to skip (`throw-goto.cy`: the `goto` path
   still prints `deaths=0 defs=0`).
 - A `String` compared with a `char *` variable compares addresses. The
   compiler warns (`string-cmp.cy`: `hi == buf` is 0 for the same bytes).
@@ -87,19 +87,36 @@ null ([02](02-language.md)).
 
 ## Gaps with no warning
 
-- A `dict` view can still dangle unreported where the analyzer can't
-  follow it: a store on only some paths, a non-constant key
-  (`cfg[k] = x`), or a view of a dict parameter, field or function result.
-  The cases it does follow are errors now
-  (`cy-validate/diag/dict-ownership.cy`): a use after `delete cfg` or after
-  `cfg["tags"] = 5`, `delete` of a view (`dict b = a; delete b;`), and a
-  use after a callee deleted the dict.
+- `dict t = cfg.tags;` in a loop costs about 12 ns more than before
+  (reference count plus scope tracking).
+- Lending to an `owned` parameter is an error only for a named local: an
+  expression such as `slot[0]` or `p->next` passed without `move` isn't
+  reported. Ownership that depends on correlated conditions
+  (`if (c) take(move p); ... if (!c) delete p;`) gives a "double-free risk"
+  warning on the `delete` (the analyzer doesn't relate the two conditions).
+- A pointer copied somewhere the analyzer doesn't follow (an array slot, a
+  struct copied whole, an integer, `memcpy`, or a collection or a view of
+  one) isn't tracked: a double `delete` through it is caught only at run
+  time (`-fobject-guards` throws; otherwise the C library aborts), and a
+  read after free isn't caught. Objects a collection method (`Clear`,
+  `RemoveAt`) or a destructor deletes aren't followed either. Tracked: local
+  aliases (casts, `void *`, `?:`, identity functions, out parameters, across
+  loop iterations), fields and globals that hold the object (direct stores,
+  calls, constructors), closures that captured it, copies of a field a
+  method deletes, moves into a callee that deletes or into a list later
+  deleted, and deletes on only some paths (a warning). `sketch/evade/`
+  holds one program per case (a*: aliases and holders; f*: correct
+  programs that must stay quiet).
 
 - Assigning to a for-in variable over class values changes a copy (C#:
   error CS1654).
-- A read through an alias after `delete` isn't caught statically, or by
-  `-fobject-guards` (`alias-delete.cy` prints the freed object's `1`
-  under `-fobject-guards`, and a garbage value without it).
+- A read through an untracked copy after `delete` (see above) isn't
+  caught by `-fobject-guards` either: it reads freed memory.
+
+- Under `-fno-ownership`, an `owned` pointer from a C allocator
+  (`owned char *p = malloc (..)`) that is passed to a C function isn't freed
+  at scope exit (the reduced pass doesn't read the callee to see it only
+  borrows; the full analysis does). `owned` `new` objects are unaffected.
 
 ## Diagnostics
 

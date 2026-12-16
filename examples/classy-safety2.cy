@@ -81,13 +81,13 @@ void test_double_free_same_var() {
      clang  -fsanitize=address ...    (adds full UAF/double-free detection)
    Same-variable cases are covered by the null-out mechanism (tests 3 & 4). */
 void test_use_after_free() {
-    printf("[5] alias UAF: not auto-detected (requires global malloc intercept)\n");
+    printf("[5] alias UAF: a compile error (the ownership pass tracks aliases)\n");
     Node *p = new Node(99);
-    Node *q = p;          /* alias */
+    Node *q = p;          /* alias: q joins p's group */
     delete p;             /* p is nulled; q still has the old (freed) address */
-    /* We do NOT access q here since that's UB; we just note the limitation. */
-    printf("  (p is now null; q has stale address — see classy-safety2.cy note)\n");
-    /* Prevent compiler from optimising q away */ (void) q;
+    /* Any use of q from here on (q->value, (void) q, delete q) is rejected:
+       "use-after-free: `q` was released earlier on this path". */
+    printf("  (p is now null; q may not be used)\n");
 }
 
 /* ── 6. use-after-free: same variable (null-out turns it into null deref) */

@@ -126,7 +126,7 @@ class List<T> {
         this->capacity = 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = 0;
+        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
     }
 
     /* Pre-sized: empty list with the given initial capacity. Non-owning.
@@ -136,7 +136,7 @@ class List<T> {
         this->capacity = initialCapacity > 0 ? initialCapacity : 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = 0;
+        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
     }
 
     /* Singleton: list pre-loaded with one element. Non-owning.
@@ -146,7 +146,7 @@ class List<T> {
         this->capacity = 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = 0;
+        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
         *(this->data + 0) = move firstItem;
         __adopt(*(this->data + 0));
         this->length   = 1;
@@ -164,7 +164,7 @@ class List<T> {
         this->capacity = n > 0 ? n : 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = 0;
+        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
         for (int i = 0; i < n; i++) {
             *(this->data + i) = move *(items + i);
             __adopt(*(this->data + i));
@@ -333,9 +333,11 @@ class List<T> {
 
     /* ═══════════════════════════ Mutation ═════════════════════════====== */
 
-    void Set(int index, T item) {
-        if (index < 0 || index >= this->length)
+    void Set(int index, T item __attribute__((owned_if(0)))) {
+        if (index < 0 || index >= this->length) {
+            if (__owns(0)) delete item;   /* List<owned T*>: we took it, so release it */
             throw new OutOfBoundsException("Set oob");
+        }
         if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
         *(this->data + index) = move item;
@@ -346,7 +348,7 @@ class List<T> {
      * Fast path: only call EnsureCapacity on the growth edge — the checked
      * call blocks MIR inlining, so keeping it off the common path matters
      * for fill loops (see GEN-OPT-RESEARCH.md R4/R6). */
-    void Add(T item) {
+    void Add(T item __attribute__((owned_if(0)))) {
         if (this->length >= this->capacity)
             this->EnsureCapacity(this->length + 1);
         *(this->data + this->length) = move item;
@@ -362,7 +364,7 @@ class List<T> {
     T UnsafeGet(int index) {
         return __share(*(this->data + index));
     }
-    void UnsafeAdd(T item) {
+    void UnsafeAdd(T item __attribute__((owned_if(0)))) {
         *(this->data + this->length) = move item;
         __adopt(*(this->data + this->length));
         this->length++;
@@ -370,7 +372,7 @@ class List<T> {
 #endif
 
     /* Insert before index (clamped). Later elements shift right via memmove. */
-    void Insert(int index, T item) {
+    void Insert(int index, T item __attribute__((owned_if(0)))) {
         if (index < 0)            index = 0;
         if (index > this->length) index = this->length;
         this->EnsureCapacity(this->length + 1);
@@ -389,6 +391,22 @@ class List<T> {
         if (this->length == 0) throw new OutOfBoundsException("Pop empty");
         this->length--;
         T item = move *(this->data + this->length);
+        memset((void*)(this->data + this->length), 0, sizeof(T));
+        __take(item);
+        return move item;
+    }
+
+    /* Remove the element at index and hand it to the caller: an owning
+       List<owned T*> doesn't delete it (Pop, at any position). */
+    T TakeAt(int index) {
+        if (index < 0 || index >= this->length)
+            throw new OutOfBoundsException("TakeAt oob");
+        T item = move *(this->data + index);
+        if (index < this->length - 1) {
+            memmove((void*)(this->data + index), (void*)(this->data + index + 1),
+                    sizeof(T) * (this->length - index - 1));
+        }
+        this->length--;
         memset((void*)(this->data + this->length), 0, sizeof(T));
         __take(item);
         return move item;

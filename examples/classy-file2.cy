@@ -123,7 +123,6 @@ int main() {
 
         /* ── 4. Save the report as JSON ──────────────────────────── */
         dict report = {};
-        defer delete report;
         report["lines"]      = stats.lines;
         report["words"]      = stats.words;
         report["chars"]      = stats.chars;
@@ -138,7 +137,6 @@ int main() {
     {
         char *raw = File.ReadText(REPORT_PATH);    /* static one-liner; we free it */
         dict  rep  = json(raw);
-        defer delete rep;
         free(raw);
 
         printf("\nLoaded report (JSON round-trip):\n");

@@ -12,9 +12,9 @@ class Box {
     ~Box() {}
 };
 
-// (1) return detach <String expression>
+// (1) return a String expression: it passes to the caller
 String build_label(int i) {
-    return detach (String)"x#" + i;
+    return (String)"x#" + i;
 }
 
 // (2) return detach new T(...)
@@ -22,10 +22,10 @@ Box* spawn(int v) {
     return detach new Box(v);
 }
 
-// (3) detach into a field store
+// (3) a String field store: the object takes its own reference
 class Request {
     String method;
-    Request(String m) { this.method = detach m.Trim().Upper(); }
+    Request(String m) { this.method = m.Trim().Upper(); }
 };
 
 // (4) unowned + defer delete + attach stub
@@ -57,3 +57,5 @@ int main() {
     caller_of_spawn();
     return 0;
 }
+
+/* MEM-ALIVE: caller_of_spawn() leaks its Box on purpose (an ownership-analysis probe). */

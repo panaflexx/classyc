@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h> /* _exit: CY_MEM_STATS=check */
 
 #ifdef __cplusplus
 extern "C" {
@@ -304,8 +305,15 @@ static void (*cy__exc_trace_hook) (void) = NULL;
    have caught and rethrown it from shallower code. */
 static void (*cy__exc_capture_hook) (void) = NULL;
 
+/* The program ends through an uncaught exception: the CY_MEM_STATS report
+   doesn't count what the unwound frames still held. */
+C2M_EXC_API int cy__mem_abnormal = 0;
+/* CY_MEM_STATS=check: silent when nothing is alive, else report and exit 70 */
+C2M_EXC_API int cy__mem_check = 0;
+
 static void cy__exc_report_uncaught (const char *name, const char *msg, const char *file,
                                      int line) {
+  cy__mem_abnormal = 1;
   fflush (stdout); /* the program's output so far comes first */
   fprintf (stderr, "Unhandled %s: %s", name, msg ? msg : "(no message)");
   if (file != NULL) fprintf (stderr, " at %s:%d", file, line);
@@ -515,16 +523,119 @@ C2M_EXC_API void _safety_trap (long reason, long file, long line) {
 
 /* Allocate size bytes.  Returns NULL on OOM (caller checks via gen_oom_check). */
 C2M_EXC_API void *cy_safe_alloc (uint64_t size) {
-  return malloc ((size_t) size);
+  void *p = malloc ((size_t) size);
+#ifdef C2M_CSTRING_H
+  if (p != NULL) {
+    if (c2m__mem_on) __atomic_fetch_add (&c2m__obj_live, 1, __ATOMIC_RELAXED); /* CY_MEM_STATS */
+    if (c2m__mem_trace) c2m__mt_put (p, __builtin_return_address (0), 1);
+  }
+#endif
+  return p;
 }
 
 /* Free ptr.  Throws on null (catches same-variable double-free after null-out). */
+/* Free the object of a `new` whose constructor threw (gen pushes it on the
+   exception-path defer stack): counted like a delete, no destructor. */
+C2M_EXC_API void cy_new_unwind_free (void *ptr) {
+  if (ptr == NULL) return;
+#ifdef C2M_CSTRING_H
+  if (c2m__mem_trace) c2m__mt_put (ptr, NULL, 0);
+  if (c2m__mem_on) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
+#endif
+  free (ptr);
+}
+
 C2M_EXC_API void cy_safe_free (void *ptr, long line) {
   if (ptr == NULL) {
     cy_exc_throw (CY_EXC_RUNTIME, "delete of null pointer (double-free?)", NULL, (int) line);
     return;
   }
+#ifdef C2M_CSTRING_H
+  if (c2m__mem_trace) c2m__mt_put (ptr, NULL, 0);
+#endif
   free (ptr);
+#ifdef C2M_CSTRING_H
+  if (c2m__mem_on) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+/* CY_MEM_STATS=1: at exit, after sweeping the main thread's scope registry
+   and dropping the references globals hold, print what is still alive:
+     mem: S strings, D dict nodes, O objects alive at exit
+   S counts heap Strings and String-headed blocks (closure environments,
+   Event blocks); D dict nodes; O `new` objects (-fexceptions builds, the
+   default: -fno-exceptions `new` is a bare malloc).  A correct program
+   prints 0 0 0.  The test runners check it; a program that leaks on
+   purpose says so with a `MEM-ALIVE: reason` comment.  Not checked when the
+   program ends with an unhandled exception.  Build with -g for file:line in
+   the CY_MEM_STATS=2 listing. */
+/* Set by the JIT driver: write "file:line (function)" for code address PC
+   into BUF.  NULL in AOT builds (the report prints the raw address). */
+C2M_EXC_API void (*cy__mem_where_hook) (void *pc, char *buf, size_t n) = NULL;
+C2M_EXC_API void cy__mem_report (void) {
+  long s = 0, d = 0, o = 0;
+  if (cy__mem_abnormal) {
+    if (!cy__mem_check)
+      fprintf (stderr, "mem: not checked (the program ended with an unhandled exception)\n");
+    return;
+  }
+#ifdef C2M_CSTRING_H
+  c2m_str_cleanup ();
+  while (c2m__gowned_n > 0) c2m__str_unref ((void *) c2m__gowned[--c2m__gowned_n]);
+  s = (long) c2m__str_live;
+  o = (long) c2m__obj_live;
+#endif
+#ifdef DICT_H
+  d = (long) dict__live_nodes;
+#endif
+  if (cy__mem_check && s == 0 && d == 0 && o == 0) return;
+  fflush (stdout);
+  fprintf (stderr, "mem: %ld strings, %ld dict nodes, %ld objects alive at exit\n", s, d, o);
+#ifdef C2M_CSTRING_H
+  if (c2m__mem_trace) { /* CY_MEM_STATS=2: the Strings still alive */
+    size_t k, shown = 0;
+    for (k = 0; k < c2m__mt_cap && shown < 40; k++) {
+      void *p = c2m__mt_tab[k].p, *where = c2m__mt_tab[k].where;
+      if (p == NULL || p == C2M__MT_GONE) continue;
+      shown++;
+      if (where != NULL) { /* a `new` object */
+        char buf[256];
+        buf[0] = '\0';
+        if (cy__mem_where_hook != NULL) cy__mem_where_hook (where, buf, sizeof (buf));
+        if (buf[0] != '\0') fprintf (stderr, "  live object from %s\n", buf);
+        else fprintf (stderr, "  live object from %p\n", where);
+        continue;
+      }
+      if (((c2m__str_hdr_t *) p - 1)->magic == C2M__DICT_MAGIC) continue;
+      if (((c2m__str_hdr_t *) p - 1)->magic == C2M__ENV_MAGIC
+          || ((c2m__str_hdr_t *) p - 1)->magic == C2M__EVT_MAGIC) {
+        fprintf (stderr, "  live %s (count %u)\n",
+                 ((c2m__str_hdr_t *) p - 1)->magic == C2M__ENV_MAGIC ? "closure environment"
+                                                                    : "Event handler block",
+                 (unsigned) ((c2m__str_hdr_t *) p - 1)->rc);
+        continue;
+      }
+      fprintf (stderr, "  live String (count %u): \"%.60s\"\n",
+               (unsigned) ((c2m__str_hdr_t *) p - 1)->rc, (const char *) p);
+    }
+  }
+#endif
+  if (cy__mem_check) {
+    fprintf (stderr, "  hint: CY_MEM_STATS=2 lists them (build with -g for lines); a program "
+                     "that leaks on purpose says so with a `MEM-ALIVE: reason` comment\n");
+    fflush (stderr);
+    _exit (70);
+  }
+}
+__attribute__ ((constructor)) static void cy__mem_arm (void) {
+  const char *v = getenv ("CY_MEM_STATS");
+  if (v == NULL || *v == '\0' || strcmp (v, "0") == 0) return;
+#ifdef C2M_CSTRING_H
+  c2m__mem_on = 1;
+  if (strcmp (v, "2") == 0) c2m__mem_trace = 1;
+  if (strcmp (v, "check") == 0) cy__mem_check = 1;
+#endif
+  atexit (cy__mem_report);
 }
 
 /* Manual use-after-free guard (not auto-emitted; see note above). */
@@ -621,6 +732,11 @@ C2M_EXC_API void cy_obj_note_free (void *ptr, long line) {
      double free). */
   cy__obj_tab[i].addr = a;
   cy__obj_tab[i].state = CY_OBJ_DEAD;
+#ifdef C2M_CSTRING_H
+  /* CY_MEM_STATS: deleted as far as the program is concerned (quarantined). */
+  if (c2m__mem_trace) c2m__mt_put (ptr, NULL, 0);
+  if (c2m__mem_on) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
+#endif
 
   /* Quarantine ring: evict + really free the oldest when full. */
   if (cy__obj_quar_count == CY_OBJ_QUARANTINE) {

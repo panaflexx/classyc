@@ -97,9 +97,8 @@ int main() {
     check(score_para(p) == 11 && score_para(q) == 11, "Weight through Para* (never overridden there)");
     check(h.Score() == 40 && h.Weight() == 4, "Weight through Heading*");
 
-    auto doc = new List<NodeP>();
-    doc.Owns();
-    doc.Add(h); doc.Add(p); doc.Add(q); doc.Add(c);
+    auto doc = new List<owned NodeP>();
+    doc.Add(move h); doc.Add(move p); doc.Add(move q); doc.Add(move c);
     String html = "";
     int total = 0;
     for (NodeP n in doc) { html = html + n.Render(); total += n.Score(); }

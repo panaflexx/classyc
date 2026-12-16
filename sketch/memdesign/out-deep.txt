@@ -1,0 +1,73 @@
+dict-deep.cy:6:3: warning -- leak: `buf` allocated by `malloc()` is still owned at this return but never `free()`d, returned, or stored elsewhere
+  hint: add `defer free(buf);` right after this declaration, or mark the binding `unowned` to silence this check
+
+[1;31m=== ClassyC Stack Trace ===[0m
+Signal: Segmentation fault (SIGSEGV) at 0x0000fffff5989f90
+
+  at <native 0x0000eb9ada6f7e40>
+  at <native 0x0000abe1256e1630>
+  at <native 0x0000abe1256e1d28>
+  at <native 0x0000abe1256e1a48>
+  at <native 0x0000abe1256e4a8c>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  at <native 0x0000abe1256e4b48>
+  at <native 0x0000abe1256e48c0>
+  ... (more frames not shown)
+[1;31m=== End Stack Trace ===[0m
+

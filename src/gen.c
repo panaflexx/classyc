@@ -99,6 +99,7 @@ struct gen_ctx {
   /* heap allocation for `new ClassName(...)` */
   MIR_item_t malloc_proto, malloc_item;
   MIR_item_t free_proto, free_item; /* heap release for `delete obj` */
+  MIR_item_t new_unwind_free_item;  /* cy_new_unwind_free: a throwing ctor's object */
   int new_proto_count; /* makes per-new constructor-call protos unique */
   /* `defer <stmt>` support: LIFO stack of pending statements for the current
      function, plus the stack depths to unwind to at `break`/`continue`. */
@@ -109,6 +110,12 @@ struct gen_ctx {
   node_t cleanup_block_items;
   /* dict runtime helpers */
   MIR_item_t dict_init_funcs[64]; /* generated __dict_init_* funcs */
+  /* Global class values with owned fields or a destructor, declared before
+     main: main registers __cy_global_dtors with atexit, which destroys them
+     (in reverse order), as C++ does for static objects. */
+  decl_t global_value_decls[256];
+  int global_value_count;
+  MIR_item_t global_dtors_fwd;
   int dict_init_func_count;
   /* File-scope class values whose default constructor runs at the start of
      main.  Filled while their storage is generated; the calls are emitted
@@ -137,6 +144,7 @@ struct gen_ctx {
   MIR_item_t dict_serialize_json_heap_proto, dict_serialize_json_heap_item;
   MIR_item_t dict_deserialize_json_proto, dict_deserialize_json_item;
   MIR_item_t dict_destroy_proto, dict_destroy_item;              /* delete d  */
+  MIR_item_t dict_object_remove_proto, dict_object_remove_item;  /* delete d.k */
   MIR_item_t dict_create_heap_arena_proto, dict_create_heap_arena_item; /* new dict() */
   /* String (UTF-8) runtime helpers */
   MIR_item_t str_length_proto, str_length_item;
@@ -166,6 +174,12 @@ struct gen_ctx {
   MIR_item_t str_coll_adopt_proto, str_coll_adopt_item;
   MIR_item_t str_coll_drop_proto, str_coll_drop_item;
   MIR_item_t str_coll_take_proto, str_coll_take_item;
+  MIR_item_t rc_delete_proto, rc_delete_item; /* c2m_rc_delete (mark, d) */
+  int rc_protocol_p; /* this function counts element references itself (__adopt ...) */
+  /* The zeroed temporary a strict (T)d bind fills: destroyed before a
+     missing-field throw, so the fields bound so far aren't leaked. */
+  op_t bind_root_addr;
+  struct type *bind_root_type;
   MIR_item_t str_coll_share_proto, str_coll_share_item;
   MIR_item_t str_from_proto, str_from_item; /* c2m_str_from — tracked copy */
   MIR_item_t str_dup_proto, str_dup_item;   /* c2m_str_dup  — untracked copy */
@@ -362,6 +376,8 @@ struct gen_ctx {
 #define dict_deserialize_json_item gen_ctx->dict_deserialize_json_item
 #define dict_destroy_proto gen_ctx->dict_destroy_proto
 #define dict_destroy_item  gen_ctx->dict_destroy_item
+#define dict_object_remove_proto gen_ctx->dict_object_remove_proto
+#define dict_object_remove_item gen_ctx->dict_object_remove_item
 #define dict_create_heap_arena_proto gen_ctx->dict_create_heap_arena_proto
 #define dict_create_heap_arena_item  gen_ctx->dict_create_heap_arena_item
 #define str_length_proto gen_ctx->str_length_proto
@@ -411,6 +427,9 @@ struct gen_ctx {
 #define str_coll_take_proto gen_ctx->str_coll_take_proto
 #define str_coll_take_item gen_ctx->str_coll_take_item
 #define str_coll_share_proto gen_ctx->str_coll_share_proto
+#define rc_delete_proto gen_ctx->rc_delete_proto
+#define rc_delete_item gen_ctx->rc_delete_item
+#define rc_protocol_p gen_ctx->rc_protocol_p
 #define str_coll_share_item gen_ctx->str_coll_share_item
 #define str_from_proto gen_ctx->str_from_proto
 #define str_from_item gen_ctx->str_from_item
@@ -906,6 +925,7 @@ static MIR_alias_t get_type_alias (c2m_ctx_t c2m_ctx, struct type *type) {
   return alias;
 }
 
+int ow_move_keeps_alias_p (node_t mov); /* ownership.c */
 static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_t false_label,
                  int val_p, op_t *desirable_dest, int *expect_res);
 
@@ -2786,20 +2806,23 @@ static void gen_run_defers (c2m_ctx_t c2m_ctx, size_t from) {
 
 /* Does the subtree N contain a goto (which can leave a scope without
    running its exits)? */
-static int gen_subtree_has_goto_p (node_t n) {
-  if (n == NULL) return FALSE;
+static node_t gen_subtree_first_goto (node_t n) {
+  if (n == NULL) return NULL;
   switch (n->code) {
-  case N_GOTO: case N_INDIRECT_GOTO: return TRUE;
+  case N_GOTO: case N_INDIRECT_GOTO: return n;
   case N_IGNORE: case N_I: case N_L: case N_LL: case N_U: case N_UL: case N_ULL:
   case N_F: case N_D: case N_LD: case N_CH: case N_CH16: case N_CH32:
   case N_STR: case N_STR16: case N_STR32: case N_STRING: case N_ID: case N_LAMBDA:
-    return FALSE;
+    return NULL;
   default:
-    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
-      if (gen_subtree_has_goto_p (c)) return TRUE;
-    return FALSE;
+    for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+      node_t g = gen_subtree_first_goto (c);
+      if (g != NULL) return g;
+    }
+    return NULL;
   }
 }
+static int gen_subtree_has_goto_p (node_t n) { return gen_subtree_first_goto (n) != NULL; }
 
 /* Register the scope-exit cleanup D (a `defer` body, or a stack value's
    destructor call) and, with exceptions, give it a landing pad, so a throw
@@ -2838,8 +2861,22 @@ static void gen_register_cleanup (c2m_ctx_t c2m_ctx, node_t d, int pad_p) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   check_ctx_t check_ctx = c2m_ctx->check_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
+  node_t first_goto = NULL;
   if (pad_p && c2m_options->exceptions_p && curr_func_def != NULL
-      && !gen_subtree_has_goto_p (FUNC_DEF_BLOCK (curr_func_def))) {
+      && (first_goto = gen_subtree_first_goto (FUNC_DEF_BLOCK (curr_func_def))) != NULL) {
+    /* A goto can leave a scope without running its exits, so this function
+       gets no throw landing pads: a throw skips this cleanup.  Say so once,
+       and only where there is a cleanup to skip. */
+    decl_t fd = curr_func_def->attr;
+    if (fd != NULL && fd != (decl_t) (intptr_t) -1 && fd != (decl_t) PRECHECK_DA_IGNORE
+        && !fd->goto_unwind_warned_p) {
+      fd->goto_unwind_warned_p = TRUE;
+      warning (c2m_ctx, POS (first_goto),
+               "goto in this function disables destructor and defer cleanup "
+               "when a throw unwinds it");
+    }
+  }
+  if (pad_p && c2m_options->exceptions_p && curr_func_def != NULL && first_goto == NULL) {
     MIR_label_t pad = MIR_new_label (ctx), cont = MIR_new_label (ctx);
     MIR_op_t zero = MIR_new_int_op (ctx, 0), mark_args[3];
     op_t buf, sj, dm;
@@ -2897,6 +2934,13 @@ static MIR_item_t rt_import_item (c2m_ctx_t c2m_ctx, const char *name) {
 
   move_item_to_module_start (curr_func->module, item);
   return item;
+}
+
+static MIR_item_t gen_new_unwind_free_item (c2m_ctx_t c2m_ctx) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  if (gen_ctx->new_unwind_free_item == NULL)
+    gen_ctx->new_unwind_free_item = rt_import_item (c2m_ctx, "cy_new_unwind_free");
+  return gen_ctx->new_unwind_free_item;
 }
 
 static void rt_import (c2m_ctx_t c2m_ctx, const char *name, const char *proto_base,
@@ -2989,6 +3033,9 @@ static void dict_ensure_imports (c2m_ctx_t c2m_ctx) {
              &dict_serialize_json_heap_item, 1, "val pretty");
   /* dict_destroy: used by `delete d` for dict */
   rt_import (c2m_ctx, "dict_destroy", NULL, &dict_destroy_proto, &dict_destroy_item, 0, "val");
+  /* dict_object_remove: `delete d.k` / `delete d["k"]` removes the key */
+  rt_import (c2m_ctx, "dict_object_remove", NULL, &dict_object_remove_proto,
+             &dict_object_remove_item, 1, "obj key");
   /* dict_create_heap_arena: used by `new dict(size)` */
   rt_import (c2m_ctx, "dict_create_heap_arena", NULL, &dict_create_heap_arena_proto,
              &dict_create_heap_arena_item, 1, "bytes");
@@ -3864,6 +3911,7 @@ static MIR_op_t gen_dict_bind_emit_string_literal (c2m_ctx_t c2m_ctx, const char
 /* Emit a `throw(KeyException, msg)` call with msg = "missing field 'F' in T".
    KeyException's enum value (8) is fixed by the exception prelude in
    add_standard_includes — see the `KeyException = 8` line. */
+static void gen_value_destroy (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type *t);
 static void gen_dict_bind_throw_key_exception (c2m_ctx_t c2m_ctx,
                                                const char *class_name,
                                                const char *field_name) {
@@ -4181,6 +4229,11 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
       /* leave the slot at its zero-init default and move on */
       emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, after_field));
     } else {
+      if (gen_ctx->bind_root_type != NULL) {
+        size_t rsz = type_size (c2m_ctx, gen_ctx->bind_root_type);
+        gen_value_destroy (c2m_ctx, gen_ctx->bind_root_addr.mir_op, gen_ctx->bind_root_type);
+        gen_memset (c2m_ctx, 0, gen_ctx->bind_root_addr.mir_op.u.reg, rsz);
+      }
       gen_dict_bind_throw_key_exception (c2m_ctx, cls_name, mname);
       /* unreachable: throw does not return.  Fall through is fine. */
       emit1 (c2m_ctx, MIR_JMP, MIR_new_label_op (ctx, after_field));
@@ -4254,6 +4307,22 @@ static void gen_dict_bind_into (c2m_ctx_t c2m_ctx, struct type *cls_type,
       emit2 (c2m_ctx, tp_mov (mir_t),
              MIR_new_alias_mem_op (ctx, mir_t, 0, field_addr.mir_op.u.reg, 0, 1, alias, 0),
              coll.mir_op);
+    } else if (mtype->mode == TM_DICT) {
+      /* A dict field: a reference to the subtree (the source dict may be
+         dropped right after the bind).  A class field owns it (released by
+         the destructor); a struct's is held by the current scope. */
+      MIR_op_t arg = force_reg (c2m_ctx, val_dv, MIR_T_I64).mir_op;
+      op_t held;
+      MIR_type_t mir_t = get_mir_type (c2m_ctx, mtype);
+      string_ensure_imports (c2m_ctx);
+      held = cls_type->mode == TM_CLASS
+               ? gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &arg)
+               : gen_rt_call (c2m_ctx, str_coll_share_proto, str_coll_share_item, 1, &arg);
+      held = force_reg (c2m_ctx, held, MIR_T_I64);
+      emit2 (c2m_ctx, tp_mov (mir_t),
+             MIR_new_alias_mem_op (ctx, mir_t, 0, field_addr.mir_op.u.reg, 0, 1,
+                                   get_type_alias (c2m_ctx, mtype), 0),
+             held.mir_op);
     } else if (floating_type_p (mtype)) {
       /* Floating-point leaf (float/double/long double): convert DICT_NUMBER
          directly and DICT_INT64/DICT_BOOL via I2D, then narrow/widen to the
@@ -4461,6 +4530,25 @@ static node_t find_class_dict_member (node_t class_node, const char *member_name
   return NULL;
 }
 
+/* A global's initial dict (built by a __dict_init_* function): the
+   global takes its reference through c2m_str_global_set, so a later store
+   (or CY_MEM_STATS at exit) releases it; the birth reference is dropped. */
+static op_t gen_global_dict_adopt (c2m_ctx_t c2m_ctx, op_t obj) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_op_t args[2];
+  op_t held;
+  string_ensure_imports (c2m_ctx);
+  obj = force_reg (c2m_ctx, obj, MIR_T_I64);
+  args[0] = MIR_new_int_op (ctx, 0);
+  args[1] = obj.mir_op;
+  held = force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_global_set_proto, str_global_set_item, 2, args),
+                    MIR_T_I64);
+  args[0] = obj.mir_op;
+  gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, args);
+  return held;
+}
+
 /* Materialise a class's declarative dict member (ClassName.member) as a
    process-wide singleton.  A BSS slot holds the DictValue* and a generated
    __dict_init_* function (run from main) builds the object from the member's
@@ -4497,6 +4585,7 @@ static MIR_item_t ensure_class_static_dict (c2m_ctx_t c2m_ctx, node_t class_node
       dict_init_funcs[dict_init_func_count++] = curr_func; /* main will call it */
     op_t obj = gen_dict_create_object (c2m_ctx);
     gen_dict_init_list (c2m_ctx, obj.mir_op, init);
+    obj = gen_global_dict_adopt (c2m_ctx, obj);
     {
       op_t addr_temp = get_new_temp (c2m_ctx, MIR_T_I64);
       emit2 (c2m_ctx, MIR_MOV, addr_temp.mir_op, MIR_new_ref_op (ctx, bss));
@@ -4681,11 +4770,17 @@ static op_t gen_dict_unwrap_for (c2m_ctx_t c2m_ctx, op_t op, struct type *target
   return gen_dict_unwrap (c2m_ctx, op);
 }
 
+/* The types held by reference count: String, and dict (whose nodes carry a
+   String header, include/dict.h). */
+static int rc_handle_type_p (struct type *t) {
+  return t != NULL && (builtin_string_type_p (t) || t->mode == TM_DICT);
+}
+
 /* A String read out of a collection by an open-coded accessor (Get, First,
    Last, KeyAt, ValAt) gets its own reference, as the header's __share does. */
 static op_t gen_coll_share_if_string (c2m_ctx_t c2m_ctx, op_t el, struct type *el_type) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
-  if (el_type != NULL && builtin_string_type_p (el_type)) {
+  if (el_type != NULL && rc_handle_type_p (el_type)) {
     MIR_op_t arg = el.mir_op;
     string_ensure_imports (c2m_ctx);
     return force_reg (c2m_ctx,
@@ -4754,6 +4849,7 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   rt_import (c2m_ctx, "c2m_str_coll_drop", NULL, &str_coll_drop_proto, &str_coll_drop_item, 0, "s");
   rt_import (c2m_ctx, "c2m_str_coll_take", NULL, &str_coll_take_proto, &str_coll_take_item, 0, "s");
   rt_import (c2m_ctx, "c2m_str_coll_share", NULL, &str_coll_share_proto, &str_coll_share_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_rc_delete", NULL, &rc_delete_proto, &rc_delete_item, 0, "mark d");
   rt_import (c2m_ctx, "c2m_str_from", NULL, &str_from_proto, &str_from_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_dup", NULL, &str_dup_proto, &str_dup_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_checkpoint", NULL, &str_checkpoint_proto, &str_checkpoint_item, 1,
@@ -4939,7 +5035,7 @@ static int class_string_member_store_p (node_t assign) {
   lhs = NL_HEAD (assign->u.ops);
   if (lhs == NULL) return 0;
   fe = (struct expr *) lhs->attr;
-  if (fe == NULL || !builtin_string_type_p (fe->type)) return 0;
+  if (fe == NULL || !rc_handle_type_p (fe->type)) return 0;
   /* Unwrap subscripts on fixed-size String array members (`obj.Tags[i] = s`,
      `this->Grid[r][c] = s`), stopping only for actual array members (not a
      `String *` pointer field such as List.data). */
@@ -4992,7 +5088,7 @@ static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign) {
   if (assign == NULL || assign->code != N_ASSIGN) return 0;
   lhs = NL_HEAD (assign->u.ops);
   if (lhs == NULL || lhs->code != N_ID || (le = lhs->attr) == NULL
-      || !builtin_string_type_p (le->type))
+      || !rc_handle_type_p (le->type))
     return 0;
   if (le->u.lvalue_node == NULL || (d = le->u.lvalue_node->attr) == NULL) return 0;
   return d->scope == top_scope || d->decl_spec.static_p;
@@ -5050,7 +5146,7 @@ static int class_has_owned_fields_p (c2m_ctx_t c2m_ctx, struct type *t, int dept
     if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
     et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
     if (et == NULL) continue;
-    if (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et))
+    if (rc_handle_type_p (et) || func_class_type_p (et) || event_class_type_p (et))
       return TRUE;
     if (et->mode == TM_CLASS && class_has_owned_fields_p (c2m_ctx, et, depth + 1)) return TRUE;
   }
@@ -5096,10 +5192,10 @@ static void gen_class_string_members_drop_1 (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr
       if (m->code != N_MEMBER) continue;
       md = (decl_t) m->attr;
       if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
-      if (builtin_string_type_p (mt) || mt->mode == TM_CLASS) { any = 1; break; }
+      if (rc_handle_type_p (mt) || mt->mode == TM_CLASS) { any = 1; break; }
       if (mt->mode == TM_ARR) {
         struct type *et = fixed_array_leaf (mt, NULL);
-        if (et != NULL && (builtin_string_type_p (et) || et->mode == TM_CLASS)) { any = 1; break; }
+        if (et != NULL && (rc_handle_type_p (et) || et->mode == TM_CLASS)) { any = 1; break; }
       }
     }
     if (!any) return;
@@ -5112,7 +5208,7 @@ static void gen_class_string_members_drop_1 (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr
     if (m->code != N_MEMBER) continue;
     md = (decl_t) m->attr;
     if (md == NULL || (mt = md->decl_spec.type) == NULL) continue;
-    if (builtin_string_type_p (mt)) {
+    if (rc_handle_type_p (mt)) {
       op_t fld = get_new_temp (c2m_ctx, MIR_T_I64);
       MIR_op_t darg;
       emit2 (c2m_ctx, MIR_MOV, fld.mir_op,
@@ -5166,7 +5262,7 @@ static void gen_class_string_members_drop_1 (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr
       long long count = 0;
       struct type *et = fixed_array_leaf (mt, &count);
       if (et != NULL && count > 0
-          && (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et)
+          && (rc_handle_type_p (et) || func_class_type_p (et) || event_class_type_p (et)
               || (et->mode == TM_CLASS
                   && (run_dtors_p ? class_value_destroy_p (c2m_ctx, et, 0)
                                   : class_has_owned_fields_p (c2m_ctx, et, 0))))) {
@@ -5179,7 +5275,7 @@ static void gen_class_string_members_drop_1 (c2m_ctx_t c2m_ctx, MIR_op_t obj_ptr
                MIR_new_int_op (ctx, (long) ((mir_size_t) count * esz)));
         emit_label_insn_opt (c2m_ctx, lp);
         emit3 (c2m_ctx, MIR_UBGE, MIR_new_label_op (ctx, dn), cur.mir_op, end.mir_op);
-        if (builtin_string_type_p (et)) {
+        if (rc_handle_type_p (et)) {
           op_t fld = get_new_temp (c2m_ctx, MIR_T_I64);
           MIR_op_t darg;
           emit2 (c2m_ctx, MIR_MOV, fld.mir_op,
@@ -5425,7 +5521,7 @@ static void gen_value_copy_fields (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type
   base = force_reg (c2m_ctx, new_op (NULL, addr), MIR_T_I64);
   FOR_CLASS_FIELDS (t, m, md, mt) {
     MIR_op_t fld = MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) md->offset, base.mir_op.u.reg, 0, 1);
-    if (builtin_string_type_p (mt)) {
+    if (rc_handle_type_p (mt)) {
       op_t v = get_new_temp (c2m_ctx, MIR_T_I64), owned;
       MIR_op_t arg;
       string_ensure_imports (c2m_ctx);
@@ -5448,7 +5544,7 @@ static void gen_value_copy_fields (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type
       long long count = 0;
       struct type *et = fixed_array_leaf (mt, &count);
       if (et != NULL && count > 0
-          && (builtin_string_type_p (et) || func_class_type_p (et)
+          && (rc_handle_type_p (et) || func_class_type_p (et)
               || class_value_owns_p (c2m_ctx, et, 0))) {
         mir_size_t esz = type_size (c2m_ctx, et);
         op_t cur = get_new_temp (c2m_ctx, MIR_T_I64);
@@ -5459,7 +5555,7 @@ static void gen_value_copy_fields (c2m_ctx_t c2m_ctx, MIR_op_t addr, struct type
                MIR_new_int_op (ctx, (long) ((mir_size_t) count * esz)));
         emit_label_insn_opt (c2m_ctx, lp);
         emit3 (c2m_ctx, MIR_UBGE, MIR_new_label_op (ctx, dn), cur.mir_op, end.mir_op);
-        if (builtin_string_type_p (et)) {
+        if (rc_handle_type_p (et)) {
           MIR_op_t efld = MIR_new_mem_op (ctx, MIR_T_I64, 0, cur.mir_op.u.reg, 0, 1);
           op_t v = get_new_temp (c2m_ctx, MIR_T_I64), owned;
           MIR_op_t arg;
@@ -5618,6 +5714,228 @@ static void gen_str_release_keeping (c2m_ctx_t c2m_ctx, MIR_op_t mark, MIR_op_t 
   gen_rt_call_void (c2m_ctx, str_release_keeping_proto, str_release_keeping_item, 2, ops);
 }
 
+/* ── Reference-counted dict handles ──────────────────────────────────────
+   A dict node has a String header (include/dict.h), so a dict value is held
+   exactly like a String: the scope registry, an object field, a global and a
+   collection slot each hold one reference, through the same runtime calls.
+   rc_handle_type_p: the types that are held this way. */
+
+/* The current scope takes the reference a fresh dict was born with (a
+   literal, json(text), new dict(N)).  Returns V. */
+static op_t gen_rc_track (c2m_ctx_t c2m_ctx, op_t v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_op_t arg;
+  v = force_reg (c2m_ctx, v, MIR_T_I64);
+  arg = v.mir_op;
+  string_ensure_imports (c2m_ctx);
+  gen_rt_call_void (c2m_ctx, str_coll_take_proto, str_coll_take_item, 1, &arg);
+  return v;
+}
+
+/* One more reference to V, held by the current scope: a dict stored into a
+   local that something else also holds (a view `cfg.tags`, an alias, a
+   parameter).  Returns V. */
+static op_t gen_rc_share (c2m_ctx_t c2m_ctx, op_t v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_op_t arg;
+  v = force_reg (c2m_ctx, v, MIR_T_I64);
+  arg = v.mir_op;
+  string_ensure_imports (c2m_ctx);
+  return force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_coll_share_proto, str_coll_share_item, 1,
+                                          &arg),
+                    MIR_T_I64);
+}
+
+/* The dict runtime's C API (include/dict.h) as .cy code sees it, with the
+   counts of the reference-counted model:
+     - a constructor (dict_create_*, dict_value_copy, dict_deserialize_json)
+       returns a new tree the calling scope holds, like a literal;
+     - dict_object_set / dict_array_append keep their own reference to the
+       value (the C functions consume one; .cy calls are bound to the _keep
+       variants);
+     - dict_destroy / dict_value_free release nothing: the scope does.
+   rc_api_import_name maps the name an extern prototype imports. */
+static int rc_api_ctor_name_p (const char *n) {
+  return n != NULL
+         && (strncmp (n, "dict_create_", 12) == 0 || strcmp (n, "dict_value_copy") == 0
+             || strcmp (n, "dict_deserialize_json") == 0
+             || strcmp (n, "dict_deserialize_json_len") == 0);
+}
+static int rc_api_ctor_call_p (node_t call) {
+  node_t f = NL_HEAD (call->u.ops);
+  struct expr *ce = call->attr;
+  return f != NULL && f->code == N_ID && ce != NULL && ce->type != NULL
+         && ce->type->mode == TM_DICT && !ce->builtin_call_p && rc_api_ctor_name_p (f->u.s.s);
+}
+static const char *rc_api_import_name (const char *n) {
+  if (strcmp (n, "dict_object_set") == 0) return "dict_object_set_keep";
+  if (strcmp (n, "dict_array_append") == 0) return "dict_array_append_keep";
+  if (strcmp (n, "dict_destroy") == 0 || strcmp (n, "dict_value_free") == 0)
+    return "dict_release_noop";
+  return n;
+}
+
+/* A dict expression whose value already has a reference in the current
+   scope: a literal, json(text) or new dict(N) (each tracked at birth). */
+static int dict_fresh_expr_p (node_t e) {
+  while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
+  if (e == NULL) return FALSE;
+  if (e->code == N_LIST || e->code == N_NEW) return TRUE;
+  if (e->code == N_CALL) {
+    node_t f = NL_HEAD (e->u.ops);
+    struct expr *ce = e->attr;
+    return (f != NULL && f->code == N_ID && strcmp (f->u.s.s, "json") == 0 && ce != NULL
+            && ce->type != NULL && ce->type->mode == TM_DICT)
+           || rc_api_ctor_call_p (e);
+  }
+  return FALSE;
+}
+
+/* c2m_rc_delete (function mark, v): drop V now if this function's scope
+   holds its only reference (`delete d;`, or the old value of a reassigned
+   dict local).  Needs the function scope (str_scope_active). */
+static void gen_rc_delete (c2m_ctx_t c2m_ctx, op_t v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_op_t ops[2];
+  if (!str_scope_active) return;
+  string_ensure_imports (c2m_ctx);
+  ops[0] = str_scope_mark.mir_op;
+  ops[1] = force_reg (c2m_ctx, v, MIR_T_I64).mir_op;
+  gen_rt_call_void (c2m_ctx, rc_delete_proto, rc_delete_item, 2, ops);
+}
+
+static int class_string_member_store_p (node_t assign);
+static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign);
+
+/* ASSIGN stores dict V into lvalue VAR (not a dict slot: those copy).
+   Returns the value to store.
+     - a class field: the object takes a reference and drops the old one;
+     - a global (or static): c2m_str_global_set;
+     - a local variable: unless V is fresh (already held by this scope), the
+       scope takes a reference; the old value is dropped now when nothing
+       else holds it (c2m_rc_delete);
+     - anything else (`*p = d`, a struct field): stored as is. */
+static int node_is_leaf_p (node_code_t code);
+
+/* LV reaches its storage through a pointer: a `->` field, `*p`, or an index
+   into a pointer (not into an array variable). */
+static int lvalue_through_pointer_p (node_t lv) {
+  while (lv != NULL) {
+    struct expr *e;
+    switch (lv->code) {
+    case N_DEREF: {
+      /* *(T *) &local is the local itself */
+      node_t op = NL_HEAD (lv->u.ops);
+      while (op != NULL && op->code == N_CAST) op = NL_EL (op->u.ops, 1);
+      if (op == NULL || op->code != N_ADDR) return TRUE;
+      lv = NL_HEAD (op->u.ops);
+      break;
+    }
+    case N_DEREF_FIELD: return TRUE;
+    case N_FIELD: lv = NL_HEAD (lv->u.ops); break;
+    case N_IND:
+      e = NL_HEAD (lv->u.ops)->attr;
+      if (e == NULL || e->type == NULL || e->type->mode == TM_PTR) return TRUE;
+      lv = NL_HEAD (lv->u.ops);
+      break;
+    case N_ID: {
+      e = lv->attr; /* `this` is a pointer: this.x is this->x */
+      return e != NULL && e->type != NULL && e->type->mode == TM_PTR;
+    }
+    default: return TRUE;
+    }
+  }
+  return TRUE;
+}
+
+/* A String or dict stored through a raw pointer (`this.data[i] = s`,
+   `*out = s`, `node->name = s` for a C struct): nothing would count that
+   reference, so the value would either dangle when its scope ends or leak.
+   An error, unless the function counts references itself (__adopt ...). */
+static void raw_rc_store_error (c2m_ctx_t c2m_ctx, node_t assign) {
+  node_t lhs = NL_HEAD (assign->u.ops);
+  struct expr *le = lhs != NULL ? lhs->attr : NULL;
+  node_t rhs = NL_EL (assign->u.ops, 1);
+  while (rhs != NULL && rhs->code == N_CAST) rhs = NL_EL (rhs->u.ops, 1);
+  /* `*(data + j) = move tmp`: the reference moves with the value (an
+     in-place permutation such as Sort); no count changes. */
+  if (rhs != NULL && rhs->code == N_MOVE) return;
+  const char *what = le != NULL && le->type != NULL && le->type->mode == TM_DICT ? "dict" : "String";
+  error (c2m_ctx, POS (assign),
+         "a %s stored through a raw pointer is never released: nothing counts this reference\n"
+         "  hint: keep it in a List / Map / Set, a class field or a local, or return it; "
+         "a hand-written container counts its elements with __adopt / __destroy (see list.h)",
+         what);
+}
+
+/* Does N call one of the reference-counting intrinsics the library
+   containers use (__adopt, __destroy, __share, __take)? */
+static int subtree_rc_protocol_p (node_t n) {
+  if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
+  if (n->code == N_CALL) {
+    node_t f = NL_HEAD (n->u.ops);
+    if (f != NULL && f->code == N_ID
+        && (strcmp (f->u.s.s, "__adopt") == 0 || strcmp (f->u.s.s, "__destroy") == 0
+            || strcmp (f->u.s.s, "__share") == 0 || strcmp (f->u.s.s, "__take") == 0))
+      return TRUE;
+  }
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+    if (c->code == N_FUNC_DEF) continue;
+    if (subtree_rc_protocol_p (c)) return TRUE;
+  }
+  return FALSE;
+}
+
+static op_t gen_rc_store (c2m_ctx_t c2m_ctx, node_t assign, op_t var, op_t v, int fresh_p) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  node_t lhs = NL_HEAD (assign->u.ops);
+  struct expr *le = lhs != NULL ? lhs->attr : NULL;
+  decl_t d = NULL;
+  op_t oldv;
+  v = force_reg (c2m_ctx, v, MIR_T_I64);
+  if (class_string_member_store_p (assign) || global_string_store_p (c2m_ctx, assign)) {
+    MIR_op_t args[2];
+    oldv = get_new_temp (c2m_ctx, MIR_T_I64);
+    emit2 (c2m_ctx, MIR_MOV, oldv.mir_op, var.mir_op);
+    string_ensure_imports (c2m_ctx);
+    if (class_string_member_store_p (assign)) {
+      args[0] = v.mir_op;
+      v = force_reg (c2m_ctx, gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, args),
+                     MIR_T_I64);
+      args[0] = oldv.mir_op;
+      gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, args);
+    } else {
+      args[0] = oldv.mir_op;
+      args[1] = v.mir_op;
+      v = force_reg (c2m_ctx,
+                     gen_rt_call (c2m_ctx, str_global_set_proto, str_global_set_item, 2, args),
+                     MIR_T_I64);
+    }
+    return v;
+  }
+  if (lhs != NULL && lhs->code == N_ID && le != NULL && le->u.lvalue_node != NULL
+      && le->u.lvalue_node->code == N_SPEC_DECL)
+    d = le->u.lvalue_node->attr;
+  if (d == NULL) {
+    /* Through a pointer (`this.data[i] = x`, `*p = x`, `node->val = x`):
+       memory the compiler doesn't manage.  It takes its own reference,
+       never released (a leak, not a dangling pointer), unless this function
+       counts references itself (the library containers' __adopt protocol). */
+    if (lvalue_through_pointer_p (lhs)) {
+      if (!rc_protocol_p) raw_rc_store_error (c2m_ctx, assign);
+      return v;
+    }
+    /* A local struct / array element: the scope holds it. */
+    return fresh_p ? v : gen_rc_share (c2m_ctx, v);
+  }
+  if (d->scope == top_scope || d->decl_spec.static_p) return v;
+  if (!fresh_p) v = gen_rc_share (c2m_ctx, v);
+  oldv = get_new_temp (c2m_ctx, MIR_T_I64);
+  emit2 (c2m_ctx, MIR_MOV, oldv.mir_op, var.mir_op);
+  gen_rc_delete (c2m_ctx, oldv);
+  return v;
+}
+
 /* Serialize a dict to a JSON String that participates in the String arena.
 
    The naive implementation (alloca-buffer + dict_serialize_json into it) hands
@@ -5695,6 +6013,22 @@ static int node_is_leaf_p (node_code_t c) {
    belong to their own scope. */
 static int subtree_allocates_string_p (node_t n) {
   if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
+  /* dicts are held by the same scope registry: a dict local, a store, a
+     call or `new` producing a dict, json(text), delete of a dict. */
+  if (n->code == N_SPEC_DECL) {
+    decl_t d = (decl_t) n->attr;
+    if (d != NULL && d->decl_spec.type != NULL && d->decl_spec.type->mode == TM_DICT)
+      return TRUE;
+  }
+  if (n->code == N_ASSIGN || n->code == N_CALL || n->code == N_NEW) {
+    struct expr *de = (struct expr *) n->attr;
+    if (de != NULL && de->type != NULL && de->type->mode == TM_DICT) return TRUE;
+  }
+  if (n->code == N_DELETE) {
+    node_t de = NL_EL (n->u.ops, 1);
+    struct expr *dee = de != NULL ? (struct expr *) de->attr : NULL;
+    if (dee != NULL && dee->type != NULL && dee->type->mode == TM_DICT) return TRUE;
+  }
   /* N_CONCAT is the `String +` operator node -- always heap-allocates. */
   if (n->code == N_CONCAT) return TRUE;
   /* Dict-to-String cast or dict-to-aggregate bind may allocate tracked Strings
@@ -5856,7 +6190,8 @@ static int subtree_assigns_tracked_id_in_p (c2m_ctx_t c2m_ctx, node_t body, node
       struct expr *le = (struct expr *) lhs->attr;
       /* A variable declared in the body itself (`String s; s = f (i);`)
          dies with the iteration: its value can't escape. */
-      if (le != NULL && (builtin_string_type_p (le->type) || func_class_type_p (le->type)) /* OOP 4b */
+      if (le != NULL
+          && (rc_handle_type_p (le->type) || func_class_type_p (le->type)) /* OOP 4b; dict */
           && !(le->u.lvalue_node != NULL && le->u.lvalue_node->code == N_SPEC_DECL
                && subtree_contains_node_p (body, le->u.lvalue_node)))
         return TRUE;
@@ -8874,7 +9209,7 @@ static void gen_object_init_list (c2m_ctx_t c2m_ctx, struct type *class_type,
       MIR_op_t dst_mem = MIR_new_mem_op (ctx, MIR_T_UNDEF, (MIR_disp_t) moff,
                                          base.mir_op.u.reg, 0, 1);
       block_move_type (c2m_ctx, new_op (NULL, dst_mem), src, mtype);
-    } else if (builtin_string_type_p (mtype)) {
+    } else if (rc_handle_type_p (mtype)) {
       /* Own a private copy and release any previous value set by the ctor. */
       op_t v = val_gen (c2m_ctx, fval);
       MIR_op_t own_arg, drop_arg;
@@ -9659,7 +9994,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         }
         gen_dict_object_set (c2m_ctx, op1.mir_op, key_op, obj.mir_op);
       } else {
+        /* d = {...}: the scope holds the new tree; a field or a global
+           takes its own reference too (gen_rc_store). */
+        obj = gen_rc_track (c2m_ctx, obj);
         var = gen (c2m_ctx, lhs, NULL, NULL, FALSE, NULL, NULL);
+        obj = gen_rc_store (c2m_ctx, r, var, obj, TRUE);
         emit2 (c2m_ctx, MIR_MOV, var.mir_op, obj.mir_op);
       }
       res = obj;
@@ -9760,7 +10099,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          buffer.  This keeps the field pointing at a freeable heap buffer (or
          NULL), so the destructor's c2m_str_drop is always safe — strings live
          and die with the object, no GC. */
-      if (class_string_member_store_p (r)) {
+      if (((struct expr *) r->attr)->type->mode == TM_DICT && r->code == N_ASSIGN) {
+        val = gen_rc_store (c2m_ctx, r, var, val, dict_fresh_expr_p (NL_EL (r->u.ops, 1)));
+      } else if (builtin_string_type_p (((struct expr *) r->attr)->type) && r->code == N_ASSIGN
+                 && !rc_protocol_p && !class_string_member_store_p (r)
+                 && lvalue_through_pointer_p (NL_HEAD (r->u.ops))) {
+        /* A String stored through a pointer the compiler doesn't manage. */
+        raw_rc_store_error (c2m_ctx, r);
+      } else if (class_string_member_store_p (r)) {
         string_ensure_imports (c2m_ctx);
         MIR_op_t own_arg = force_reg (c2m_ctx, val, MIR_T_I64).mir_op;
         op_t owned = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
@@ -10551,8 +10897,16 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          but not populated) reads as 0 / NULL rather than uninitialized junk. */
       gen_memset (c2m_ctx, 0, dst_addr.mir_op.u.reg, cls_size);
 
-      gen_dict_bind_into (c2m_ctx, type, src_reg, dst_addr,
-                          cast_e->lenient_p, POS (r));
+      {
+        op_t saved_addr = gen_ctx->bind_root_addr;
+        struct type *saved_type = gen_ctx->bind_root_type;
+        gen_ctx->bind_root_addr = dst_addr;
+        gen_ctx->bind_root_type = type->mode == TM_CLASS ? type : NULL;
+        gen_dict_bind_into (c2m_ctx, type, src_reg, dst_addr,
+                            cast_e->lenient_p, POS (r));
+        gen_ctx->bind_root_addr = saved_addr;
+        gen_ctx->bind_root_type = saved_type;
+      }
 
       /* Result: the class value stored at dst_addr.  An aggregate MEM op with
          MIR_T_UNDEF and a zero displacement is what every other class-by-value
@@ -10680,7 +11034,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       MIR_op_t size_op = size_arg
         ? val_gen (c2m_ctx, size_arg).mir_op
         : MIR_new_int_op (c2m_ctx->ctx, 0); /* 0 = use default in dict_create_heap_arena */
-      res = gen_dict_create_heap_arena_call (c2m_ctx, size_op);
+      res = gen_rc_track (c2m_ctx, gen_dict_create_heap_arena_call (c2m_ctx, size_op));
       break;
     }
     node_t arg_list = NL_NEXT (type_id);
@@ -10702,17 +11056,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         && !(nothrow_node_p (NL_EL (ctor_def->u.ops, 3), 3) && nothrow_node_p (arg_list, 3))) {
       MIR_op_t push_args[2];
       exception_ensure_imports (c2m_ctx);
-      if (free_item == NULL) {
-        MIR_var_t var;
-        MIR_module_t module = curr_func->module;
-        var.name = "ptr";
-        var.type = get_int_mir_type (sizeof (mir_size_t));
-        free_proto = MIR_new_proto_arr (ctx, "__delete_free_p", 0, NULL, 1, &var);
-        free_item = MIR_new_import (ctx, "free");
-        move_item_to_module_start (module, free_proto);
-        move_item_to_module_start (module, free_item);
-      }
-      push_args[0] = MIR_new_ref_op (ctx, free_item);
+      /* cy_new_unwind_free: free + the CY_MEM_STATS count (cy_safe_alloc
+         counted the allocation). */
+      push_args[0] = MIR_new_ref_op (ctx, gen_new_unwind_free_item (c2m_ctx));
       push_args[1] = obj.mir_op;
       gen_rt_call_void (c2m_ctx, cy_defer_push_proto, cy_defer_push_item, 2, push_args);
       ctor_free_pushed_p = TRUE;
@@ -10882,7 +11228,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         && strcmp (func->u.s.s, "__take") == 0) {
       node_t targ = NL_HEAD (args->u.ops);
       struct type *vt = targ != NULL && targ->attr != NULL ? ((struct expr *) targ->attr)->type : NULL;
-      if (vt != NULL && builtin_string_type_p (vt)) {
+      if (vt != NULL && rc_handle_type_p (vt)) {
         MIR_op_t sv = force_reg (c2m_ctx, val_gen (c2m_ctx, targ), MIR_T_I64).mir_op;
         string_ensure_imports (c2m_ctx);
         gen_rt_call_void (c2m_ctx, str_coll_take_proto, str_coll_take_item, 1, &sv);
@@ -10917,7 +11263,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           op_t dst_mem = new_op (NULL, MIR_new_mem_op (ctx, mt, 0, dst_addr.mir_op.u.reg, 0, 1));
           sv = cast (c2m_ctx, sv, mt, FALSE);
           emit_scalar_assign (c2m_ctx, dst_mem, &sv, pt, FALSE);
-          if (builtin_string_type_p (vt)) {
+          if (rc_handle_type_p (vt)) {
             MIR_op_t sarg = force_reg (c2m_ctx, sv, MIR_T_I64).mir_op;
             string_ensure_imports (c2m_ctx);
             gen_rt_call_void (c2m_ctx, str_coll_adopt_proto, str_coll_adopt_item, 1, &sarg);
@@ -10944,7 +11290,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         op_t src_addr = force_reg (c2m_ctx, val_gen (c2m_ctx, a2), MIR_T_I64);
         if (c2m_options->exceptions_p)
           gen_null_check (c2m_ctx, out_addr, (long) POS (r).lno);
-        if (vt != NULL && builtin_string_type_p (vt)) {
+        if (vt != NULL && rc_handle_type_p (vt)) {
           op_t sv = get_new_temp (c2m_ctx, MIR_T_I64);
           MIR_op_t sarg;
           emit2_noopt (c2m_ctx, MIR_MOV, sv.mir_op,
@@ -11005,7 +11351,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         }
         break;
       }
-      if (builtin_string_type_p (ct) && func->u.s.s[2] != 'c') {
+      if (rc_handle_type_p (ct) && func->u.s.s[2] != 'c') {
         /* a String element: the collection takes (adopt) or gives up (destroy)
            its reference */
         MIR_op_t sv;
@@ -11381,6 +11727,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         call_args[4] = MIR_new_int_op (ctx, 0); /* err_buf: none */
         call_args[5] = MIR_new_int_op (ctx, 0); /* err_len */
         emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 6, call_args));
+        res = gen_rc_track (c2m_ctx, res); /* a new tree: the scope holds it */
       }
       break;
     }
@@ -12145,11 +12492,27 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                 != NULL)
               break;
         }
-        if (decl->u.item == NULL) decl->u.item = MIR_new_import (ctx, name);
+        if (decl->u.item == NULL)
+          decl->u.item = MIR_new_import (ctx, decl->decl_spec.type->mode == TM_FUNC
+                                                ? rc_api_import_name (name)
+                                                : name);
         if (decl->scope != top_scope) move_item_forward (c2m_ctx, decl->u.item);
       }
       if (declarator->code == N_DECL && decl->decl_spec.type->mode != TM_FUNC
           && !decl->decl_spec.typedef_p && !decl->decl_spec.extern_p && !decl->asm_p) {
+        if ((decl->scope == top_scope || decl->decl_spec.static_p)
+            && !decl->decl_spec.thread_local_p && decl->decl_spec.type->mode == TM_CLASS
+            && (class_has_owned_fields_p (c2m_ctx, decl->decl_spec.type, 0)
+                || class_has_any_dtor_p (c2m_ctx, decl->decl_spec.type, 0)
+                || func_class_type_p (decl->decl_spec.type)
+                || event_class_type_p (decl->decl_spec.type))
+            && gen_ctx->global_value_count < 256) {
+          int gi;
+          for (gi = 0; gi < gen_ctx->global_value_count; gi++)
+            if (gen_ctx->global_value_decls[gi] == decl) break;
+          if (gi == gen_ctx->global_value_count)
+            gen_ctx->global_value_decls[gen_ctx->global_value_count++] = decl;
+        }
         if (initializer->code == N_IGNORE) {
           if (decl->decl_spec.thread_local_p
               && (decl->scope == top_scope || decl->decl_spec.static_p)) {
@@ -12264,7 +12627,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
                     /* A String member owns its buffer (it is freed when the
                        member is reassigned or the object dropped): store a
                        copy, never the literal itself. */
-                    if (builtin_string_type_p (m_type)) {
+                    if (rc_handle_type_p (m_type)) {
                       string_ensure_imports (c2m_ctx);
                       MIR_op_t own_arg = force_reg (c2m_ctx, init_val, MIR_T_I64).mir_op;
                       init_val = gen_rt_call (c2m_ctx, str_own_proto, str_own_item, 1, &own_arg);
@@ -12291,7 +12654,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
              `String x;` is a well-defined null String (x == null is true and
              x.empty() is safe). */
           if (decl->scope != top_scope && !decl->decl_spec.static_p
-              && builtin_string_type_p (decl->decl_spec.type)) {
+              && rc_handle_type_p (decl->decl_spec.type)) { /* and dict: null */
             if (id->attr == NULL) {
               node_t saved_scope = curr_scope;
               curr_scope = decl->scope;
@@ -12353,6 +12716,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             op_t obj = gen_dict_create_object (c2m_ctx);
             /* populate from initializer AST */
             gen_dict_init_list (c2m_ctx, obj.mir_op, initializer);
+            obj = gen_global_dict_adopt (c2m_ctx, obj);
             /* Store obj pointer into the global BSS variable */
             {
               MIR_item_t bss_item = decl->u.item;
@@ -12384,6 +12748,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           var = gen (c2m_ctx, id, NULL, NULL, FALSE, NULL, NULL);
           op_t obj = gen_dict_create_object (c2m_ctx);
           gen_dict_init_list (c2m_ctx, obj.mir_op, initializer);
+          obj = gen_rc_track (c2m_ctx, obj); /* the scope holds the new tree */
           /* Store obj pointer into the local variable */
           emit2 (c2m_ctx, MIR_MOV, var.mir_op.mode == MIR_OP_REG ? var.mir_op
                  : var.mir_op, obj.mir_op);
@@ -12399,6 +12764,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           }
           var = gen (c2m_ctx, id, NULL, NULL, FALSE, NULL, NULL);
           op_t val_op = val_gen (c2m_ctx, initializer);
+          /* A view (`cfg.tags`), an alias or a call result: this scope takes
+             its own reference, so the value outlives a later store over it. */
+          if (!dict_fresh_expr_p (initializer)) val_op = gen_rc_share (c2m_ctx, val_op);
           emit2 (c2m_ctx, MIR_MOV, var.mir_op, val_op.mir_op);
         } else if (initializer->code == N_NEW && decl->scope != top_scope) {
           /* Local:  ClassType *p = new ClassType(...);
@@ -12762,6 +13130,23 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       dict_init_func_count = 0; /* consumed */
     }
+    if (strcmp (name, "main") == 0 && gen_ctx->global_value_count > 0
+        && gen_ctx->global_dtors_fwd == NULL) {
+      MIR_type_t rt = MIR_T_I32;
+      MIR_var_t av;
+      MIR_item_t ae_proto, ae_item;
+      MIR_op_t arg;
+      av.name = "fn";
+      av.type = MIR_T_I64;
+      ae_proto = MIR_new_proto_arr (ctx, "__cy_atexit_p", 1, &rt, 1, &av);
+      ae_item = MIR_new_import (ctx, "atexit");
+      move_item_to_module_start (curr_func->module, ae_proto);
+      move_item_to_module_start (curr_func->module, ae_item);
+      gen_ctx->global_dtors_fwd = MIR_new_forward (ctx, "__cy_global_dtors");
+      move_item_forward (c2m_ctx, gen_ctx->global_dtors_fwd);
+      arg = MIR_new_ref_op (ctx, gen_ctx->global_dtors_fwd);
+      (void) gen_rt_call (c2m_ctx, ae_proto, ae_item, 1, &arg);
+    }
     if (strcmp (name, "main") == 0)
       main_init_anchor = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
     /* Automatic String scope reclamation: if the body allocates Strings
@@ -12787,7 +13172,10 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       loop_break_label_for_scope = NULL;
       /* (A String stored into a collection is the collection's own
          reference, so releasing the scope's at exit is safe.) */
-      if (subtree_allocates_string_p (stmt)) {
+      rc_protocol_p = subtree_rc_protocol_p (stmt);
+      if (subtree_allocates_string_p (stmt)
+          || (decl_type->u.func_type->ret_type != NULL
+              && decl_type->u.func_type->ret_type->mode == TM_DICT)) {
         str_scope_mark = gen_str_checkpoint (c2m_ctx);
         str_scope_active = TRUE;
       }
@@ -12879,6 +13267,49 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
        later N_CLASS (methods of List specializations, nested classes) is not
        treated as "nested" and skipped. */
     curr_func = NULL;
+    if (gen_ctx->global_dtors_fwd != NULL && gen_ctx->global_value_count > 0) {
+      /* main registered __cy_global_dtors: define it now. */
+      int saved_reg_free_mark = reg_free_mark;
+      int n = gen_ctx->global_value_count;
+      HTAB_CLEAR (reg_var_t, reg_var_tab);
+      reg_free_mark = 0;
+      curr_func = MIR_new_func (ctx, "__cy_global_dtors", 0, NULL, 0);
+      for (int gi = n - 1; gi >= 0; gi--) {
+        decl_t gd = gen_ctx->global_value_decls[gi];
+        op_t addr;
+        if (gd->u.item == NULL) continue;
+        addr = get_new_temp (c2m_ctx, MIR_T_I64);
+        emit2 (c2m_ctx, MIR_MOV, addr.mir_op, MIR_new_ref_op (ctx, gd->u.item));
+        if (func_class_type_p (gd->decl_spec.type) || event_class_type_p (gd->decl_spec.type)) {
+          /* A Func global owns its environment clone; an Event its handler
+             block and firing snapshot (as a field of those types does). */
+          static const char *const blk_fields[] = {"__env", "__blk", "__old"};
+          string_ensure_imports (c2m_ctx);
+          for (int k = 0; k < 3; k++) {
+            node_t em = find_class_field_member (c2m_ctx, gd->decl_spec.type->u.tag_type,
+                                                 blk_fields[k]);
+            op_t blk;
+            MIR_op_t darg;
+            if (em == NULL || em->attr == NULL) continue;
+            blk = get_new_temp (c2m_ctx, MIR_T_I64);
+            emit2 (c2m_ctx, MIR_MOV, blk.mir_op,
+                   MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
+                                   addr.mir_op.u.reg, 0, 1));
+            darg = blk.mir_op;
+            gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+          }
+          continue;
+        }
+        gen_value_destroy (c2m_ctx, addr.mir_op, gd->decl_spec.type);
+      }
+      emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
+      MIR_finish_func (ctx);
+      HTAB_CLEAR (reg_var_t, reg_var_tab);
+      curr_func = NULL;
+      reg_free_mark = saved_reg_free_mark;
+      gen_ctx->global_value_count = 0;
+      gen_ctx->global_dtors_fwd = NULL;
+    }
 
     // NEW: Export with the appropriate name
     if (func_decl->decl_spec.linkage == N_EXTERN) {
@@ -13989,7 +14420,12 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
        so it survives into the caller's scope (no use-after-free). */
     if (str_scope_active) {
       op_t fenv;
-      if (builtin_string_type_p (ret_type))
+      if (ret_type->mode == TM_DICT) {
+        /* A returned dict lives on in the caller's scope: take a reference
+           (it may be a view of a local tree released below) and keep it. */
+        op_t kept = gen_rc_share (c2m_ctx, val);
+        gen_str_release_keeping (c2m_ctx, str_scope_mark.mir_op, kept.mir_op);
+      } else if (builtin_string_type_p (ret_type))
         gen_str_release_keeping (c2m_ctx, str_scope_mark.mir_op, val.mir_op);
       else if (func_class_type_p (ret_type)
                && gen_func_env_of (c2m_ctx, ret_type,
@@ -14100,6 +14536,30 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
 
     assert (false_label == NULL && true_label == NULL);
     emit_label (c2m_ctx, r);
+    /* delete d.k / delete d["k"]: remove the key (a view of its value keeps
+       it alive).  Not for an integer index. */
+    if (expr->attr != NULL && ((struct expr *) expr->attr)->type->mode == TM_DICT
+        && (expr->code == N_FIELD || expr->code == N_IND)
+        && NL_HEAD (expr->u.ops)->attr != NULL
+        && ((struct expr *) NL_HEAD (expr->u.ops)->attr)->type->mode == TM_DICT) {
+      node_t key = NL_NEXT (NL_HEAD (expr->u.ops));
+      struct expr *ke = key->attr;
+      MIR_op_t a[2];
+      if (expr->code == N_IND && (ke == NULL || integer_type_p (ke->type))) break;
+      a[0] = force_reg (c2m_ctx, val_gen (c2m_ctx, NL_HEAD (expr->u.ops)), MIR_T_I64).mir_op;
+      dict_ensure_imports (c2m_ctx);
+      if (expr->code == N_FIELD) {
+        a[1] = gen_dict_key_op (c2m_ctx, key->u.s.s, strlen (key->u.s.s) + 1);
+      } else {
+        op_t kv = val_gen (c2m_ctx, key);
+        if (builtin_string_type_p (ke->type) || ke->type->mode == TM_PTR || key->code == N_STR)
+          a[1] = force_reg (c2m_ctx, kv, MIR_T_I64).mir_op;
+        else
+          break;
+      }
+      gen_rt_call (c2m_ctx, dict_object_remove_proto, dict_object_remove_item, 2, a);
+      break;
+    }
     /* Obtain both the lvalue (for null-out after free) and the pointer value. */
     op_t lval_for_null = gen (c2m_ctx, expr, NULL, NULL, FALSE, NULL, NULL);
     op1 = force_val (c2m_ctx, lval_for_null, FALSE);
@@ -14109,7 +14569,23 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     {
       struct expr *del_e = expr->attr;
       if (del_e && del_e->type && del_e->type->mode == TM_DICT) {
-        gen_dict_destroy (c2m_ctx, op1.mir_op);
+        /* delete d: d's reference goes (Python's `del`).  A local: dropped
+           now if nothing else holds the tree (c2m_rc_delete), else at scope
+           exit.  A field or global gives up its reference.  d becomes null. */
+        node_t dn = expr->code == N_ID ? ((struct expr *) expr->attr)->u.lvalue_node : NULL;
+        decl_t dd = dn != NULL && dn->code == N_SPEC_DECL ? dn->attr : NULL;
+        if (dd != NULL && dd->scope != top_scope && !dd->decl_spec.static_p) {
+          gen_rc_delete (c2m_ctx, op1);
+        } else if (dd != NULL) { /* a global */
+          MIR_op_t ga[2] = {op1.mir_op, MIR_new_int_op (ctx, 0)};
+          string_ensure_imports (c2m_ctx);
+          gen_rt_call (c2m_ctx, str_global_set_proto, str_global_set_item, 2, ga);
+        } else if (expr->code == N_FIELD || expr->code == N_DEREF_FIELD) {
+          string_ensure_imports (c2m_ctx);
+          gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &op1.mir_op);
+        }
+        if (lval_for_null.mir_op.mode == MIR_OP_REG || lval_for_null.mir_op.mode == MIR_OP_MEM)
+          emit2 (c2m_ctx, MIR_MOV, lval_for_null.mir_op, MIR_new_int_op (ctx, 0));
         break;
       }
       /* Explicitly deleting an arena-managed Any<I> handle: detach it first so
@@ -14334,10 +14810,12 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
 
     op_t mval = gen (c2m_ctx, inner, NULL, NULL, TRUE, NULL, NULL);
     mval = force_val (c2m_ctx, mval, FALSE);
-    /* Pointer form: copy into a fresh temp first, then null the source. */
+    /* Pointer form: copy into a fresh temp first, then null the source --
+       unless the analyzer kept it as a borrowed alias (`move x` to an `owned`
+       parameter of a plain pointer local). */
     res = get_new_temp (c2m_ctx, MIR_T_I64);
     emit2 (c2m_ctx, MIR_MOV, res.mir_op, mval.mir_op);
-    if (src != NULL
+    if (src != NULL && !ow_move_keeps_alias_p (r)
         && (src->code == N_ID || src->code == N_DEREF_FIELD || src->code == N_FIELD
             || src->code == N_DEREF || src->code == N_IND)) {
       op_t lval = gen (c2m_ctx, src, NULL, NULL, FALSE, NULL, NULL);
@@ -14682,6 +15160,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
   default: abort ();
   }
 finish:
+  /* dict_create_object () etc. called from .cy code: a new tree, held by
+     the current scope like a literal's (rc_api_ctor_call_p). */
+  if (r->code == N_CALL && rc_api_ctor_call_p (r)) res = gen_rc_track (c2m_ctx, res);
   if (true_label != NULL) {
     MIR_op_t lab_op = MIR_new_label_op (ctx, true_label);
 

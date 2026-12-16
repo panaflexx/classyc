@@ -9,8 +9,8 @@
 //   4. -fauto-release synthesizes `defer delete p;` for definite leaks
 //   5. Returning the pointer detaches (no warning)
 //   6. Storing into a class field detaches (no warning)
-//   7. Passing to a `take_point` wrapper with no annotation: IP infers
-//      ((releases)) and the caller's binding is recognized as freed.
+//   7. Passing to an `owned` parameter (`take_point (move d)`) hands the
+//      object over: the callee deletes it, the caller's binding is done.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,13 +22,13 @@ class Point {
     ~Point() { /* explicit dtor */ }
 };
 
-// Wrapper that takes ownership of a Point* and deletes it.
-// IP analysis should infer ((releases)).
-void take_point(Point* p) {
+// Wrapper that takes ownership of a Point* and deletes it: the signature
+// says so (`owned`); a plain parameter would be borrowed.
+void take_point(owned Point* p) {
     delete p;
 }
 
-// Wrapper that just reads. Should infer ((borrows)).
+// Wrapper that just reads: a plain parameter borrows.
 void read_point(Point* p) {
     if (p) printf("p->x=%d\n", p->x);
 }
@@ -67,12 +67,10 @@ class Container {
     }
 };
 
-// (5) Wrapper-call recognition.  Without IP, this looks like a leak (the
-// call escapes ownership of `d`).  With IP analysis we should infer
-// take_point ((releases)) and report `freed by release fn`.
+// (5) Handing ownership to a wrapper: `move d` to an `owned` parameter.
 void via_wrapper() {
     Point* d = new Point(7, 8);
-    take_point(d);
+    take_point(move d);
 }
 
 // (6) Borrowing-wrapper - the call doesn't take ownership; the binding
@@ -95,3 +93,5 @@ int main() {
     via_borrow();
     return 0;
 }
+
+// MEM-ALIVE: definitely_leaks() and via_borrow() leak on purpose (the analyzer warns on both).

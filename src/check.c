@@ -3421,6 +3421,31 @@ static void check_labels (c2m_ctx_t c2m_ctx, node_t labels, node_t target) {
 
     /* ── Single inheritance (OOP 3a) ── */
     /* Is class node D the same as, or derived from, class node B? */
+
+int owned_spec_mask (c2m_ctx_t c2m_ctx, const char *name);
+static const char *class_type_name (const struct type *type);
+/* FROM is an owning collection specialization (`List<owned T*>`) and TO the
+   same collection without `owned` (`List<T*>`): a borrowing view of it, same
+   layout (the ownership flag lives in the object). */
+static int owned_view_p (c2m_ctx_t c2m_ctx, struct type *to, struct type *from) {
+  const char *tn, *fn;
+  char buf[512];
+  size_t k = 0;
+  if (to == NULL || from == NULL || to->mode != TM_CLASS || from->mode != TM_CLASS) return FALSE;
+  tn = class_type_name (to);
+  fn = class_type_name (from);
+  if (tn == NULL || fn == NULL || owned_spec_mask (c2m_ctx, fn) == 0) return FALSE;
+  for (const char *p = fn; *p != '\0' && k + 1 < sizeof (buf);) {
+    if (p[0] == '_' && strncmp (p + 1, "owned", 5) == 0) {
+      buf[k++] = '_';
+      p += 6;
+    } else {
+      buf[k++] = *p++;
+    }
+  }
+  buf[k] = '\0';
+  return strcmp (buf, tn) == 0;
+}
     static int class_derives_from_p (c2m_ctx_t c2m_ctx, node_t d, node_t b) {
       for (; d != NULL; d = class_base_of (c2m_ctx, d))
         if (d == b) return TRUE;
@@ -5530,7 +5555,8 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       FOR_CLASS_FIELDS (t, m, md, mt) {
         struct type *et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
         if (et == NULL) continue;
-        if (builtin_string_type_p (et) || func_class_type_p (et)) return TRUE;
+        if (builtin_string_type_p (et) || et->mode == TM_DICT || func_class_type_p (et))
+          return TRUE;
         if (et->mode == TM_CLASS && class_value_owns_p (c2m_ctx, et, depth + 1)) return TRUE;
       }
       return FALSE;
@@ -5546,7 +5572,8 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
       FOR_CLASS_FIELDS (t, m, md, mt) {
         struct type *et = mt->mode == TM_ARR ? fixed_array_leaf (mt, NULL) : mt;
         if (et == NULL) continue;
-        if (builtin_string_type_p (et) || func_class_type_p (et) || event_class_type_p (et))
+        if (builtin_string_type_p (et) || et->mode == TM_DICT || func_class_type_p (et)
+            || event_class_type_p (et))
           return TRUE;
         if (et->mode == TM_CLASS && class_value_destroy_p (c2m_ctx, et, depth + 1)) return TRUE;
       }
@@ -6402,6 +6429,8 @@ static void check_lambda_func_def (c2m_ctx_t c2m_ctx, node_t func_def);
                             && right->u.ptr_type->mode == TM_CLASS
                             && class_derives_from_p (c2m_ctx, right->u.ptr_type->u.tag_type,
                                                      left->u.ptr_type->u.tag_type))
+                        /* List<owned T*>* -> List<T*>*: a borrowing view */
+                        || owned_view_p (c2m_ctx, left->u.ptr_type, right->u.ptr_type)
                         || (left->u.ptr_type->mode == TM_ARR
                             && compatible_types_p (left->u.ptr_type->u.arr_type->el_type,
                                                    right->u.ptr_type, TRUE)))) {
@@ -7916,7 +7945,8 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
   char sigbuf[512], b[640], body_id[64], fn_name[64], new_name[64];
   int np, ncap = (int) VARR_LENGTH (cstr_t, free_names), void_p, ok = TRUE;
   struct type *ctypes[64];
-  enum { CAP_PLAIN, CAP_STRING, CAP_FUNC } kinds[64];
+  enum { CAP_PLAIN, CAP_STRING, CAP_FUNC, CAP_DICT } kinds[64];
+  int ndict = 0;
   VARR (char) * sb;
   unsigned n = closure_uid++;
 
@@ -7953,6 +7983,9 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
       kinds[k] = CAP_STRING;
     } else if (func_class_type_p (t)) {
       kinds[k] = CAP_FUNC;
+    } else if (t->mode == TM_DICT) {
+      kinds[k] = CAP_DICT; /* a counted handle: the environment holds a reference */
+      ndict++;
     } else if (t->mode == TM_ARR) {
       error (c2m_ctx, pos, "lambda captures array '%s': capture a pointer to it instead", nm);
       ok = FALSE;
@@ -7977,9 +8010,11 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
 #define CB(...) (snprintf (b, sizeof (b), __VA_ARGS__), varr_str_push (sb, b))
   for (int k = 0; k < ncap; k++)
     if (kinds[k] == CAP_PLAIN) CB ("typedef int __capT_%u_%d;\n", n, k);
-  CB ("struct __env_%u { long __size;", n);
+  /* __htab: offset of the table of counted handles (cstring.h c2m__env_each) */
+  CB ("struct __env_%u { long __size; long __htab;", n);
   for (int k = 0; k < ncap; k++)
     if (kinds[k] == CAP_PLAIN) CB (" __capT_%u_%d __s%d;", n, k, k);
+    else if (kinds[k] == CAP_DICT) CB (" dict __s%d;", k);
     else if (kinds[k] == CAP_STRING) CB (" long __s%d;", k);
     else CB (" %s __s%d;", class_type_name (ctypes[k]), k);
   CB (" };\n");
@@ -7994,6 +8029,8 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
     const char *nm = VARR_GET (cstr_t, free_names, k);
     if (kinds[k] == CAP_PLAIN)
       CB ("  __capT_%u_%d %s = __e->__s%d;\n", n, k, nm, k);
+    else if (kinds[k] == CAP_DICT)
+      CB ("  dict %s = __e->__s%d;\n", nm, k);
     else if (kinds[k] == CAP_STRING)
       CB ("  String %s = __e->__s%d < 0 ? (String) 0 : (String) ((char *) __e + __e->__s%d);\n",
           nm, k, k);
@@ -8008,18 +8045,27 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
   for (int k = 0; k < ncap; k++) {
     if (k > 0) CB (", ");
     if (kinds[k] == CAP_PLAIN) CB ("__capT_%u_%d __c%d", n, k, k);
+    else if (kinds[k] == CAP_DICT) CB ("dict __c%d", k);
     else if (kinds[k] == CAP_STRING) CB ("String __c%d", k);
     else CB ("%s __c%d", class_type_name (ctypes[k]), k);
   }
   CB (") {\n  long __o = (sizeof (struct __env_%u) + 7) & ~7L;\n  long __n = __o;\n"
-      "  struct __env_%u *__e;\n  %s __f;\n", n, n, cname);
+      "  long __nh = %d, __ht = 0, __ti = 0, *__tab = 0;\n"
+      "  struct __env_%u *__e;\n  %s __f;\n", n, ndict, n, cname);
   for (int k = 0; k < ncap; k++)
     if (kinds[k] == CAP_STRING) CB ("  __n += __func_str_size (__c%d);\n", k);
-    else if (kinds[k] == CAP_FUNC) CB ("  __n += __func_env_size (__c%d.__env);\n", k);
-  CB ("  __e = (struct __env_%u *) __func_env_new (__n);\n  __e->__size = __n;\n", n);
+    else if (kinds[k] == CAP_FUNC)
+      CB ("  __n += __func_env_size (__c%d.__env); __nh += __func_env_nh (__c%d.__env);\n", k, k);
+  CB ("  if (__nh != 0) { __ht = (__n + 7) & ~7L; __n = __ht + 8 * (1 + __nh); }\n"
+      "  __e = (struct __env_%u *) __func_env_new (__n);\n  __e->__size = __n;\n"
+      "  __e->__htab = __ht;\n"
+      "  if (__ht != 0) { __tab = (long *) ((char *) __e + __ht); __tab[0] = __nh; }\n", n);
   for (int k = 0; k < ncap; k++)
     if (kinds[k] == CAP_PLAIN) {
       CB ("  __e->__s%d = __c%d;\n", k, k);
+    } else if (kinds[k] == CAP_DICT) {
+      CB ("  c2m_env_hold (&__e->__s%d, &__c%d);\n"
+          "  __tab[1 + __ti++] = (long) ((char *) &__e->__s%d - (char *) __e);\n", k, k, k);
     } else if (kinds[k] == CAP_STRING) {
       CB ("  if (__c%d == 0) __e->__s%d = -1;\n  else { __e->__s%d = __o; "
           "__func_str_put ((char *) __e + __o, (const char *) __c%d); "
@@ -8028,6 +8074,7 @@ static node_t build_closure (c2m_ctx_t c2m_ctx, node_t lam, struct type *fc,
       CB ("  __e->__s%d = __c%d;\n  if (__c%d.__env != 0) { "
           "__func_env_copy ((char *) __e + __o, (const char *) __c%d.__env, "
           "__func_env_size (__c%d.__env)); __e->__s%d.__env = (void *) __o; "
+          "__func_env_list (__tab, &__ti, (char *) __e + __o, __o); "
           "__e->__s%d.__target = 0; __o += __func_env_size (__c%d.__env); }\n",
           k, k, k, k, k, k, k, k);
     }
@@ -10061,23 +10108,6 @@ static struct type *make_list_ptr_type (c2m_ctx_t c2m_ctx, struct type *el, pos_
           if (strcmp (fn, "strdup")  == 0) return TRUE;
           if (strcmp (fn, "strndup") == 0) return TRUE;
         }
-      }
-      return FALSE;
-    }
-
-    /* A dict initializer that makes a fresh tree the binding owns: a brace
-       literal (`dict d = { ... };`) or a parse (`dict d = json (text);`).
-       Any other dict initializer (`dict t = cfg.tags;`, `dict b = a;`) is a
-       view of a tree someone else owns.  Keep in lockstep with
-       acquire_fn_name_of_init in src/ownership.c. */
-    static int is_dict_acquire (node_t init) {
-      while (init != NULL && init->code == N_CAST) init = NL_EL (init->u.ops, 1);
-      if (init == NULL) return FALSE;
-      if (init->code == N_LIST) return TRUE;
-      if (init->code == N_CALL) {
-        node_t callee = NL_HEAD (init->u.ops);
-        return callee != NULL && callee->code == N_ID && callee->u.s.s != NULL
-               && strcmp (callee->u.s.s, "json") == 0;
       }
       return FALSE;
     }
@@ -14798,7 +14828,13 @@ if (base != NULL && base->code == N_ID) {
                 /* Could be a template parameter T that resolved to a pointer type.
                    Look up the symbol and check its type. */
                 node_t def = find_def (c2m_ctx, S_REGULARS, type_arg, curr_scope, NULL);
-                if (def != NULL && def->attr != NULL) {
+                if (def != NULL && def->code == N_SPEC_DECL && def->attr != NULL) {
+                  /* A pointer typedef (`typedef Box *BoxP;`). */
+                  decl_t td = (decl_t) def->attr;
+                  if (td->decl_spec.typedef_p && td->decl_spec.type != NULL
+                      && td->decl_spec.type->mode == TM_PTR)
+                    is_ptr = 1;
+                } else if (def != NULL && def->attr != NULL) {
                   struct expr *e_attr = (struct expr *) def->attr;
                   if (e_attr->type != NULL && e_attr->type->mode == TM_PTR) {
                     is_ptr = 1;
@@ -15273,7 +15309,7 @@ if (base != NULL && base->code == N_ID) {
           struct type *t1;
           if (a1->attr == NULL) check (c2m_ctx, a1, sargs);
           t1 = a1->attr != NULL ? ((struct expr *) a1->attr)->type : NULL;
-          if (from_p || builtin_string_type_p (t1)) {
+          if (from_p || builtin_string_type_p (t1) || (t1 != NULL && t1->mode == TM_DICT)) {
             e = create_expr (c2m_ctx, r);
             if (from_p) {
               e->type->mode = TM_BASIC;
@@ -17524,10 +17560,8 @@ if (base != NULL && base->code == N_ID) {
           && decl->scope != top_scope
           && !decl->decl_spec.typedef_p && !decl->decl_spec.extern_p
           && !decl->decl_spec.static_p && !decl->decl_spec.thread_local_p
-          && (decl->decl_spec.type->mode == TM_PTR
-              || decl->decl_spec.type->mode == TM_DICT)
-          && (is_resource_acquire (initializer)
-              || (decl->decl_spec.type->mode == TM_DICT && is_dict_acquire (initializer)))) {
+          && decl->decl_spec.type->mode == TM_PTR /* (a dict is reference counted) */
+          && is_resource_acquire (initializer)) {
         node_t spec_id = NL_HEAD (declarator->u.ops);
         if (spec_id != NULL && spec_id->code == N_ID)
           decl->auto_defer_p = TRUE;
@@ -18544,19 +18578,8 @@ if (base != NULL && base->code == N_ID) {
     node_t labels = NL_HEAD (r->u.ops);
 
     check_labels (c2m_ctx, labels, r);
-    /* A goto can leave a scope without running its exits, so this function
-       gets no throw landing pads (gen_subtree_has_goto_p).  Say so once. */
-    if (c2m_options->exceptions_p && curr_func_def != NULL && curr_func_def->attr != NULL
-        && curr_func_def->attr != (void *) (intptr_t) -1
-        && curr_func_def->attr != PRECHECK_DA_IGNORE) {
-      decl_t fd = curr_func_def->attr;
-      if (!fd->goto_unwind_warned_p) {
-        fd->goto_unwind_warned_p = TRUE;
-        warning (c2m_ctx, POS (r),
-                 "goto in this function disables destructor and defer cleanup "
-                 "when a throw unwinds it");
-      }
-    }
+    /* The goto-disables-cleanup warning is given by gen_register_cleanup,
+       where a cleanup actually loses its landing pad. */
     VARR_PUSH (node_t, label_uses, r);
     break;
   }
@@ -18805,9 +18828,21 @@ if (base != NULL && base->code == N_ID) {
     e1 = expr->attr;
     t1 = e1->type;
     r->attr = NULL; /* destructor def_node, NULL = none */
-    /* dict values are TM_DICT (a DictValue* pointer at MIR level); they are
-       freed by dict_destroy() which handles both arena-backed and plain dicts. */
-    if (t1->mode == TM_DICT) break;
+    /* A dict is reference counted: `delete d` drops a variable's or field's
+       reference (gen), `delete d.k` / `delete d["k"]` removes the key.  Any
+       other dict expression holds no reference of its own to drop: nothing
+       (a call's result is worth a warning; `delete *(p + i)` in a container
+       template is dead code for a dict element). */
+    if (t1->mode == TM_DICT) {
+      node_t de = expr;
+      while (de->code == N_CAST) de = NL_EL (de->u.ops, 1);
+      if (de->code == N_CALL) /* `delete list->Get (i);` */
+        warning (c2m_ctx, POS (r),
+                 "`delete` of this dict expression does nothing: a dict is freed when its "
+                 "last reference goes\n  hint: delete the variable, field or key that "
+                 "holds it (`delete d;`, `delete d.key;`), or just drop the line");
+      break;
+    }
     if (t1->mode != TM_PTR) {
       /* Non-pointer delete: in a generic template a statement like
          `delete this->data[i]` may be instantiated with T = a non-pointer

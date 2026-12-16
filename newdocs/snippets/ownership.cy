@@ -35,3 +35,5 @@ int main() {
     free(raw);
     return 0;
 }
+
+/* MEM-ALIVE: leaky() shows the leak warning; its Box is never deleted. */

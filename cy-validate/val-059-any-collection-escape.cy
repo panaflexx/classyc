@@ -50,9 +50,8 @@ class Circle {
 };
 
 /* (a) builds and returns a List<Any<Shape>*>* -- handles retained inline. */
-List<Any<Shape>*>* makeShapes() {
-    auto lst = new List<Any<Shape>*>();
-    lst->Owns();
+List<owned Any<Shape>*>* makeShapes() {
+    auto lst = new List<owned Any<Shape>*>();
     lst->Add(any<Shape>(new Square(2.0)));
     lst->Add(any<Shape>(new Square(3.0)));
     return lst;
@@ -63,7 +62,7 @@ int main() {
 
     /* (a) collection returned from a function */
     {
-        List<Any<Shape>*>* shapes = makeShapes();
+        List<owned Any<Shape>*>* shapes = makeShapes();
         double total = 0;
         for (auto h in shapes) total += h->area();
         check(approx(total, 13.0), "(a) collection of handles survives function return");
@@ -74,8 +73,7 @@ int main() {
     /* (b) loop retains an inline any<I>() into a collection declared outside
        the loop -- must not be freed at the per-iteration release. */
     {
-        List<Any<Shape>*>* shapes = new List<Any<Shape>*>();
-        shapes->Owns();
+        List<owned Any<Shape>*>* shapes = new List<owned Any<Shape>*>();
         for (int i = 1; i <= 4; i++) {
             shapes->Add(any<Shape>(new Circle((double)i)));
         }

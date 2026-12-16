@@ -39,7 +39,6 @@ int main() {
 
     /* dict: dynamic JSON values */
     dict cfg = { "host": "localhost", "port": 8080, "tags": ["a", "b"] };
-    defer delete cfg;
     cfg["debug"] = 1;
     printf("%s port %d, %s\n", (char *) cfg.host, (int) cfg.port, (char *) json(cfg));
     delete a;

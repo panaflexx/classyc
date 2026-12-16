@@ -30,7 +30,7 @@ int main() {
     /* List: owning source + non-owning Filter view (by-value RAII shell) */
     {
         int before = dtors;
-        List<Item*>* src = new List<Item*>().Owns();
+        List<owned Item*>* src = new List<owned Item*>();
         src->Add(new Item(1));
         src->Add(new Item(2));
         src->Add(new Item(3));
@@ -51,7 +51,7 @@ int main() {
     /* List: owning source + non-owning Slice/Copy views */
     {
         int before = dtors;
-        List<Item*>* src = new List<Item*>().Owns();
+        List<owned Item*>* src = new List<owned Item*>();
         src->Add(new Item(10));
         src->Add(new Item(20));
         src->Add(new Item(30));
@@ -75,10 +75,10 @@ int main() {
         Item* b = new Item(200);
         Item* c = new Item(300);
 
-        Set<Item*>* s1 = new Set<Item*>().Owns();
-        s1->Add(a); s1->Add(b);
         Set<Item*>* s2 = new Set<Item*>();   /* non-owning: shares b, owns nothing */
         s2->Add(b); s2->Add(c);
+        Set<owned Item*>* s1 = new Set<owned Item*>();
+        s1->Add(move a); s1->Add(move b);   /* s1 owns a and b now */
 
         {
             auto uni = s1->Union(s2);        /* non-owning by-value view */

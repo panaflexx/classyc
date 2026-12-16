@@ -33,6 +33,7 @@ class List<T> {
     }
 
     ~List() {
+        for (int i = 0; i < this.length; i++) __destroy(this.data[i]);  /* String / dict elements */
         if (this.data) free((void*) this.data);
     }
 
@@ -40,10 +41,14 @@ class List<T> {
     int Capacity() { return this.capacity; }
     int IsEmpty()  { return this.length == 0; }
 
-    T Get(int index) { return this.data[index]; }
+    T Get(int index) { return __share(this.data[index]); }
 
     void Set(int index, T item) {
-        if (index >= 0 && index < this.length) this.data[index] = item;
+        if (index >= 0 && index < this.length) {
+            __destroy(this.data[index]);
+            this.data[index] = item;
+            __adopt(this.data[index]);
+        }
     }
 
     void EnsureCapacity(int min) {
@@ -51,7 +56,7 @@ class List<T> {
         int newCap = this.capacity;
         while (newCap < min) newCap = newCap * 2;
         T* newData = (T*) malloc(sizeof(T) * newCap);
-        for (int i = 0; i < this.length; i++) newData[i] = this.data[i];
+        for (int i = 0; i < this.length; i++) newData[i] = move this.data[i];
         free((void*) this.data);
         this.data     = newData;
         this.capacity = newCap;
@@ -60,11 +65,12 @@ class List<T> {
     void Add(T item) {
         this->EnsureCapacity(this.length + 1);
         this.data[this.length] = item;
+        __adopt(this.data[this.length]);
         this.length++;
     }
 
-    T First() { return this.data[0]; }
-    T Last()  { return this.data[this.length - 1]; }
+    T First() { return __share(this.data[0]); }
+    T Last()  { return __share(this.data[this.length - 1]); }
 };
 
 /* ─── Test harness ──────────────────────────────────────────────────────── */

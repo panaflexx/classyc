@@ -136,7 +136,6 @@ int main() {
         check(text != 0,               "5a  read text for json()");
 
         dict data = json(text);
-        defer delete data;
         free(text);
 
         check(data != 0,               "5b  json() returned non-null dict");

@@ -35,8 +35,10 @@ Fn adder(long k) { return x => x + k; }     // k is copied into the closure
   variable afterwards doesn't affect the closure, and **assigning to a
   captured variable inside the lambda is an error** ("cannot assign to
   captured variable 'count'"). To share state, capture a pointer.
-- Strings are captured by reference count, Funcs are cloned, class pointers
-  are copied (not owned: the object must outlive the closure).
+- Strings are captured by reference count, Funcs are cloned, a `dict`
+  holds a reference for as long as the closure (or an Event handler copy
+  of it) lives, class pointers are copied (not owned: the object must
+  outlive the closure).
 - Capturing a by-value object whose class has a destructor is an error;
   capture a pointer.
 - Inside a method, a lambda that names a member captures `this`.

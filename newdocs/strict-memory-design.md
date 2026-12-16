@@ -27,8 +27,9 @@ they are permissive by default:
   copies by default and bails out on functions with `try`/`catch` or `goto`.
 - **`ownership.c`** tracks single-owner heap lifecycles (`new`/`malloc`/`fopen`,
   leaks, UAF, double-free, `owned`/`unowned`/`readonly`/`move`/`detach`) — but
-  emits warnings and does not track pointer aliases (`alias-delete.cy` in
-  [known-issues.md](known-issues.md)).
+  follows only local aliases and the fields / globals that hold an object;
+  copies through arrays, collections, integers, closures or out parameters
+  go untracked ([known-issues.md](known-issues.md)).
 - **`midopt.c`** sees the **whole translation unit**, computes per-function
   side-effect and read-only summaries (`midopt_expr_no_this_write_p`,
   `midopt_byref_expr_ok`), proves null/bounds/div0/shift safety, and promotes

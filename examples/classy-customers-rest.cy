@@ -79,8 +79,8 @@ class Request {
     dict   body;
 
     Request(String method, String path, String query, String bodyJson) {
-        this.method = method.Trim().Upper().Detach();
-        this.path   = path.Trim().Lower().Detach();
+        this.method = method.Trim().Upper();
+        this.path   = path.Trim().Lower();
         if ((char*)query != NULL) this.query = query; else this.query = "";
         this.body   = 0;
         if ((char*)bodyJson != NULL) this.body = json(bodyJson);
@@ -102,7 +102,7 @@ class Response {
     Response(int status, String statusText, String body) {
         this.status     = status;
         this.statusText = statusText;
-        this.body       = body.Detach();
+        this.body       = body;
     }
 };
 

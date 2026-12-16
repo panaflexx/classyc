@@ -82,11 +82,13 @@ int main() {
     auto l = names.ToList();
     check(l->Count() == 3,      "array.ToList() recovers length");
     check(strcmp(l->Get(2), "carol") == 0, "ToList element preserved");
+    delete l;
 
     /* slice pipeline: lowercase seq methods on a C array */
     int raw[6] = { 1, 2, 3, 4, 5, 6 };
     auto evens = raw.Filter((int x) => x % 2 == 0).ToList();
     check(evens->Count() == 3 && evens->Get(0) == 2, "array.filter().ToList() slice pipeline");
+    delete evens;
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed;

@@ -104,26 +104,25 @@ typedef Job *JobP;
 
 class Sim {
     double Now;
-    List<JobP> *Queue;
-    Sim() { Queue = new List<JobP>(); }
+    List<owned JobP> *Queue;               /* the queue owns the waiting jobs */
+    Sim() { Queue = new List<owned JobP>(); }
     void At(double t, String what, Action run) {
         Job *j = new Job();
         j.At = t; j.What = what; j.Run = run;
         int i = 0;                                /* keep the queue sorted by time */
         while (i < Queue.Count() && Queue[i].At <= t) i++;
-        Queue.Insert(i, j);
+        Queue.Insert(i, move j);
     }
     void RunUntil(double end) {
         while (Queue.Count() > 0 && Queue[0].At <= end) {
-            Job *j = Queue[0];
-            Queue.RemoveAt(0);
+            Job *j = Queue.TakeAt(0);             /* ours now: the queue lets go */
             Now = j.At;
             printf("    t=%4.1f  %s\n", Now, (char *) j.What);
             j.Run();                              /* may schedule more jobs */
             delete j;
         }
     }
-    ~Sim() { while (Queue.Count() > 0) { Job *j = Queue.Pop(); delete j; } delete Queue; }
+    ~Sim() { delete Queue; }                  /* and the jobs still waiting */
 };
 
 /* a coffee shop with one barista */
