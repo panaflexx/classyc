@@ -4636,8 +4636,13 @@ static op_t gen_dict_type_tag (c2m_ctx_t c2m_ctx, op_t dop) {
   MIR_context_t ctx = c2m_ctx->ctx;
   op_t ptr = force_reg (c2m_ctx, dop, MIR_T_I64);
   op_t res = get_new_temp (c2m_ctx, MIR_T_I64);
+  MIR_label_t done = MIR_new_label (ctx);
+  /* a null dict (json() of invalid input) is DICT_NULL (0) */
+  emit2 (c2m_ctx, MIR_MOV, res.mir_op, MIR_new_int_op (ctx, 0));
+  emit2 (c2m_ctx, MIR_BF, MIR_new_label_op (ctx, done), ptr.mir_op);
   emit2 (c2m_ctx, MIR_MOV, res.mir_op,
          MIR_new_mem_op (ctx, MIR_T_I32, 0, ptr.mir_op.u.reg, 0, 1));
+  emit_label_insn_opt (c2m_ctx, done);
   return res;
 }
 

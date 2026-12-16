@@ -45,9 +45,13 @@ leaf throws `TypeException: dict value is not a string`
 (`dict-ptr-cast.cy`). `(double)` and `(int)` casts still convert, and a
 string leaf still yields the string.
 
-`json(text)` no longer crashes on bad input. Invalid JSON, and JSON nested
-deeper than 512 arrays/objects (`DICT_MAX_DEPTH`), give a null dict
-(`sketch/memdesign/own/badjson2.cy`, `depth-edge.cy`). Freeing a dict no
+`json(text)` no longer crashes on bad input. Invalid JSON, JSON nested
+deeper than 512 arrays/objects (`DICT_MAX_DEPTH`), and an object with
+more than 4096 keys (`DICT_MAX_KEYS`, per object) give a null dict; check
+with `d.Type() == DICT_NULL` (`sketch/memdesign/own/badjson2.cy`,
+`depth-edge.cy`, `sketch/hash/json-keys.cy`). Dict objects look keys up
+by linear scan, so the key limit is what keeps one hostile object from
+costing seconds of parsing. Freeing a dict no
 longer recurses. Before, any parse error wrote through an uninitialized
 pointer (gen passed one of the parser's three arguments), and a
 1,000,000-deep `[[[...]]]` overflowed the stack.

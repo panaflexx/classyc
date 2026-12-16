@@ -113,7 +113,10 @@ ages.Get("Bob")                  // throws KeyException: "missing key in Map"
 for (auto k, v in ages) ...      // insertion order
 ```
 
-String keys hash and compare by content. Order is insertion order, and
+String keys hash and compare by content. Each Map and Set hashes with
+its own random key (SipHash-1-3, `include/cy_hash.h`), so nobody can
+prepare keys that all collide, even for a table filled from network
+input. Order is insertion order, and
 `Remove` keeps it: later entries stay in place, and `KeyAt(i)` / `ValAt(i)`
 count only live entries. Removing during a `for-in` over the same Map or
 Set is not supported: collect the keys first. Also: `TryAdd AddOrUpdate

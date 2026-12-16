@@ -10,7 +10,7 @@
  *   Iteration (Count/Get)   : O(1) per element
  *
  * Hashing & equality strategy:
- *   String values are hashed and compared by content (FNV-1a / strcmp), the
+ *   String values are hashed and compared by content (keyed SipHash / strcmp), the
  *   same text rule as the language `==`.  Every other type is hashed and
  *   compared by its raw value bytes.  These helpers cannot call `==`: they
  *   share one void * signature for every specialization.  `_Generic` picks
@@ -37,31 +37,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "cy_hash.h"   /* keyed SipHash: per-table random key */
 
 /* ───────────────────────────── Hash helpers ───────────────────────────── */
 
-static inline uint64_t set_fnv1a(const void* data, size_t len) {
-    const uint8_t* p = (const uint8_t*)data;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 /* The two hash/equality helpers in each pair share one signature so that
  * `_Generic(key, String: strkey, default: bytes)(&key, ...)` type-checks no
  * matter which concrete type `key` ends up being after specialization. */
 
-static inline uint64_t set_hash_bytes(const void* keyp, size_t n) {
-    return set_fnv1a(keyp, n);
+static inline uint64_t set_hash_bytes(const cy_hash_key* hk, const void* keyp, size_t n) {
+    return cy_hash_bytes(hk, keyp, n);
 }
 
-static inline uint64_t set_hash_strkey(const void* keyp, size_t n) {
+static inline uint64_t set_hash_strkey(const cy_hash_key* hk, const void* keyp, size_t n) {
     (void)n;
     const char* s = *(const char* const*)keyp;   /* keyp points at a String */
-    return s != NULL ? set_fnv1a(s, strlen(s)) : 0;
+    return cy_hash_str(hk, s);
 }
 
 static inline int set_eq_bytes(const void* a, const void* b, size_t n) {
@@ -78,7 +70,7 @@ static inline int set_eq_strkey(const void* a, const void* b, size_t n) {
 }
 
 /* Content-aware hash / equality for a key of any specialization type. */
-#define SET_HASH(k)   (_Generic((k), String: set_hash_strkey, default: set_hash_bytes)(&(k), sizeof(k)))
+#define SET_HASH(hk, k) (_Generic((k), String: set_hash_strkey, default: set_hash_bytes)((hk), &(k), sizeof(k)))
 #define SET_EQ(a, b)  (_Generic((a), String: set_eq_strkey,   default: set_eq_bytes)(&(a), &(b), sizeof(a)))
 
 /* ───────────────────────────── Set<T> ───────────────────────────── */
@@ -97,6 +89,7 @@ class Set<T> {
 
     /* Hash table: stores indices into dense[], or -1 (empty) / -2 (tombstone) */
     int* table;
+    cy_hash_key _hkey;  /* this table's random SipHash key (cy_hash.h) */
     int  table_cap;   /* always a power of two */
     int  used;        /* live + tombstones */
     int  _owns_ptrs;  /* ownership flag: 1 = delete pointer elements on dtor */
@@ -108,7 +101,7 @@ class Set<T> {
      * never reaches 100% occupancy, so an empty (-1) slot always exists and the
      * probe loop terminates. */
     int find_slot(T key) const {
-        uint64_t h = SET_HASH(key);
+        uint64_t h = SET_HASH(&this->_hkey, key);
         int mask = this->table_cap - 1;
         int i = (int)(h & (uint64_t)mask);
         int step = 1;
@@ -174,6 +167,7 @@ class Set<T> {
     }
 
     void init_storage(int cap) {
+        this->_hkey    = cy_hash_new_key();
         this->count    = 0;
         this->capacity = cap > 4 ? cap : 4;
         this->dense    = (T*)malloc(sizeof(T) * this->capacity);

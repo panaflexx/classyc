@@ -16,14 +16,14 @@
  *   KeyAt / ValAt (indexed)       : O(1)
  *
  * Hashing & equality strategy (same approach as set.h):
- *   String keys are hashed and compared by content (FNV-1a / strcmp), the
+ *   String keys are hashed and compared by content (keyed SipHash / strcmp), the
  *   same text rule as the language `==`.  Every other key type is hashed and
  *   compared by its raw value bytes.  These helpers cannot call `==`: they
  *   share one void * signature for every specialization.  `_Generic` picks
  *   the pair, so the single call site type-checks for every key K (int,
  *   double, pointers, String, small PODs, ...).
  *
- *     Map<String, V>  -> keys hashed/compared by *content* (FNV-1a / strcmp)
+ *     Map<String, V>  -> keys hashed/compared by *content* (keyed SipHash / strcmp)
  *     Map<int, V>, …  -> keys hashed/compared by *value bytes*
  *     Map<MyClass*, V>-> keys hashed/compared by *identity* (pointer bits)
  *
@@ -80,33 +80,25 @@
 #include <stdio.h>   /* snprintf for int-key ToDict */
 #include <string.h>
 #include <stdint.h>
+#include "cy_hash.h"   /* keyed SipHash: per-table random key */
 #include "list.h"   /* List<T> for Keys()/Values(); shared dict_* declarations
                       and the `dict` type for ToDict()/ToJson() */
 
 /* ───────────────────────────── Hash helpers ───────────────────────────── */
 
-static inline uint64_t map_fnv1a(const void* data, size_t len) {
-    const uint8_t* p = (const uint8_t*)data;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 /* The two helpers in each pair share one signature so that
  * `_Generic(key, String: strkey, default: bytes)(&key, ...)` type-checks no
  * matter which concrete type `key` ends up being after specialization. */
 
-static inline uint64_t map_hash_bytes(const void* keyp, size_t n) {
-    return map_fnv1a(keyp, n);
+static inline uint64_t map_hash_bytes(const cy_hash_key* hk, const void* keyp, size_t n) {
+    return cy_hash_bytes(hk, keyp, n);
 }
 
-static inline uint64_t map_hash_strkey(const void* keyp, size_t n) {
+static inline uint64_t map_hash_strkey(const cy_hash_key* hk, const void* keyp, size_t n) {
     (void)n;
     const char* s = *(const char* const*)keyp;   /* keyp points at a String */
-    return s != NULL ? map_fnv1a(s, strlen(s)) : 0;
+    return cy_hash_str(hk, s);
 }
 
 static inline int map_eq_bytes(const void* a, const void* b, size_t n) {
@@ -123,7 +115,7 @@ static inline int map_eq_strkey(const void* a, const void* b, size_t n) {
 }
 
 /* Content-aware hash / equality for a key of any specialization type. */
-#define MAP_HASH(k)   (_Generic((k), String: map_hash_strkey, default: map_hash_bytes)(&(k), sizeof(k)))
+#define MAP_HASH(hk, k) (_Generic((k), String: map_hash_strkey, default: map_hash_bytes)((hk), &(k), sizeof(k)))
 #define MAP_EQ(a, b)  (_Generic((a), String: map_eq_strkey,   default: map_eq_bytes)(&(a), &(b), sizeof(a)))
 
 /* ───────── Grouping<K,V>: key + bucket (result of GroupBy) ────────── */
@@ -162,6 +154,7 @@ class Map<K, V> {
 
     /* Hash table: stores indices into keys[]/vals[], or -1 (empty) / -2 (tombstone). */
     int* table;
+    cy_hash_key _hkey;  /* this table's random SipHash key (cy_hash.h) */
     int  table_cap;   /* always a power of two */
     int  used;        /* live + tombstones */
     int  _owns_keys;  /* 1 = delete pointer keys on dtor */
@@ -175,7 +168,7 @@ class Map<K, V> {
      *     along the probe chain (so inserts can reuse tombstones)
      * Load factor is capped below 1, so a free/tomb slot always exists. */
     int find_slot(K key) const {
-        uint64_t h = MAP_HASH(key);
+        uint64_t h = MAP_HASH(&this->_hkey, key);
         int mask = this->table_cap - 1;
         int i = (int)(h & (uint64_t)mask);
         int step = 1;
@@ -263,6 +256,7 @@ class Map<K, V> {
      * V* is a pointer-to-collection and vals[i] would lower to Get() sugar.
      * Capacity is zeroed so move-assign ~V on empty slots is a no-op. */
     void init_storage(int cap) {
+        this->_hkey    = cy_hash_new_key();
         this->count    = 0;
         this->capacity = cap > 4 ? cap : 4;
         this->keys     = (K*)malloc(sizeof(K) * this->capacity);

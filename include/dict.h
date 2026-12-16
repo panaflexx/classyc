@@ -852,6 +852,11 @@ C2M_DICT_API DictValue *dict_value_copy(const DictValue *src) {
 #define DICT_MAX_DEPTH 512
 #endif
 
+/* Most keys json() accepts in one object (each level counts on its own). */
+#ifndef DICT_MAX_KEYS
+#define DICT_MAX_KEYS 4096
+#endif
+
 typedef struct {
     const char *buffer;
     size_t buffer_len;
@@ -1229,6 +1234,13 @@ C2M_DICT_API DictValue *dict_parse_object(DictJsonParser *p) {
 
     for (;;) {
         dict_parser_skip_whitespace(p);
+        if (obj->object_value.count >= DICT_MAX_KEYS) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "Object has more than %d keys", DICT_MAX_KEYS);
+            dict_parser_error(p, msg);
+            dict_destroy(obj);
+            return NULL;
+        }
         char *key = dict_parse_json_string(p);
         if (!key) {
             dict_parser_error(p, "Failed to parse object key");

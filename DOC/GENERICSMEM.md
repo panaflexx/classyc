@@ -107,8 +107,12 @@ map[k] = v      // Set
 
 ## Set / Map hashing
 
-* `String` keys/elements: content (FNV / strcmp).  
+* `String` keys/elements: content (keyed SipHash-1-3 / strcmp).  
 * Everything else: raw bytes (scalars by value, pointers by identity).
+* Each table draws its own random 128-bit hash key at construction
+  (`cy_hash_new_key`, include/cy_hash.h), so chosen-key collision
+  flooding doesn't work.  Iteration order doesn't depend on it: it is
+  insertion order.
 
 ---
 
