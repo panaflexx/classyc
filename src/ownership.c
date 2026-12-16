@@ -971,6 +971,10 @@ typedef struct flowctx {
      `!p`): `delete` and `move` null the variable, so testing it afterwards
      reads null, not freed memory (bugs/020). */
   int                 null_test_p;
+  /* `throw` statements a `catch (Exception ...)` of an enclosing `try`
+     always catches: they don't leave the function, so they aren't exits
+     to check for leaks (the handler's path continues; see N_TRY). */
+  VARR (node_t)      *caught_throws;
 } flowctx_t;
 
 /* Emit-or-suppress helpers used by the transfer functions below.
@@ -2780,6 +2784,29 @@ static void mark_return_value_escape (flowctx_t *ctx, node_t expr) {
     }
 }
 
+/* `throw X;` hands the exception object X to the runtime, which the catch
+   handler (or the uncaught-exception path) releases: X's binding escapes
+   here.  Unlike a return this says nothing about the function's result. */
+static void mark_throw_value_escape (flowctx_t *ctx, node_t expr) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() */
+  candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
+  size_t n = VARR_LENGTH (candidate_t, ctx->cands);
+  (void) c2m_ctx;
+  while (expr != NULL
+         && (expr->code == N_CAST || expr->code == N_DETACH || expr->code == N_MOVE))
+    expr = (expr->code == N_CAST) ? NL_EL (expr->u.ops, 1) : NL_HEAD (expr->u.ops);
+  if (expr == NULL || expr->code != N_ID) return;
+  node_t decl = id_resolves_to_decl (expr);
+  for (size_t i = 0; i < n; i++)
+    if (a[i].decl == decl && !a[i].holder_p
+        && (a[i].state == OS_OWNED || ow_maybe_owned_p (a[i].state))) {
+      a[i].state = OS_DETACHED;
+      a[i].escapes_p = 1;
+      a[i].unsafe_escape_p = 1; /* the handler owns it now */
+      record_disposition (ctx, &a[i], POS (expr), "thrown");
+    }
+}
+
 /* Transfer: a `return <expr>;`. */
 static void transfer_return (flowctx_t *ctx, node_t ret) {
   c2m_ctx_t c2m_ctx = ctx->c2m_ctx; /* for POS() macro hygiene */
@@ -3358,7 +3385,20 @@ static void analyze (flowctx_t *ctx, node_t n) {
     /* Control-flow exits / jumps.  v1: emit exit diagnostics at throw the
        same as a return; for break/continue just terminate this path so the
        loop walker takes over.  Goto we conservatively treat as throw-like. */
-    if (n->code == N_THROW) check_exit_state (ctx, POS (n), "this throw");
+    if (n->code == N_THROW) {
+      node_t thrown = NL_EL (n->u.ops, 1);
+      int caught_p = 0;
+      if (ctx->caught_throws != NULL)
+        for (size_t k = 0; k < VARR_LENGTH (node_t, ctx->caught_throws); k++)
+          if (VARR_GET (node_t, ctx->caught_throws, k) == n) caught_p = 1;
+      if (thrown != NULL && thrown->code != N_IGNORE) {
+        analyze (ctx, thrown);
+        /* caught here or not, the exception machinery owns the object
+           now (a handler's variable is released after the handler) */
+        mark_throw_value_escape (ctx, thrown);
+      }
+      if (!caught_p) check_exit_state (ctx, POS (n), "this throw");
+    }
     ctx->dead_p = 1;
     return;
   case N_DELETE:
@@ -3760,6 +3800,11 @@ typedef struct cfg_builder {
   VARR (int)     *label_bbs;
   VARR (node_t)  *goto_targets;
   VARR (int)     *goto_bbs;
+  /* Enclosing `try` bodies, innermost last: per try, three ints (first
+     index into try_handlers, handler count, catches-everything flag). */
+  VARR (int)     *try_frames;
+  VARR (int)     *try_handlers;  /* handler entry BB ids */
+  VARR (node_t)  *caught_throws; /* see flowctx_t */
 } cfg_builder_t;
 
 /* Allocate a fresh BB.  All internal VARRs are created here; state arrays
@@ -4147,10 +4192,21 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     b->curr_bb = -1;
     return;
   case N_THROW:
-    /* Coarse: just terminate the current block and connect to function exit. */
+    /* A throw inside `try` bodies goes to their handlers, innermost first,
+       and leaves the function only when none of them catches everything.
+       (A `throw;` rethrow is in a handler, outside its own try body.) */
     if (b->curr_bb >= 0) {
+      int caught_p = 0;
       bb_emit (b, n);
-      bb_link (b, b->curr_bb, b->cfg->exit_bb, EDGE_FALL);
+      for (size_t f = VARR_LENGTH (int, b->try_frames); f >= 3 && !caught_p; f -= 3) {
+        int first = VARR_GET (int, b->try_frames, f - 3);
+        int count = VARR_GET (int, b->try_frames, f - 2);
+        for (int h = 0; h < count; h++)
+          bb_link (b, b->curr_bb, VARR_GET (int, b->try_handlers, first + h), EDGE_FALL);
+        caught_p = VARR_GET (int, b->try_frames, f - 1);
+      }
+      if (caught_p) VARR_PUSH (node_t, b->caught_throws, n);
+      else bb_link (b, b->curr_bb, b->cfg->exit_bb, EDGE_FALL);
     }
     b->curr_bb = -1;
     return;
@@ -4167,18 +4223,38 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     int entry_bb = b->curr_bb;
     int body_bb  = bb_new (b);
     int merge_bb = bb_new (b);
-    bb_link (b, entry_bb, body_bb, EDGE_FALL);
-    b->curr_bb = body_bb;
-    cfg_build_node (b, NL_EL (n->u.ops, 1));
-    if (b->curr_bb >= 0) bb_link (b, b->curr_bb, merge_bb, EDGE_FALL);
+    /* The handler blocks exist before the body so a `throw` in the body
+       can branch to them. */
+    int first_handler = (int) VARR_LENGTH (int, b->try_handlers), nhandlers = 0, catch_all_p = 0;
     if (catch_list != NULL && catch_list->code == N_LIST)
       for (node_t cat = NL_HEAD (catch_list->u.ops); cat != NULL; cat = NL_NEXT (cat)) {
         int handler_bb = bb_new (b);
         bb_link (b, entry_bb, handler_bb, EDGE_FALL);
-        b->curr_bb = handler_bb;
+        VARR_PUSH (int, b->try_handlers, handler_bb);
+        nhandlers++;
+        node_t sel = cat->code == N_CATCH ? NL_HEAD (cat->u.ops) : NULL;
+        if (sel != NULL && sel->code == N_ID && strcmp (sel->u.s.s, "Exception") == 0)
+          catch_all_p = 1;
+      }
+    bb_link (b, entry_bb, body_bb, EDGE_FALL);
+    VARR_PUSH (int, b->try_frames, first_handler);
+    VARR_PUSH (int, b->try_frames, nhandlers);
+    VARR_PUSH (int, b->try_frames, catch_all_p);
+    b->curr_bb = body_bb;
+    cfg_build_node (b, NL_EL (n->u.ops, 1));
+    VARR_POP (int, b->try_frames);
+    VARR_POP (int, b->try_frames);
+    VARR_POP (int, b->try_frames);
+    if (b->curr_bb >= 0) bb_link (b, b->curr_bb, merge_bb, EDGE_FALL);
+    if (catch_list != NULL && catch_list->code == N_LIST) {
+      int h = 0;
+      for (node_t cat = NL_HEAD (catch_list->u.ops); cat != NULL; cat = NL_NEXT (cat), h++) {
+        b->curr_bb = VARR_GET (int, b->try_handlers, first_handler + h);
         if (cat->code == N_CATCH) cfg_build_node (b, NL_EL (cat->u.ops, 2));
         if (b->curr_bb >= 0) bb_link (b, b->curr_bb, merge_bb, EDGE_FALL);
       }
+    }
+    VARR_TRUNC (int, b->try_handlers, first_handler);
     b->curr_bb = merge_bb;
     return;
   }
@@ -5818,6 +5894,9 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   VARR_CREATE (int, builder.label_bbs,       alloc, 4);
   VARR_CREATE (node_t, builder.goto_targets, alloc, 4);
   VARR_CREATE (int, builder.goto_bbs,        alloc, 4);
+  VARR_CREATE (int, builder.try_frames,      alloc, 6);
+  VARR_CREATE (int, builder.try_handlers,    alloc, 4);
+  VARR_CREATE (node_t, builder.caught_throws, alloc, 4);
   /* Entry first, then exit (so exit_bb id is stable for early returns). */
   cfg.entry_bb = bb_new (&builder);
   cfg.exit_bb  = bb_new (&builder);
@@ -5836,6 +5915,8 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   VARR_DESTROY (int, builder.loop_breaks);
   VARR_DESTROY (int, builder.switch_heads);
   VARR_DESTROY (int, builder.switch_dflts);
+  VARR_DESTROY (int, builder.try_frames);
+  VARR_DESTROY (int, builder.try_handlers);
 
   /* ---- Run analysis ---- */
   ctx.c2m_ctx   = c2m_ctx;
@@ -5854,6 +5935,7 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   ctx.returns_release_fn_inline = NULL;
   ctx.body_has_goto_p = subtree_has_goto_p (FUNC_DEF_BLOCK (func_def));
   ctx.null_test_p = 0;
+  ctx.caught_throws = builder.caught_throws;
 
   if (verbose_p) cfg_dump (&cfg);
   cfg_dataflow (&ctx, &cfg);
@@ -5872,6 +5954,7 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
     emit_ownership_report (&ctx, func_def, cands);
 
   cfg_destroy (&cfg);
+  VARR_DESTROY (node_t, builder.caught_throws);
   VARR_DESTROY (candidate_t, cands);
 }
 
