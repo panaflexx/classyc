@@ -6,23 +6,63 @@ standard.
 
 ## file.h
 
+Files, directories and paths. Every result is a `String` (nothing to
+free); methods that can fail return 0, or -1 with `errno` set.
+
 ```c
 File.WriteText(path, "one\ntwo\n");        // static one-liners
 File.AppendText(path, "three\n");
-File.Exists(path);   File.RemoveFile(path);
-char *text = File.ReadText(path);          // malloc'd: free() it
+String text = File.ReadText(path);         // null when it can't be read
+File.Exists(p);  File.IsFile(p);  File.IsDir(p);
+File.SizeOf(p);  File.ModTime(p);          // bytes; ns since the epoch (0: missing)
+File.Copy(a, b);  File.Rename(a, b);  File.RemoveFile(p);
 
-File *f = File.Open(path, "r");            // NULL on failure
+File *f = File.Open(path, "r");            // always an object: check f.Ok()
 defer delete f;                            // closes
-f.Size();
-char *all = f.ReadAll();                   // malloc'd: free() it
-char *line = f.ReadLine();
-f.Write(text);                             // 0, or -1 on error
+String all = f.ReadAll();
+String line = f.ReadLine();                // null at the end; \n / \r\n removed
+f.Write(text);  f.WriteLn(text);           // 0, or -1 on error
 f.EachLine(callback, &ctx);                // int callback(char *line, int lineno, void *ctx); return 0 to stop
+
+Dir.CreateAll("build/debug");              // mkdir -p
+auto names = Dir.Entries("src");           // sorted, without . and ..
+Dir.RemoveAll("build");                    // rm -r; links are removed, not followed
+Dir.Current();  Dir.Change(p);
+
+Path.Join("src", "main.cy")                // "src/main.cy"
+Path.DirName(p)  Path.BaseName(p)  Path.Extension(p)  Path.Stem(p)
+Path.ChangeExtension("a/b.cy", ".o")       // "a/b.o"
+Path.Normalize("a/./b/../c")               // "a/c" (lexical)
+Path.Absolute(p)  Path.Relative(p, base)
+Path.Match("src/**/*.cy", "src/x/y.cy")    // ** spans directories; * skips dotfiles
+auto hits = Path.Glob(".", "src/**/*.cy"); // sorted paths relative to the base
 ```
 
-Results are `char *`, not String: keep them as `char *` and `free` them
-(gotcha 11). `examples/classy-file.cy` and `classy-file2.cy` show the API.
+`examples/classy-file.cy` and `classy-file2.cy` show the API;
+`sketch/file/file-api.cy` tests all of it.
+
+## toml.h
+
+A TOML 1.0 reader and writer. A document is a tree of `TomlValue`:
+tables keep their keys in file order and own their values.
+
+```c
+TomlValue *doc = Toml.ParseFile("cyproj.toml");   // throws TomlError (Row, Column)
+defer delete doc;
+String name = doc.GetString("name", "app");        // dotted paths, with a default
+long   opt  = doc.GetInt("compiler.opt", 0);
+bool   dbg  = doc.GetBool("profile.debug.debug", false);
+auto   libs = doc.GetStrings("link.libs");         // List<String>
+TomlValue *t = doc.Get("target");                  // null when absent
+t.Count();  t.At(0);  t.Key("name");
+for (auto key, v in doc.Get("link").Fields) ...
+doc.Put("version", TomlValue.NewString("0.2.0"));
+String text = doc.ToToml();                        // write it back
+```
+
+Dates and times are kept as text (`TomlDateTime`). A key that itself
+contains a dot is reached with `Key(k)` one level at a time.
+`sketch/toml/toml-basic.cy` tests it.
 
 ## sqlite.h (`-l sqlite3`)
 

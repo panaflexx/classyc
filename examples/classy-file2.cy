@@ -135,9 +135,8 @@ int main() {
 
     /* ── 5. Load the JSON report back and print it ─────────────── */
     {
-        char *raw = File.ReadText(REPORT_PATH);    /* static one-liner; we free it */
+        String raw = File.ReadText(REPORT_PATH);   /* static one-liner: a String */
         dict  rep  = json(raw);
-        free(raw);
 
         printf("\nLoaded report (JSON round-trip):\n");
         printf("  %s\n", rep.Json());
@@ -156,11 +155,10 @@ int main() {
         File *f = File.Open(NOTES_PATH, "r");
         defer delete f;
 
-        char *full = f->ReadAll();
+        String full = f->ReadAll();
         printf("\nFull file after append (%ld bytes):\n", f->Size());
         printf("─────────────────────────\n%s", full);
         printf("─────────────────────────\n");
-        free(full);
     }
 
     /* ── housekeeping ────────────────────────────────────────────── */

@@ -134,19 +134,16 @@ int main() {
         File *f = File.Open(path, "r");
         defer delete f;
         check(f.Ok() == 1 && f.Size() == 11, "File.Open() / Ok() / Size()");
-        char *line1 = f.ReadLine();
-        check(line1 != 0 && strcmp(line1, "alpha") == 0, "File.ReadLine()");
-        free(line1);
+        String line1 = f.ReadLine();
+        check(line1 == "alpha", "File.ReadLine()");
         check(f.Pos() == 6 && f.Seek(0, 0) == 0, "File.Pos() / Seek()");
-        char *all = f.ReadAll();
-        check(all != 0 && strcmp(all, "alpha\nbeta\n") == 0, "File.ReadAll()");
-        free(all);
+        String all = f.ReadAll();
+        check(all == "alpha\nbeta\n", "File.ReadAll()");
         check(f.Eof() == 1, "File.Eof()");
         f.Close();
     }
-    char *rt = File.ReadText(path);
-    check(rt != 0 && strcmp(rt, "alpha\nbeta\n") == 0, "File.ReadText()");
-    free(rt);
+    String rt = File.ReadText(path);
+    check(rt == "alpha\nbeta\n", "File.ReadText()");
     check(File.RemoveFile(path) == 0 && File.Exists(path) == 0, "File.RemoveFile()");
 
     printf("\n=== %d passed, %d failed ===\n", passed, failed);

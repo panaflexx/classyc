@@ -6,7 +6,7 @@
  *   3.  File.read_text (static)   — slurp without an open handle
  *   4.  File.open + read_all      — instance open, bulk read
  *   5.  json() integration        — parse the JSON into a dict and query keys
- *   6.  read_line                 — iterate line-by-line with explicit free
+ *   6.  read_line                 — iterate line-by-line (Strings: no free)
  *   7.  each_line callback        — streaming, count all lines
  *   8.  each_line stop-early      — callback returns 0 to abort mid-file
  *   9.  each_chunk callback       — chunk bytes sum == file size
@@ -100,11 +100,10 @@ int main() {
 
     /* ── 3. Static read_text ──────────────────────────────────────── */
     printf("\n-- 3. static read_text --\n");
-    char *raw = File.ReadText(JSON_PATH);
-    check(raw != 0,                        "3a  read_text non-null");
+    String raw = File.ReadText(JSON_PATH);
+    check(raw != null,                     "3a  read_text non-null");
     check((int)strlen(raw) > 20,           "3b  read_text has content");
-    check(File.ReadText("/no/such") == 0, "3c  read_text bad path == null");
-    free(raw);
+    check(File.ReadText("/no/such") == null, "3c  read_text bad path == null");
 
     /* ── 4. Instance open + read_all ──────────────────────────────── */
     printf("\n-- 4. open + size + read_all --\n");
@@ -116,12 +115,11 @@ int main() {
         check(f->Size() > 20,          "4b  size() > 20 bytes");
         check(f->Pos() == 0,           "4c  initial pos == 0");
 
-        char *text = f->ReadAll();
-        check(text != 0,               "4d  read_all non-null");
+        String text = f->ReadAll();
+        check(text != null,            "4d  read_all non-null");
         check((int)strlen(text) > 20,  "4e  read_all has content");
         /* After read_all the position is at EOF */
         check(f->Pos() == f->Size(),   "4f  pos == size after read_all");
-        free(text);
     }
 
     /* ── 5. json() integration ────────────────────────────────────── */
@@ -130,13 +128,12 @@ int main() {
         File *f = File.Open(JSON_PATH, "r");
         defer delete f;
 
-        /* read_all returns a malloc'd char *: we hand it to json() (which
-           only reads it) and then free it ourselves. */
-        char *text = f->ReadAll();
-        check(text != 0,               "5a  read text for json()");
+        /* ReadAll returns a String: json() only reads it, and it is
+           released at the end of the block. */
+        String text = f->ReadAll();
+        check(text != null,            "5a  read text for json()");
 
         dict data = json(text);
-        free(text);
 
         check(data != 0,               "5b  json() returned non-null dict");
         check("language" in data,      "5c  key 'language' present");
@@ -159,15 +156,14 @@ int main() {
         defer delete f;
 
         int lcount = 0;
-        char *line;
-        while ((line = f->ReadLine()) != 0) {
+        String line;
+        while ((line = f->ReadLine()) != null) {
             lcount = lcount + 1;
-            free(line);
         }
         /* JSON has 8 newline-terminated lines */
         check(lcount == 8,             "6a  read_line: 8 lines total");
         check(f->Eof(),                "6b  eof() after last read_line");
-        check(f->ReadLine() == 0,     "6c  read_line at EOF returns null");
+        check(f->ReadLine() == null,  "6c  read_line at EOF returns null");
     }
 
     /* ── 7. each_line — full iteration ───────────────────────────── */
@@ -289,8 +285,8 @@ int main() {
         defer delete bad;
 
         check(!bad->Ok(),              "13a bad path: ok()==0");
-        check(bad->ReadAll() == 0,    "13b bad path: read_all==null");
-        check(bad->ReadLine() == 0,   "13c bad path: read_line==null");
+        check(bad->ReadAll() == null,  "13b bad path: read_all==null");
+        check(bad->ReadLine() == null, "13c bad path: read_line==null");
         check(bad->Size() == -1,       "13d bad path: size==-1");
         check(bad->Pos()  == -1,       "13e bad path: pos==-1");
         /* write on bad handle is a safe no-op */

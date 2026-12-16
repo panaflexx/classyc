@@ -72,8 +72,8 @@ class Customer {
    the customer's `id`.  Returns the populated map; the caller owns it (we use
    an `owned` binding in main).  Prints a progress line for visibility. */
 Map<int, Customer*>* load_customers(char *path) {
-    char *text = File.ReadText(path);
-    if (!text) {
+    String text = File.ReadText(path);
+    if (text == null) {
         printf("FATAL: could not read %s\n", path);
         return 0;
     }
@@ -84,7 +84,6 @@ Map<int, Customer*>* load_customers(char *path) {
        Customer objects) we delete it here — the customers keep their own
        copies, so nothing dangles. */
     dict d = json(text);
-    free(text);
     defer delete d;
 
     /* `.ownsValues()` flips the value-ownership flag: releasing the map runs

@@ -111,10 +111,9 @@ class WordBag {
 /* Load a file from disk into a WordBag. */
 WordBag* load_file(String name, char* path) {
     WordBag* bag = new WordBag(name);
-    char* text = File.ReadText(path);
-    if (text != NULL) {
+    String text = File.ReadText(path);
+    if (text != null) {
         bag->Ingest(text);
-        free(text);
     } else {
         printf("   (warning: could not read %s)\n", path);
     }

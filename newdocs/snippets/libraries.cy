@@ -13,9 +13,8 @@ int main() {
     File.WriteText(path, "one\ntwo\n");
     File.AppendText(path, "three\n");
     File *f = File.Open(path, "r");
-    char *all = f.ReadAll();                   /* a malloc'd char *: free it */
+    String all = f.ReadAll();                  /* a String: nothing to free */
     printf("%ld bytes, exists %d:\n%s", f.Size(), File.Exists(path), all);
-    free(all);
     delete f;
     File.RemoveFile(path);
 
