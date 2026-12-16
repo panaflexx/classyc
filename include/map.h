@@ -247,6 +247,9 @@ class Map<K, V> {
     /* Keep the table below a 0.7 load factor (integer math: used+1 >= cap*0.7).
      * Full arrays with holes are compacted rather than grown. */
     void ensure_table() {
+        /* A Map / Set class field is zero-initialized, not constructed:
+           set it up on first insert (hash key, storage, owned flags). */
+        if (this->capacity == 0) this->init_storage(4);
         if (this->holes > 0 && this->top == this->capacity) this->compact();
         if (this->table_cap == 0 || (this->used + 1) * 10 >= this->table_cap * 7)
             this->grow_table();
@@ -300,9 +303,9 @@ class Map<K, V> {
     ~Map() {
         for (int i = 0; i < this->top; i++) {
             if (*(this->dead + i)) continue;
-            if (this->_owns_keys && is_pointer<K>()) delete *(this->keys + i);
+            if ((this->_owns_keys || __owns(0)) && is_pointer<K>()) delete *(this->keys + i);
             else                                     __destroy(*(this->keys + i));
-            if (this->_owns_vals && is_pointer<V>()) delete *(this->vals + i);
+            if ((this->_owns_vals || __owns(1)) && is_pointer<V>()) delete *(this->vals + i);
             else                                     __destroy(*(this->vals + i));
         }
         if (this->keys)  free((void*)this->keys);
@@ -419,13 +422,13 @@ class Map<K, V> {
             memcpy(&stored, (void*)(this->keys + i), sizeof(K));
             if (stored != NULL) free(stored);
         }
-        if (this->_owns_keys && is_pointer<K>() && !k_is_str) delete *(this->keys + i);
+        if ((this->_owns_keys || __owns(0)) && is_pointer<K>() && !k_is_str) delete *(this->keys + i);
         else                                                  __destroy(*(this->keys + i));
     }
 
     /* Destroy one value slot. */
     void destroy_val_at(int i) {
-        if (this->_owns_vals && is_pointer<V>()) delete *(this->vals + i);
+        if ((this->_owns_vals || __owns(1)) && is_pointer<V>()) delete *(this->vals + i);
         else                                     __destroy(*(this->vals + i));
     }
 
@@ -440,7 +443,7 @@ class Map<K, V> {
         int idx = this->table[slot];    /* -1 empty or -2 tombstone */
         if (this->top == this->capacity) {
             int old_cap = this->capacity;
-            this->capacity *= 2;
+            this->capacity = this->capacity > 0 ? this->capacity * 2 : 4;
             this->keys = (K*)realloc((void*)this->keys, sizeof(K) * this->capacity);
             this->vals = (V*)realloc((void*)this->vals, sizeof(V) * this->capacity);
             this->dead = (unsigned char*)realloc((void*)this->dead, (size_t)this->capacity);

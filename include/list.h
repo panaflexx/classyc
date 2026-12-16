@@ -186,10 +186,12 @@ class List<T> {
      *
      * is_pointer<T>() is a compiler intrinsic that returns 1 if T is a pointer
      * type, 0 otherwise. Combined with the _owns_ptrs flag, this enables automatic
-     * deletion of owned pointer elements. */
+     * deletion of owned pointer elements.  __owns(0) is checked as well: a
+     * List<owned T*> class field is zero-initialized, not constructed, so
+     * its flag is never set. */
     ~List() {
         for (int i = 0; i < this->length; i++) {
-            if (this->_owns_ptrs && is_pointer<T>()) {
+            if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) {
                 delete *(this->data + i);
             } else {
                 __destroy(*(this->data + i));
@@ -338,7 +340,7 @@ class List<T> {
             if (__owns(0)) delete item;   /* List<owned T*>: we took it, so release it */
             throw new OutOfBoundsException("Set oob");
         }
-        if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + index);
+        if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
         *(this->data + index) = move item;
         __adopt(*(this->data + index));
@@ -415,7 +417,7 @@ class List<T> {
     void RemoveAt(int index) {
         if (index < 0 || index >= this->length)
             throw new OutOfBoundsException("RemoveAt oob");
-        if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + index);
+        if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
         if (index < this->length - 1) {
             memmove((void*)(this->data + index), (void*)(this->data + index + 1),
@@ -435,7 +437,7 @@ class List<T> {
 
     void Clear() {
         for (int i = 0; i < this->length; i++) {
-            if (this->_owns_ptrs && is_pointer<T>()) delete *(this->data + i);
+            if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->data + i);
             else __destroy(*(this->data + i));
         }
         if (this->data && this->length > 0)

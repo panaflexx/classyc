@@ -161,6 +161,9 @@ class Set<T> {
     /* Keep the table below a 0.7 load factor (integer math: used+1 >= cap*0.7).
      * A full array with holes is compacted rather than grown. */
     void ensure_table() {
+        /* A Map / Set class field is zero-initialized, not constructed:
+           set it up on first insert (hash key, storage, owned flags). */
+        if (this->capacity == 0) this->init_storage(4);
         if (this->holes > 0 && this->top == this->capacity) this->compact();
         if (this->table_cap == 0 || (this->used + 1) * 10 >= this->table_cap * 7)
             this->grow_table();
@@ -207,7 +210,7 @@ class Set<T> {
     /* Destroy element i: delete an owned pointer, else free what a by-value
      * element owns. */
     void destroy_at(int i) {
-        if (this->_owns_ptrs && is_pointer<T>()) delete *(this->dense + i);
+        if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->dense + i);
         else __destroy(*(this->dense + i));
     }
 
@@ -253,7 +256,7 @@ class Set<T> {
 
         if (this->top == this->capacity) {
             int old_cap = this->capacity;
-            this->capacity *= 2;
+            this->capacity = this->capacity > 0 ? this->capacity * 2 : 4;
             this->dense = (T*)realloc((void*)this->dense, sizeof(T) * this->capacity);
             this->dead = (unsigned char*)realloc((void*)this->dead, (size_t)this->capacity);
             if (this->dead) memset((void*)(this->dead + old_cap), 0, (size_t)(this->capacity - old_cap));
