@@ -1,0 +1,14 @@
+# cyborg builds itself:  cd src/cyborg && cyborg build --release
+# bootstrap (no cyborg yet):
+#   ./classyc-aot.sh -I include -I src/cyborg src/cyborg/cyborg.cy -o bin/cyborg
+name = "cyborg"
+version = "0.1.0"
+sources = ["cyborg.cy"]
+includes = ["../../include", "."]
+
+[profile.release]
+opt = 2
+debug = false
+
+[steps]
+post_build = []

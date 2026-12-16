@@ -1,6 +1,6 @@
 # `cyborg` & `cyproj` — Project & Build Tool Design
 
-Status: **Draft design (2026-12-13)**
+Status: **Phase 1 implemented (2026-12-16)**: see section 7 for what exists.
 
 `cyborg` is ClassyC's meta-build and project runner. It reads a single declarative
 TOML project manifest (`cyproj.toml` or `<name>.cyproj`), resolves optional URL
@@ -63,6 +63,7 @@ otherwise `main.cy` (or `*.cy` in the project root excluding `tests/`).
 name = "arcade"
 version = "0.1.0"
 kind = "exe"                    # exe | lib | test  (default: exe)
+lib_type = "static"             # lib only: static (libNAME.a) | shared (libNAME.so / .dylib)
 entry = "src/main.cy"           # optional; used for single-entry / docs
 sources = ["src/**/*.cy", "vendor/sqlite3.c"]
 exclude = ["src/**/*_test.cy"]
@@ -151,6 +152,43 @@ kind = "test"
 sources = ["tests/**/*.cy"]
 uses = ["core"]
 ```
+
+### Libraries and `[deps]`
+
+`kind = "lib"` builds `lib<name>.a` from the project's sources, or with
+`lib_type = "shared"` a `lib<name>.so` (`.dylib` on macOS). A library holds
+only the project's own code: the ClassyC AOT runtime is linked once, into the
+executable, so a program has one string arena and one exception state.
+
+- **Static** (the default) works everywhere. The archive doesn't record what it
+  links against, so the library's `[link]` settings are carried over to every
+  project that depends on it.
+- **Shared** is linked with `-Bsymbolic` (b2obj's PC-relative references need
+  the library's own symbols to bind locally) and leaves the runtime symbols
+  undefined, to be found in the executable, which is linked with `-rdynamic`.
+  Dependents get an rpath to the library's build directory. Only native
+  executables can load one: the JIT has no AOT runtime to give it.
+
+A project uses a library through `[deps]`:
+
+```toml
+[deps]
+core = { path = "../core" }     # or: core = "../core"
+```
+
+The path is a directory holding a manifest, or a manifest file. Dependencies
+are loaded recursively with the dependent's profile; a cycle, or a dependency
+that isn't `kind = "lib"`, is an error. Then:
+
+- `includes` (and the root) of every dependency, direct or not, are added to
+  the dependent's include path, and their headers count for the dependent's
+  rebuild checks.
+- `cyborg build` builds each dependency (once, dependencies first) in its own
+  `.cyborg/build/<profile>/`, then links the libraries, dependents before
+  dependencies, with their `[link]` settings.
+- `cyborg run` (JIT) compiles the dependencies' sources along with the
+  program's.
+- `cyborg run` in a library is an error: there is nothing to run.
 
 ### Vendored `.c` files
 
@@ -299,15 +337,39 @@ All build artifacts live under `.cyborg/` (gitignored):
 
 ## 7. Implementation plan (in ClassyC)
 
-`cyborg` can be built in ClassyC itself under `tools/cyborg/` and compiled AOT
-to `bin/cyborg`, reusing the bundled headers:
+`cyborg` is written in ClassyC under `src/cyborg/` and builds itself
+(`src/cyborg/cyproj.toml`). With no `bin/cyborg` yet, bootstrap it once:
+
+```sh
+./classyc-aot.sh -I include -I src/cyborg src/cyborg/cyborg.cy -o bin/cyborg
+cd src/cyborg && ../../bin/cyborg build --release   # then copy the result to bin/
+```
+
+| File | Role |
+|------|------|
+| `include/toml.h` | TOML 1.0 reader/writer (header-only, reusable) |
+| `include/file.h` | `File`, `Dir`, `Path` (globs with `**`), all String results |
+| `src/cyborg/proc.h` | fork/exec, captured output, the parallel `JobPool` |
+| `src/cyborg/toolchain.h` | finds classyc, b2obj, headers and runtime (repo or installed layout) |
+| `src/cyborg/manifest.h` | manifest discovery, defaults, profiles, `[link.<os>]`, pkg-config, single-file `//#` directives |
+| `src/cyborg/build.h` | incremental AOT: cached runtime objects, per-TU `.deps` (include scan + flags), parallel compiles, link stamp |
+| `src/cyborg/cyborg.cy` | the CLI: `init`, `run` (JIT or `--aot`), `build`, `info`, `clean` |
+
+**Done:** Phase 1, plus from later phases the per-TU header dependency
+tracking, `kind = "lib"` (static and shared) and `[deps]` by path (3), and
+`[steps]` pre/post build and the single-file `//#link` / `//#pkg-config`
+directives (4). **Not yet:** `[fetch.*]` and trust (2), `cyborg test`,
+`[[target]]`, `[deps]` from git or a URL, LSP reading the manifest (3),
+`build.cy` (4), installing a library's headers.
+
+The design originally reused these bundled headers:
 
 - `cstring.h`, `list.h`, `map.h`, `set.h` — paths, globs, dep tables
 - `file.h` — reading/writing manifests, `.deps`, cache files
 - `httpclient.h` — HTTPS/HTTP downloads for `[fetch.*]`
 - `dict.h` — `trust.json` / optional JSON metadata
-- Compact TOML parser (~250 lines: tables, dotted keys, arrays, strings, ints,
-  bools, `#` comments, `[[target]]`) + self-contained SHA-256 (~90 lines)
+- `toml.h` (the full TOML 1.0 grammar rather than a subset) + a
+  self-contained SHA-256 for Phase 2
 
 ### Phased rollout
 1. **Phase 1 — Core build & run**: TOML parser, `init`, `run` (JIT), `build`

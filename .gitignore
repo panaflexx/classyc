@@ -68,3 +68,6 @@ bin/
 build/
 build-user/
 .cache/
+
+# cyborg build output
+.cyborg/
