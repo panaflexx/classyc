@@ -1169,6 +1169,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
 
     /* Section symbols (local) for .text, .data, .bss, .mir.addrpool */
     size_t addrpool_sec_sym_idx = 0;
+    size_t abbrev_sec_sym_idx = 0, line_sec_sym_idx = 0, frame_sec_sym_idx = 0;
     {
         Elf64_Sym s = {0};
         s.st_info = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
@@ -1184,6 +1185,18 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
 
         s.st_shndx = SEC_ADDRPOOL;
         addrpool_sec_sym_idx = n_syms;
+        SYMTAB_PUSH(s);
+
+        /* debug sections, for the 32-bit section offsets in DWARF (the
+           linker concatenates each object's .debug_* sections) */
+        s.st_shndx = SEC_DEBUG_ABBREV;
+        abbrev_sec_sym_idx = n_syms;
+        SYMTAB_PUSH(s);
+        s.st_shndx = SEC_DEBUG_LINE;
+        line_sec_sym_idx = n_syms;
+        SYMTAB_PUSH(s);
+        s.st_shndx = SEC_DEBUG_FRAME;
+        frame_sec_sym_idx = n_syms;
         SYMTAB_PUSH(s);
     }
 
@@ -1485,7 +1498,9 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
     size_t n_frame_relocs = 0;
 
     /* DWARF relocation tracking: records (offset_in_dwarf_section, addend_in_text, is_line) */
-    typedef struct { size_t offset; int64_t addend; int in_line; /* 0=.debug_info, 1=.debug_line */ } dwarf_reloc_t;
+    /* KIND 0: an 8-byte address in .text; 1 / 2: a 4-byte offset into this
+       object's .debug_abbrev / .debug_line */
+    typedef struct { size_t offset; int64_t addend; int in_line; /* 0=.debug_info, 1=.debug_line */ int kind; } dwarf_reloc_t;
     dwarf_reloc_t *dw_relocs = NULL;
     size_t n_dw_relocs = 0, cap_dw_relocs = 0;
     #define DW_RELOC_PUSH(off, add, sect) do { \
@@ -1493,7 +1508,11 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
             cap_dw_relocs = cap_dw_relocs ? cap_dw_relocs * 2 : 32; \
             dw_relocs = realloc(dw_relocs, cap_dw_relocs * sizeof(dwarf_reloc_t)); \
         } \
-        dw_relocs[n_dw_relocs++] = (dwarf_reloc_t){(off), (add), (sect)}; \
+        dw_relocs[n_dw_relocs++] = (dwarf_reloc_t){(off), (add), (sect), 0}; \
+    } while(0)
+    #define DW_RELOC32_PUSH(off, which) do { \
+        DW_RELOC_PUSH((off), 0, 0); \
+        dw_relocs[n_dw_relocs - 1].kind = (which); \
     } while(0)
 
 #if !MIR_NO_DBINFO
@@ -1550,6 +1569,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         dwbuf_uleb(&dw_abbrev, DW_TAG_formal_parameter);
         dwbuf_u8(&dw_abbrev, DW_CHILDREN_no);
         dwbuf_uleb(&dw_abbrev, DW_AT_name);      dwbuf_uleb(&dw_abbrev, DW_FORM_string);
+        dwbuf_uleb(&dw_abbrev, DW_AT_decl_file); dwbuf_uleb(&dw_abbrev, DW_FORM_udata);
         dwbuf_uleb(&dw_abbrev, DW_AT_decl_line); dwbuf_uleb(&dw_abbrev, DW_FORM_udata);
         dwbuf_uleb(&dw_abbrev, DW_AT_type);      dwbuf_uleb(&dw_abbrev, DW_FORM_ref4);
         dwbuf_uleb(&dw_abbrev, DW_AT_location);  dwbuf_uleb(&dw_abbrev, DW_FORM_exprloc);
@@ -1560,6 +1580,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         dwbuf_uleb(&dw_abbrev, DW_TAG_variable);
         dwbuf_u8(&dw_abbrev, DW_CHILDREN_no);
         dwbuf_uleb(&dw_abbrev, DW_AT_name);      dwbuf_uleb(&dw_abbrev, DW_FORM_string);
+        dwbuf_uleb(&dw_abbrev, DW_AT_decl_file); dwbuf_uleb(&dw_abbrev, DW_FORM_udata);
         dwbuf_uleb(&dw_abbrev, DW_AT_decl_line); dwbuf_uleb(&dw_abbrev, DW_FORM_udata);
         dwbuf_uleb(&dw_abbrev, DW_AT_type);      dwbuf_uleb(&dw_abbrev, DW_FORM_ref4);
         dwbuf_uleb(&dw_abbrev, DW_AT_location);  dwbuf_uleb(&dw_abbrev, DW_FORM_exprloc);
@@ -1688,6 +1709,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         size_t cu_start = dw_info.len;
         dwbuf_u32(&dw_info, 0); /* unit_length placeholder */
         dwbuf_u16(&dw_info, 4); /* DWARF version 4 */
+        DW_RELOC32_PUSH(dw_info.len, 1);
         dwbuf_u32(&dw_info, 0); /* debug_abbrev_offset */
         dwbuf_u8(&dw_info, 8);  /* address_size = 8 (x86_64) */
 
@@ -1695,16 +1717,8 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         dwbuf_uleb(&dw_info, 1); /* abbrev code 1 */
         dwbuf_str(&dw_info, "classyc (MIR)"); /* DW_AT_producer */
         dwbuf_u16(&dw_info, DW_LANG_C11); /* DW_AT_language */
-        /* DW_AT_name: use first real source file */
-        const char *cu_name = mod->num_source_files >= 1 ? mod->source_files[1] : "<unknown>";
-        /* Skip "<environment>" if there are more files */
-        for (uint32_t fi = 1; fi <= mod->num_source_files; fi++) {
-            if (mod->source_files[fi] != NULL && mod->source_files[fi][0] != '<') {
-                cu_name = mod->source_files[fi];
-                break;
-            }
-        }
-        dwbuf_str(&dw_info, cu_name);
+        /* DW_AT_name: the main source file (see dwarf_cu_name) */
+        dwbuf_str(&dw_info, dwarf_cu_name(mod));
         { /* DW_AT_comp_dir */
             char cwd[1024];
             if (getcwd(cwd, sizeof(cwd)) == NULL) strcpy(cwd, ".");
@@ -1715,7 +1729,9 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         dwbuf_u64(&dw_info, 0);
         /* DW_AT_high_pc = text_size (length form — not an address, no reloc needed) */
         dwbuf_u64(&dw_info, text_size);
-        /* DW_AT_stmt_list = 0 (offset into .debug_line) */
+        /* DW_AT_stmt_list = 0 (offset into .debug_line), relocated: in a
+           linked program each object's line table sits elsewhere */
+        DW_RELOC32_PUSH(dw_info.len, 2);
         dwbuf_u32(&dw_info, 0);
 
         /* ---- Type DIEs ----
@@ -1839,7 +1855,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
             dwbuf_uleb(&dw_info, 1); /* exprloc length */
             dwbuf_u8(&dw_info, DW_OP_call_frame_cfa);
             /* DW_AT_decl_file */
-            dwbuf_uleb(&dw_info, 1); /* file index 1 */
+            dwbuf_uleb(&dw_info, dwarf_func_file(func));
             /* DW_AT_decl_line — find first source line from insns */
             {
                 uint32_t first_line = 0;
@@ -1847,7 +1863,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
                      insn != NULL; insn = DLIST_NEXT(MIR_insn_t, insn)) {
                     if (insn->source_line != 0) { first_line = insn->source_line; break; }
                 }
-                dwbuf_uleb(&dw_info, first_line);
+                dwbuf_uleb(&dw_info, dwarf_func_decl_line(func, first_line));
             }
             /* DW_AT_external = flag_present (implicit true) */
 
@@ -1859,6 +1875,7 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
                     /* Use abbrev 3 for params, abbrev 4 for vars */
                     dwbuf_uleb(&dw_info, v->is_param ? 3 : 4);
                     dwbuf_str(&dw_info, v->source_name); /* DW_AT_name */
+                    dwbuf_uleb(&dw_info, v->decl_file_id != 0 ? v->decl_file_id : dwarf_func_file(func)); /* DW_AT_decl_file */
                     dwbuf_uleb(&dw_info, v->decl_line); /* DW_AT_decl_line */
                     TYPE_REF(v->type_id); /* DW_AT_type (patched below) */
                     /* DW_AT_location.
@@ -2014,6 +2031,16 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
                 uint32_t cur_line = 1; /* DWARF line state machine starts at line 1 */
                 uint16_t cur_file = first_file;
 
+                /* The prologue has no MIR insns, so no row: give it the
+                   declaration line, and gdb stops at the body's first row. */
+                if (lm->entries[0].pc_offset > 0) {
+                    uint32_t decl = dwarf_func_decl_line(func, first_line);
+                    dwbuf_u8(&dw_line, DW_LNS_advance_line);
+                    dwbuf_sleb(&dw_line, (int64_t)decl - 1);
+                    dwbuf_u8(&dw_line, DW_LNS_copy);
+                    cur_line = decl;
+                }
+
                 for (uint32_t li = 0; li < lm->num_entries; li++) {
                     MIR_line_map_entry_t *e = &lm->entries[li];
                     /* Skip duplicate line entries at same PC */
@@ -2133,11 +2160,20 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         for (size_t i = 0; i < n_dw_relocs; i++) {
             Elf64_Rela r = {0};
             r.r_offset = dw_relocs[i].offset;
+            if (dw_relocs[i].kind != 0) {
+                size_t sec_sym = dw_relocs[i].kind == 1 ? abbrev_sec_sym_idx : line_sec_sym_idx;
+#if defined(__aarch64__)
+                r.r_info = ELF64_R_INFO(sec_sym, R_AARCH64_ABS32);
+#else
+                r.r_info = ELF64_R_INFO(sec_sym, R_X86_64_32);
+#endif
+            } else {
 #if defined(__aarch64__)
             r.r_info = ELF64_R_INFO(text_sym_idx, R_AARCH64_ABS64);
 #else
             r.r_info = ELF64_R_INFO(text_sym_idx, R_X86_64_64);
 #endif
+            }
             r.r_addend = dw_relocs[i].addend;
             if (dw_relocs[i].in_line)
                 rela_dbline[dl_idx++] = r;
@@ -2147,11 +2183,19 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         for (size_t i = 0; i < n_frame_relocs; i++) {
             Elf64_Rela r = {0};
             r.r_offset = frame_relocs[i].offset;
+            if (frame_relocs[i].cie_ptr) {
+#if defined(__aarch64__)
+                r.r_info = ELF64_R_INFO (frame_sec_sym_idx, R_AARCH64_ABS32);
+#else
+                r.r_info = ELF64_R_INFO (frame_sec_sym_idx, R_X86_64_32);
+#endif
+            } else {
 #if defined(__aarch64__)
             r.r_info = ELF64_R_INFO (text_sym_idx, R_AARCH64_ABS64);
 #else
             r.r_info = ELF64_R_INFO (text_sym_idx, R_X86_64_64);
 #endif
+            }
             r.r_addend = frame_relocs[i].addend;
             rela_dbframe[i] = r;
         }

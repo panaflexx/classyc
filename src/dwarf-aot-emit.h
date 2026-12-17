@@ -115,7 +115,8 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
     dwarf_emit_debug_frame(ff, n_funcs, &out->frame, &fr, &nfr);
     free(ff);
     for (size_t i = 0; i < nfr; i++)
-      DA_RELOC(fr[i].offset, fr[i].addend, 2);
+      if (!fr[i].cie_ptr) /* Mach-O keeps DWARF per object: no CIE relocs */
+        DA_RELOC(fr[i].offset, fr[i].addend, 2);
     free(fr);
   }
 
@@ -158,6 +159,7 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
 
   dwbuf_uleb(dw_abbrev, 3); dwbuf_uleb(dw_abbrev, DW_TAG_formal_parameter); dwbuf_u8(dw_abbrev, DW_CHILDREN_no);
   dwbuf_uleb(dw_abbrev, DW_AT_name); dwbuf_uleb(dw_abbrev, DW_FORM_string);
+  dwbuf_uleb(dw_abbrev, DW_AT_decl_file); dwbuf_uleb(dw_abbrev, DW_FORM_udata);
   dwbuf_uleb(dw_abbrev, DW_AT_decl_line); dwbuf_uleb(dw_abbrev, DW_FORM_udata);
   dwbuf_uleb(dw_abbrev, DW_AT_type); dwbuf_uleb(dw_abbrev, DW_FORM_ref4);
   dwbuf_uleb(dw_abbrev, DW_AT_location); dwbuf_uleb(dw_abbrev, DW_FORM_exprloc);
@@ -165,6 +167,7 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
 
   dwbuf_uleb(dw_abbrev, 4); dwbuf_uleb(dw_abbrev, DW_TAG_variable); dwbuf_u8(dw_abbrev, DW_CHILDREN_no);
   dwbuf_uleb(dw_abbrev, DW_AT_name); dwbuf_uleb(dw_abbrev, DW_FORM_string);
+  dwbuf_uleb(dw_abbrev, DW_AT_decl_file); dwbuf_uleb(dw_abbrev, DW_FORM_udata);
   dwbuf_uleb(dw_abbrev, DW_AT_decl_line); dwbuf_uleb(dw_abbrev, DW_FORM_udata);
   dwbuf_uleb(dw_abbrev, DW_AT_type); dwbuf_uleb(dw_abbrev, DW_FORM_ref4);
   dwbuf_uleb(dw_abbrev, DW_AT_location); dwbuf_uleb(dw_abbrev, DW_FORM_exprloc);
@@ -253,16 +256,7 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
   dwbuf_uleb(dw_info, 1);
   dwbuf_str(dw_info, "classyc (MIR)");
   dwbuf_u16(dw_info, DW_LANG_C11);
-  {
-    const char *cu_name = "<unknown>";
-    for (uint32_t fi = 1; fi <= mod->num_source_files; fi++) {
-      if (mod->source_files[fi] != NULL && mod->source_files[fi][0] != '<') {
-        cu_name = mod->source_files[fi];
-        break;
-      }
-    }
-    dwbuf_str(dw_info, cu_name);
-  }
+  dwbuf_str(dw_info, dwarf_cu_name(mod));
   {
     char cwd[1024];
     if (getcwd(cwd, sizeof(cwd)) == NULL) strcpy(cwd, ".");
@@ -376,7 +370,7 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
     dwbuf_u64(dw_info, fe->code_len);
     dwbuf_uleb(dw_info, 1);
     dwbuf_u8(dw_info, DW_OP_call_frame_cfa);
-    dwbuf_uleb(dw_info, 1);
+    dwbuf_uleb(dw_info, dwarf_func_file(func)); /* DW_AT_decl_file */
     {
       uint32_t first_line = 0;
       if (func != NULL) {
@@ -385,7 +379,7 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
           if (insn->source_line != 0) { first_line = insn->source_line; break; }
         }
       }
-      dwbuf_uleb(dw_info, first_line);
+      dwbuf_uleb(dw_info, dwarf_func_decl_line(func, first_line));
     }
     if (func != NULL && func->dbinfo != NULL) {
       for (uint32_t vi = 0; vi < func->dbinfo->num_vars; vi++) {
@@ -393,6 +387,7 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
         if (v->source_name == NULL) continue;
         dwbuf_uleb(dw_info, v->is_param ? 3 : 4);
         dwbuf_str(dw_info, v->source_name);
+        dwbuf_uleb(dw_info, v->decl_file_id != 0 ? v->decl_file_id : dwarf_func_file(func));
         dwbuf_uleb(dw_info, v->decl_line);
         TYPE_REF(v->type_id);
         dwbuf_t loc; dwbuf_init(&loc);
@@ -485,6 +480,14 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
     if (lm != NULL && lm->num_entries > 0) {
       uint32_t prev_pc = 0, cur_line = 1;
       uint16_t cur_file = first_file;
+      /* the prologue: the declaration line (see dwarf_func_decl_line) */
+      if (lm->entries[0].pc_offset > 0) {
+        uint32_t decl = dwarf_func_decl_line(func, first_line);
+        dwbuf_u8(dw_line, DW_LNS_advance_line);
+        dwbuf_sleb(dw_line, (int64_t)decl - 1);
+        dwbuf_u8(dw_line, DW_LNS_copy);
+        cur_line = decl;
+      }
       for (uint32_t li = 0; li < lm->num_entries; li++) {
         MIR_line_map_entry_t *e = &lm->entries[li];
         if (li > 0 && e->source_line == lm->entries[li-1].source_line

@@ -202,10 +202,13 @@ static const char *cstktr_type_name(MIR_module_t mod, MIR_dbtype_id_t id) {
     if (id >= mod->dbtypes->num_types) return "?";
     MIR_dbtype_t *dt = &mod->dbtypes->types[id];
 
-    /* Chase qualifiers / typedefs to get a presentable name */
+    /* Chase qualifiers and unnamed typedefs to get a presentable name.  A
+       named typedef is the name the programmer wrote (String is
+       `typedef char *String`), so it stops the chase. */
     int depth = 0;
     int ptr_depth = 0;
     while (dt && depth++ < 8) {
+        if (dt->kind == MIR_DBT_TYPEDEF && dt->name != NULL) break;
         if (dt->kind == MIR_DBT_CONST || dt->kind == MIR_DBT_VOLATILE
             || dt->kind == MIR_DBT_TYPEDEF || dt->kind == MIR_DBT_RESTRICT) {
             MIR_dbtype_id_t tid = dt->u.ref.target_id;

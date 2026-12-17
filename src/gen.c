@@ -15587,6 +15587,43 @@ static void dbtype_cache_insert (struct type *t, uint8_t quals, MIR_dbtype_id_t 
 
 static MIR_dbtype_id_t dbinfo_lower_type_impl (c2m_ctx_t c2m_ctx, MIR_module_t mod, struct type *type);
 
+/* A String is a char * at run time, so debuggers get `typedef char *String`
+   and print it as text.  (A base type with DW_ATE_UTF and size 8 described an
+   8-byte Unicode character: gdb asked iconv for such a charset and crashed.)
+   One DIE per module. */
+static MIR_dbtype_id_t dbinfo_string_type (c2m_ctx_t c2m_ctx, MIR_module_t mod) {
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_dbtype_t dt;
+  MIR_dbtype_id_t ch = 0, ptr;
+  if (mod->dbtypes != NULL)
+    for (uint32_t i = 1; i < mod->dbtypes->num_types; i++) {
+      MIR_dbtype_t *t = &mod->dbtypes->types[i];
+      if (t->kind == MIR_DBT_TYPEDEF && t->name != NULL && strcmp (t->name, "String") == 0) return t->id;
+      if (ch == 0 && t->kind == MIR_DBT_BASE && t->byte_size == 1 && t->name != NULL
+          && strcmp (t->name, "char") == 0)
+        ch = t->id;
+    }
+  memset (&dt, 0, sizeof (dt));
+  if (ch == 0) {
+    dt.kind = MIR_DBT_BASE;
+    dt.name = "char";
+    dt.byte_size = dt.align = 1;
+    dt.u.base.encoding = MIR_DBENC_SIGNED_CHAR;
+    ch = MIR_dbinfo_add_type (ctx, mod, &dt);
+    memset (&dt, 0, sizeof (dt));
+  }
+  dt.kind = MIR_DBT_PTR;
+  dt.byte_size = dt.align = sizeof (void *);
+  dt.u.ref.target_id = ch;
+  ptr = MIR_dbinfo_add_type (ctx, mod, &dt);
+  memset (&dt, 0, sizeof (dt));
+  dt.kind = MIR_DBT_TYPEDEF;
+  dt.name = "String";
+  dt.byte_size = dt.align = sizeof (void *);
+  dt.u.ref.target_id = ptr;
+  return MIR_dbinfo_add_type (ctx, mod, &dt);
+}
+
 static MIR_dbtype_id_t dbinfo_lower_type (c2m_ctx_t c2m_ctx, MIR_module_t mod, struct type *type) {
   if (type == NULL || dbinfo_depth >= DBINFO_MAX_DEPTH) return 0;
 
@@ -15640,6 +15677,7 @@ static MIR_dbtype_id_t dbinfo_lower_type_impl (c2m_ctx_t c2m_ctx, MIR_module_t m
     uint32_t sz, al;
     MIR_dbencoding_t enc;
     if (bt == TP_VOID) return 0;
+    if (bt == TP_STRING) return dbinfo_string_type (c2m_ctx, mod);
     nm = basic_type_dbname (bt);
     sz = (bt == TP_STRING) ? (uint32_t) sizeof (void *) : (uint32_t) basic_type_size (bt);
     al = (bt == TP_STRING) ? (uint32_t) sizeof (void *) : (uint32_t) basic_type_align (bt);
