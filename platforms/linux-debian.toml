@@ -1,0 +1,20 @@
+# Debian, Ubuntu and derivatives: multiarch directories.
+format = 1
+description = "Debian / Ubuntu (multiarch)"
+extends = "linux"
+match = { os = "linux", distro = ["debian", "ubuntu"] }
+
+[libs]
+dirs = ["/usr/local/lib", "/usr/local/lib/${triple}", "/usr/lib/${triple}", "/lib/${triple}", "/usr/lib", "/lib"]
+
+[hints]
+"*" = "apt install lib${name}-dev (the package name can differ: apt-file search lib${name}.so)"
+sqlite3 = "apt install libsqlite3-dev"
+SDL2 = "apt install libsdl2-dev"
+glfw = "apt install libglfw3-dev"
+GL = "apt install libgl-dev"
+ssl = "apt install libssl-dev"
+crypto = "apt install libssl-dev"
+z = "apt install zlib1g-dev"
+curl = "apt install libcurl4-openssl-dev"
+raylib = "apt install libraylib-dev"

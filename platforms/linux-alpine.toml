@@ -1,0 +1,21 @@
+# Alpine (musl).
+format = 1
+description = "Alpine Linux (musl)"
+extends = "linux"
+match = { os = "linux", distro = ["alpine"], libc = "musl" }
+
+[headers]
+system = ["/usr/local/include", "/usr/include"]
+
+[libs]
+dirs = ["/usr/local/lib", "/usr/lib", "/lib"]
+
+[link]
+system_libs = ["m", "pthread"]     # dl and pthread live in musl's libc
+
+[hints]
+"*" = "apk add ${name}-dev (apk search -x so:lib${name}.so*)"
+sqlite3 = "apk add sqlite-dev"
+SDL2 = "apk add sdl2-dev"
+ssl = "apk add openssl-dev"
+z = "apk add zlib-dev"

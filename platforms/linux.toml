@@ -1,0 +1,21 @@
+# Any Linux.  The distro files below narrow the search paths.
+format = 1
+description = "Linux (generic)"
+extends = "unix"
+match = { os = "linux" }
+
+[headers]
+system = ["/usr/local/include", "/usr/include/${triple}", "/usr/include"]
+
+[libs]
+dirs = ["/usr/local/lib", "/usr/local/lib64", "/usr/lib/${triple}", "/lib/${triple}",
+        "/usr/lib64", "/lib64", "/usr/lib", "/lib"]
+
+[link]
+exe_flags = ["-rdynamic"]                      # the AOT runtime's stack traces, and shared ClassyC libs
+shared_flags = ["-shared", "-Wl,-Bsymbolic"]   # b2obj's PC-relative references bind inside the library
+system_libs = ["m", "pthread", "dl"]
+
+[alias]
+dl = { jit = "builtin" }
+rt = { jit = "builtin" }

@@ -49,6 +49,14 @@ struct c2mir_options {
      are added by the front end even when this is empty. */
   size_t framework_dirs_num;
   const char **framework_dirs;
+  /* -isystem DIR: searched for <...> after the -I directories and before
+     the built-in system directories. */
+  size_t system_include_dirs_num;
+  const char **system_include_dirs;
+  /* -nostdinc: no built-in system header or framework directories, and no
+     implicit ./include or /usr/local/cy (ClassyC's own headers next to the
+     compiler are still found).  cyborg passes the platform's list. */
+  int no_std_inc_p;
 };
 
 void c2mir_init (MIR_context_t ctx);

@@ -5,8 +5,10 @@
      cyborg build [opts] [-o path]      incremental AOT build
      cyborg info [opts]                 the resolved project
      cyborg clean [--all]               remove .cyborg/build (--all: .cyborg)
+     cyborg platform [--flags]          the platform files chosen and their values
 
-   opts: --release, --profile NAME, -p MANIFEST, -v/--verbose, -j N, --force */
+   opts: --release, --profile NAME, -p MANIFEST, -v/--verbose, -j N, --force,
+         --platform NAME */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,7 @@
 #include "toml.h"
 #include "proc.h"
 #include "toolchain.h"
+#include "platform.h"
 #include "manifest.h"
 #include "build.h"
 
@@ -28,7 +31,9 @@ class Options {
     String Output;        /* -o */
     String File;          /* single-file mode */
     String Name;          /* init */
+    String Platform;      /* --platform */
     bool Aot;
+    bool Flags;           /* platform --flags */
     bool All;
     bool Force;
     int Jobs;
@@ -41,7 +46,9 @@ class Options {
         Output = "";
         File = "";
         Name = "";
+        Platform = "";
         Aot = false;
+        Flags = false;
         All = false;
         Force = false;
         Jobs = 0;
@@ -60,12 +67,15 @@ void usage(FILE *to) {
         "  build [-o path]              incremental native build\n"
         "  info                         print the resolved project\n"
         "  clean [--all]                remove .cyborg/build (--all: all of .cyborg)\n"
+        "  platform [--flags]           the platform files chosen and what they say\n"
+        "                               (--flags: classyc options, for @file)\n"
         "\n"
         "options:\n"
         "  --release, --profile NAME    build profile (default: debug)\n"
         "  -p PATH                      the manifest (default: search upwards)\n"
         "  -j N                         parallel compiles (default: CPUs)\n"
         "  --force                      rebuild everything\n"
+        "  --platform NAME              use platforms/NAME.toml (or CLASSYC_PLATFORM)\n"
         "  -v, --verbose                print each command\n");
 }
 
@@ -82,7 +92,7 @@ bool parse_args(int argc, char **argv, Options *o) {
             o.Profile = "release";
         } else if (a == "--debug") {
             o.Profile = "debug";
-        } else if (a == "--profile" || a == "-p" || a == "-o" || a == "-j") {
+        } else if (a == "--profile" || a == "-p" || a == "-o" || a == "-j" || a == "--platform") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "cyborg: %s needs a value\n", (const char *) a);
                 return false;
@@ -91,6 +101,7 @@ bool parse_args(int argc, char **argv, Options *o) {
             if (a == "--profile") o.Profile = v;
             else if (a == "-p") o.Manifest = v;
             else if (a == "-o") o.Output = v;
+            else if (a == "--platform") o.Platform = v;
             else o.Jobs = atoi(v);
         } else if (a == "--aot") {
             o.Aot = true;
@@ -98,6 +109,8 @@ bool parse_args(int argc, char **argv, Options *o) {
             o.All = true;
         } else if (a == "--force") {
             o.Force = true;
+        } else if (a == "--flags") {
+            o.Flags = true;
         } else if (a == "-v" || a == "--verbose") {
             Proc.Verbose = true;
         } else if (a.StartsWith("-")) {
@@ -200,21 +213,22 @@ int cmd_run(Options *o, Toolchain *tools, Project *p) {
     auto deps = p.AllDeps();
     for (Project *d in deps)
         for (String s in d.Sources) argv.Add(Path.Join(d.Root, s));
-    /* the JIT loads libraries named with -L / -l */
-    auto lf = p.LinkFlags();
-    for (String f in lf) {
-        /* libc, libm, libpthread and libdl are in the JIT's process already
-           (and libm.so can be a linker script dlopen can't load) */
-        if (f == "-lm" || f == "-lc" || f == "-lpthread" || f == "-ldl") continue;
-        if (f.StartsWith("-l") || f.StartsWith("-L")) argv.Add(f);
-    }
+    /* the libraries, as the platform resolved them (by path where it
+       found a file; builtin ones are in classyc's process already) */
+    auto missing = p.LibProblems("missing");
+    for (String m in missing) fprintf(stderr, "cyborg: warning: library %s\n", (const char *) m);
+    auto statics = p.LibProblems("static");
+    for (String m in statics)
+        fprintf(stderr, "cyborg: warning: library %s is static only: the JIT can't load it (try run --aot)\n", (const char *) m);
+    auto jf = p.JitFlags();
+    for (String f in jf) argv.Add(f);
     argv.Add("-eg");
     for (String a in o.ProgramArgs) argv.Add(a);
     return Proc.Exec(&argv);
 }
 
 void print_list(const char *label, List<String> *items) {
-    printf("  %-12s", label);
+    printf("  %-11s", label);
     if (items.Count() == 0) printf(" -");
     for (String s in items) printf(" %s", (const char *) Proc.Quote(s));
     printf("\n");
@@ -231,6 +245,10 @@ int cmd_info(Options *o, Toolchain *tools, Project *p) {
     print_list("cflags", &cf);
     auto lf = p.LinkFlags();
     print_list("ldflags", &lf);
+    auto libs = p.ResolveLibs();
+    if (libs.Count() == 0) printf("  libs        -\n");
+    for (int i = 0; i < libs.Count(); i++)
+        printf("  %-11s %s\n", i == 0 ? "libs" : "", (const char *) libs.Get(i).Describe());
     auto deps = p.AllDeps();
     auto dep_names = List<String>();
     for (Project *d in deps) dep_names.Add(d.Name + " (" + Path.Relative(d.Root, p.Root) + ", " + d.LibType + ")");
@@ -244,6 +262,74 @@ int cmd_info(Options *o, Toolchain *tools, Project *p) {
     printf("  cc          %s\n", (const char *) tools.Cc);
     printf("  include     %s\n", (const char *) tools.IncludeDir);
     printf("  runtime     %s\n", (const char *) tools.RuntimeDir);
+    Platform *pl = p.Plat;
+    printf("platform      %s (%s), %s\n", (const char *) pl.Name, (const char *) pl.Chain.Join(" < "), (const char *) pl.Triple);
+    return 0;
+}
+
+int cmd_platform(Options *o, Toolchain *tools, Platform *pl) {
+    if (o.Flags) {
+        /* one option per line: a response file for classyc @FILE */
+        auto f = pl.ClassycFlags();
+        for (int i = 0; i < f.Count(); i++) {
+            String w = f.Get(i);
+            if (w == "-isystem" && i + 1 < f.Count()) {
+                printf("-isystem %s\n", (const char *) Proc.Quote(f.Get(++i)));
+            } else {
+                printf("%s\n", (const char *) Proc.Quote(w));
+            }
+        }
+        return 0;
+    }
+    printf("platform      %s\n", (const char *) pl.Name);
+    printf("  description %s\n", (const char *) pl.Doc.GetString("description", ""));
+    printf("  chain       %s\n", (const char *) pl.Chain.Join(" < "));
+    for (int i = 0; i < pl.Layers.Count(); i++)
+        printf("  %-11s %s\n", i == 0 ? "layers" : "", (const char *) pl.Layers.Get(i));
+    print_list("searched", &pl.SearchDirs);
+    printf("detected\n");
+    printf("  os          %s\n", (const char *) pl.Os);
+    printf("  arch        %s (%s)\n", (const char *) pl.Arch, (const char *) pl.Machine);
+    printf("  distro      %s%s%s\n", pl.Distro.Empty() ? "-" : (const char *) pl.Distro,
+           pl.DistroLike.Count() > 0 ? ", like " : "", (const char *) pl.DistroLike.Join(" "));
+    printf("  libc        %s\n", (const char *) pl.Libc);
+    printf("  triple      %s\n", (const char *) pl.Triple);
+    printf("tools\n");
+    printf("  cc          %s\n", (const char *) tools.Cc);
+    printf("  ar          %s\n", (const char *) tools.Ar);
+    printf("headers\n");
+    auto hd = pl.HeaderDirs();
+    print_list("system", &hd);
+    auto fd = pl.FrameworkDirs();
+    print_list("frameworks", &fd);
+    printf("libraries\n");
+    auto ld = pl.LibDirs();
+    print_list("dirs", &ld);
+    printf("  names       %s / %s\n", (const char *) pl.LibName("NAME", true), (const char *) pl.LibName("NAME", false));
+    auto vers = pl.RawStrings("libs", "versioned");
+    print_list("versioned", &vers);
+    printf("link\n");
+    auto ef = pl.Strings("link", "exe_flags");
+    print_list("exe", &ef);
+    auto sf = pl.SharedFlags("libNAME");
+    print_list("shared", &sf);
+    auto sl = pl.Strings("link", "system_libs");
+    print_list("system_libs", &sl);
+    String rp = pl.Rpath(pl.Str("link", "origin", ""));
+    printf("  rpath       %s\n", rp.Empty() ? "-" : (const char *) rp);
+    TomlValue *al = pl.Doc.Key("alias");
+    auto names = List<String>();
+    if (al != null)
+        for (auto k, v in al.Fields) names.Add(k);
+    print_list("aliases", &names);
+    TomlValue *probes = pl.Doc.Key("probe");
+    if (probes != null) {
+        printf("probes\n");
+        for (auto k, v in probes.Fields) {
+            String val = pl.Var(k);
+            printf("  %-11s %s\n", (const char *) k, val.Empty() ? "(empty)" : (const char *) val);
+        }
+    }
     return 0;
 }
 
@@ -272,7 +358,7 @@ int main(int argc, char **argv) {
     }
     if (o.Command == "init") return cmd_init(&o);
     if (o.Command == "clean") return cmd_clean(&o);
-    if (o.Command != "run" && o.Command != "build" && o.Command != "info") {
+    if (o.Command != "run" && o.Command != "build" && o.Command != "info" && o.Command != "platform") {
         fprintf(stderr, "cyborg: unknown command %s\n", (const char *) o.Command);
         usage(stderr);
         return 2;
@@ -280,8 +366,22 @@ int main(int argc, char **argv) {
     Toolchain tools = Toolchain((String) argv[0]);
     int rc = 1;
     try {
+        if (o.Command == "platform") {
+            /* the project's [platform] table counts when there is one */
+            String mpath = o.Manifest.Empty() ? Project.Find(".") : o.Manifest;
+            TomlValue *doc = mpath.Empty() ? null : Toml.ParseFile(mpath);
+            defer delete doc;
+            Platform *pl = Platform.Load(tools.PlatformDir, o.Platform, doc == null ? null : doc.Key("platform"));
+            defer delete pl;
+            tools.UsePlatform(pl);
+            return cmd_platform(&o, &tools, pl);
+        }
         Project *p = load_project(&o);
         defer delete p;
+        Platform *pl = Platform.Load(tools.PlatformDir, o.Platform, p.Doc.Key("platform"));
+        defer delete pl;
+        tools.UsePlatform(pl);
+        p.UsePlatform(pl);
         if (o.Command == "build") rc = cmd_build(&o, &tools, p);
         else if (o.Command == "run") rc = cmd_run(&o, &tools, p);
         else rc = cmd_info(&o, &tools, p);
@@ -289,6 +389,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", (const char *) e.ToString());
         return 1;
     } catch (ProjectError e) {
+        fprintf(stderr, "%s\n", (const char *) e.ToString());
+        return 1;
+    } catch (PlatformError e) {
         fprintf(stderr, "%s\n", (const char *) e.ToString());
         return 1;
     }

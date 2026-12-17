@@ -1,0 +1,16 @@
+# Fedora, RHEL, CentOS, Rocky, Alma: 64-bit libraries in lib64.
+format = 1
+description = "Fedora / RHEL (lib64)"
+extends = "linux"
+match = { os = "linux", distro = ["fedora", "rhel", "centos", "rocky", "almalinux"] }
+
+[libs]
+dirs = ["/usr/local/lib64", "/usr/local/lib", "/usr/lib64", "/lib64", "/usr/lib", "/lib"]
+
+[hints]
+"*" = "dnf install ${name}-devel (the package name can differ: dnf provides '*/lib${name}.so')"
+sqlite3 = "dnf install sqlite-devel"
+SDL2 = "dnf install SDL2-devel"
+glfw = "dnf install glfw-devel"
+ssl = "dnf install openssl-devel"
+z = "dnf install zlib-devel"

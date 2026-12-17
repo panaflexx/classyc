@@ -1,0 +1,20 @@
+# Arch Linux and derivatives (Manjaro, EndeavourOS, Omarchy, ...).
+format = 1
+description = "Arch Linux"
+extends = "linux"
+match = { os = "linux", distro = ["arch"] }
+
+[headers]
+system = ["/usr/local/include", "/usr/include"]
+
+[libs]
+dirs = ["/usr/local/lib", "/usr/lib"]
+
+[hints]
+"*" = "pacman -S the package providing lib${name}.so (pacman -F lib${name}.so)"
+sqlite3 = "pacman -S sqlite"
+SDL2 = "pacman -S sdl2-compat"
+glfw = "pacman -S glfw"
+ssl = "pacman -S openssl"
+z = "pacman -S zlib"
+raylib = "pacman -S raylib"

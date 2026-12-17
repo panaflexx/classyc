@@ -240,6 +240,12 @@ install(FILES
     ${CMAKE_SOURCE_DIR}/ext/ccchan/minicoro.h
     DESTINATION ${CMAKE_INSTALL_DATADIR}/classyc/ccchan
 )
+# cyborg's platform files (header and library search paths, link flags):
+# data, so a new distro or SDK location needs no rebuild.
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/platforms/
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/classyc/platforms
+    FILES_MATCHING PATTERN "*.toml" PATTERN "README.md"
+)
 
 # ---- uninstall --------------------------------------------------------------
 # CMake has no built-in uninstall; this is the standard recipe (walk

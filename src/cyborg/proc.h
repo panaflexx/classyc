@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include "list.h"
 
 class Proc {
@@ -114,7 +115,10 @@ class Proc {
 
     /* Run ARGV and return its standard output (stderr passes through);
        *STATUS gets its exit status. */
-    static String Capture(List<String> *argv, int *status_out) {
+    static String Capture(List<String> *argv, int *status_out) { return CaptureQ(argv, status_out, false); }
+
+    /* Capture, with the child's stderr thrown away when QUIET. */
+    static String CaptureQ(List<String> *argv, int *status_out, bool quiet) {
         *status_out = 127;
         if (Verbose) fprintf(stderr, "+ %s\n", Show(argv));
         int fds[2];
@@ -126,8 +130,12 @@ class Proc {
             dup2(fds[1], 1);
             close(fds[0]);
             close(fds[1]);
+            if (quiet) {
+                int nul = open("/dev/null", O_WRONLY);
+                if (nul >= 0) { dup2(nul, 2); close(nul); }
+            }
             execvp(a[0], a);
-            fprintf(stderr, "cyborg: can't run %s: %s\n", a[0], strerror(errno));
+            if (!quiet) fprintf(stderr, "cyborg: can't run %s: %s\n", a[0], strerror(errno));
             _exit(127);
         }
         free(a);

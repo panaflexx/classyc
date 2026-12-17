@@ -10,6 +10,7 @@
 #include "file.h"
 #include "toml.h"
 #include "proc.h"
+#include "platform.h"
 
 class ProjectError : Exception {
     ProjectError(String msg) : base(msg) { }
@@ -46,9 +47,11 @@ class Project {
     List<String> PreBuild;
     List<String> PostBuild;
     List<owned Project*> Deps; /* [deps], loaded with the same profile */
+    Platform *Plat;           /* lent: set by UsePlatform after loading */
 
     Project() {
         Doc = null;
+        Plat = null;
         Opt = 0;
         Debug = false;
         Exceptions = true;
@@ -341,35 +344,143 @@ class Project {
         }
         for (String d in Defines) f.Add("-D" + d);
         auto pc = PkgFlags("cflags");
-        for (String w in pc)
-            if (w.StartsWith("-I") || w.StartsWith("-D")) f.Add(w);
+        for (int i = 0; i < pc.Count(); i++) {
+            String w = pc.Get(i);
+            if (w.StartsWith("-I") || w.StartsWith("-D")) {
+                f.Add(w);
+            } else if (w == "-isystem" && i + 1 < pc.Count()) {
+                f.Add(w);
+                f.Add(pc.Get(++i));
+            } else if (w.StartsWith("-isystem")) {
+                f.Add(w);
+            }
+        }
+        if (Plat != null) {
+            auto pf = Plat.ClassycFlags();
+            for (String w in pf) f.Add(w);
+        }
         for (String x in CompilerExtra) f.Add(x);
         return f;
+    }
+
+    /* This project and its dependencies use PLAT. */
+    void UsePlatform(Platform *plat) {
+        Plat = plat;
+        for (Project *d in Deps) d.UsePlatform(plat);
+    }
+
+    /* Where the project says libraries are: lib_dirs and pkg-config -L. */
+    List<String> LibSearchDirs() {
+        auto out = List<String>();
+        for (String d in LibDirs) out.Add(Path.IsAbsolute(d) ? d : Path.Join(Root, d));
+        auto pc = PkgFlags("libs");
+        for (String w in pc)
+            if (w.StartsWith("-L") && w.Length() > 2) out.Add(w.Substr(2, w.Length() - 2));
+        return out;
+    }
+
+    /* Each of `libs`, resolved for the platform. */
+    List<owned LibInfo*> ResolveLibs() {
+        auto out = List<owned LibInfo*>();
+        if (Plat == null) return out;
+        auto dirs = LibSearchDirs();
+        for (String l in Libs) {
+            String name = l;
+            if (l.Contains("/") && !Path.IsAbsolute(l)) name = Path.Join(Root, l);
+            LibInfo *li = Plat.Resolve(name, &dirs, 0);
+            out.Add(move li);
+        }
+        return out;
+    }
+
+    /* Add A to F, once if it's -l or -L. */
+    static void AddArg(List<String> *f, String a) {
+        if (a.StartsWith("-l") || a.StartsWith("-L"))
+            for (String have in f)
+                if (have == a) return;
+        f.Add(a);
+    }
+
+    /* classyc options that load the libraries in a JIT run, this project's
+       and its dependencies'. */
+    List<String> JitFlags() {
+        auto f = List<String>();
+        auto libs = ResolveLibs();
+        for (LibInfo *li in libs)
+            for (String a in li.Jit) AddArg(&f, a);
+        for (String fw in Frameworks) {
+            f.Add("-framework");
+            f.Add(fw);
+        }
+        auto pc = PkgFlags("libs");
+        auto dirs = LibSearchDirs();
+        for (int i = 0; i < pc.Count(); i++) {
+            String w = pc.Get(i);
+            if (w.StartsWith("-l") && w.Length() > 2 && Plat != null) {
+                LibInfo *li = Plat.Resolve(w.Substr(2, w.Length() - 2), &dirs, 0);
+                for (String a in li.Jit) AddArg(&f, a);
+                delete li;
+            } else if (w == "-framework" && i + 1 < pc.Count()) {
+                f.Add(w);
+                f.Add(pc.Get(++i));
+            }
+        }
+        for (Project *d in Deps) {
+            auto df = d.JitFlags();
+            for (String a in df) AddArg(&f, a);
+        }
+        return f;
+    }
+
+    /* "name: hint" for each library that wasn't found (KIND "missing"),
+       or that is static only ("static"), here and in the dependencies. */
+    List<String> LibProblems(String kind) {
+        auto out = List<String>();
+        auto libs = ResolveLibs();
+        for (LibInfo *li in libs)
+            if (li.Kind == kind) {
+                String line = kind == "missing" ? li.Name + ": " + li.Hint : li.Name + " (" + li.Found + ")";
+                bool dup = false;
+                for (String have in out)
+                    if (have == line) dup = true;
+                if (!dup) out.Add(line);
+            }
+        for (Project *d in Deps) {
+            auto dp = d.LibProblems(kind);
+            for (String line in dp) {
+                bool dup = false;
+                for (String have in out)
+                    if (have == line) dup = true;
+                if (!dup) out.Add(line);
+            }
+        }
+        return out;
     }
 
     /* Linker options: library directories, libraries, frameworks,
        pkg-config --libs and extra flags. */
     List<String> LinkFlags() {
         auto f = List<String>();
-        for (String d in LibDirs) f.Add("-L" + Path.Join(Root, d));
-        for (String l in Libs) f.Add("-l" + l);
+        for (String d in LibDirs) AddArg(&f, "-L" + (Path.IsAbsolute(d) ? d : Path.Join(Root, d)));
+        if (Plat != null) {
+            auto libs = ResolveLibs();
+            for (LibInfo *li in libs)
+                for (String a in li.Link) AddArg(&f, a);
+        } else {
+            for (String l in Libs) AddArg(&f, "-l" + l);
+        }
         for (String fw in Frameworks) {
             f.Add("-framework");
             f.Add(fw);
         }
         auto pc = PkgFlags("libs");
-        for (String w in pc) f.Add(w);
+        for (String w in pc) AddArg(&f, w);
         for (String x in LinkExtra) f.Add(x);
         /* what the dependencies link against (a static archive doesn't
            carry it) */
         for (Project *d in Deps) {
             auto df = d.LinkFlags();
-            for (String w in df) {
-                bool dup = false;
-                for (String have in f)
-                    if (have == w && w.StartsWith("-l")) { dup = true; break; }
-                if (!dup) f.Add(w);
-            }
+            for (String w in df) AddArg(&f, w);
         }
         return f;
     }
@@ -382,6 +493,7 @@ class Project {
 
     /* The library's file name: libNAME.a, libNAME.so or libNAME.dylib. */
     String LibFileName() {
+        if (Plat != null) return Plat.LibName(Name, IsShared());
         if (!IsShared()) return "lib" + Name + ".a";
 #if defined(__APPLE__)
         return "lib" + Name + ".dylib";
@@ -391,7 +503,10 @@ class Project {
     }
 
     /* Where `build` puts the executable or library. */
-    String OutputPath() { return Path.Join(BuildDir(), IsLib() ? LibFileName() : Name); }
+    String OutputPath() {
+        if (IsLib()) return Path.Join(BuildDir(), LibFileName());
+        return Path.Join(BuildDir(), Name + (Plat != null ? Plat.ExeSuffix() : (String) ""));
+    }
 };
 
 #endif

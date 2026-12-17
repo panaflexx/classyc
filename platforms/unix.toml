@@ -1,0 +1,34 @@
+# The base for Linux, macOS and the BSDs.  No match: never chosen directly.
+format = 1
+description = "Unix base"
+
+[tools]
+cc = "cc"
+ar = "ar"
+
+[headers]
+system = ["/usr/local/include", "/usr/include"]
+
+[libs]
+dirs = ["/usr/local/lib", "/usr/lib", "/lib"]
+prefix = "lib"
+shared = ".so"
+static = ".a"
+versioned = ["lib${name}.so.*"]
+ask_cc = true
+
+[link]
+exe_flags = []
+shared_flags = ["-shared"]
+rpath = "-Wl,-rpath,${dir}"
+origin = "$ORIGIN"
+system_libs = ["m", "pthread"]
+exe_suffix = ""
+
+[alias]
+c = { jit = "builtin", link = [] }
+m = { jit = "builtin" }
+pthread = { jit = "builtin" }
+
+[hints]
+"*" = "install the development package for ${name}, or set lib_dirs / pkg_config in cyproj.toml"

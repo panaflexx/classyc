@@ -1169,9 +1169,10 @@ static void try_push_include_rel (c2m_ctx_t c2m_ctx, MIR_alloc_t alloc, const ch
   push_include_dir (c2m_ctx, copy);
 }
 
+static void add_default_system_dirs (c2m_ctx_t c2m_ctx);
+
 static void init_include_dirs (c2m_ctx_t c2m_ctx) {
   MIR_alloc_t alloc = c2m_alloc (c2m_ctx);
-  int MIR_UNUSED added_p = FALSE;
   char exe_dir[PATH_MAX], cwd[PATH_MAX];
   int i;
 
@@ -1198,11 +1199,12 @@ static void init_include_dirs (c2m_ctx_t c2m_ctx) {
          "../share/classyc/include", NULL};
     for (i = 0; rels[i] != NULL; i++) try_push_include_rel (c2m_ctx, alloc, exe_dir, rels[i]);
   }
-  if (getcwd (cwd, sizeof (cwd)) != NULL) try_push_include_rel (c2m_ctx, alloc, cwd, "include");
+  if (!c2m_options->no_std_inc_p && getcwd (cwd, sizeof (cwd)) != NULL)
+    try_push_include_rel (c2m_ctx, alloc, cwd, "include");
 
   /* Site packages (installed ClassyC libs / third-party cy headers). */
 #if defined(__APPLE__) || defined(__unix__)
-  {
+  if (!c2m_options->no_std_inc_p) {
     struct stat st;
     if (stat ("/usr/local/cy", &st) == 0 && S_ISDIR (st.st_mode))
       push_include_dir (c2m_ctx, "/usr/local/cy");
@@ -1210,6 +1212,24 @@ static void init_include_dirs (c2m_ctx_t c2m_ctx) {
 #endif
 
   VARR_PUSH (char_ptr_t, headers, NULL);
+  /* -isystem: <...> only, before the built-in directories */
+  if (c2m_options->system_include_dirs != NULL)
+    for (size_t j = 0; j < c2m_options->system_include_dirs_num; j++)
+      VARR_PUSH (char_ptr_t, system_headers, c2m_options->system_include_dirs[j]);
+  if (!c2m_options->no_std_inc_p) add_default_system_dirs (c2m_ctx);
+  VARR_PUSH (char_ptr_t, system_headers, NULL);
+  VARR_PUSH (char_ptr_t, fw_dirs, NULL);
+  header_dirs = (const char **) VARR_ADDR (char_ptr_t, headers);
+  system_header_dirs = (const char **) VARR_ADDR (char_ptr_t, system_headers);
+  fw_dir_list = (const char **) VARR_ADDR (char_ptr_t, fw_dirs);
+}
+
+/* The built-in system header and framework directories (-nostdinc skips
+   them). */
+static void add_default_system_dirs (c2m_ctx_t c2m_ctx) {
+  int MIR_UNUSED added_p = FALSE;
+  int MIR_UNUSED i;
+
 #if defined(__APPLE__) || defined(__unix__)
   VARR_PUSH (char_ptr_t, system_headers, "/usr/local/include");
 #endif
@@ -1280,11 +1300,6 @@ static void init_include_dirs (c2m_ctx_t c2m_ctx) {
     }
   }
 #endif
-  VARR_PUSH (char_ptr_t, system_headers, NULL);
-  VARR_PUSH (char_ptr_t, fw_dirs, NULL);
-  header_dirs = (const char **) VARR_ADDR (char_ptr_t, headers);
-  system_header_dirs = (const char **) VARR_ADDR (char_ptr_t, system_headers);
-  fw_dir_list = (const char **) VARR_ADDR (char_ptr_t, fw_dirs);
 }
 
 static int check_id_p (c2m_ctx_t c2m_ctx, const char *str) {

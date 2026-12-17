@@ -117,6 +117,10 @@ expect "each dep built once" '[ "$(echo "$out" | grep -c "building core")" = 1 ]
 sed -i 's/kind = "lib"/kind = "lib"\nlib_type = "shared"/' ../core/cyproj.toml
 expect "shared lib dependency" '"$C" build > /dev/null 2>&1 && [ -f ../core/.cyborg/build/debug/libcore.so ] && [ "$(.cyborg/build/debug/app)" = "s0,s1 7" ]'
 expect "shared lib is loaded at run time" 'ldd .cyborg/build/debug/app | grep -q libcore.so'
+expect "shared lib is copied next to the exe" '[ -f .cyborg/build/debug/libcore.so ]'
+expect "rpath is relative to the exe" 'readelf -d .cyborg/build/debug/app | grep -q "R.*PATH.*\$ORIGIN"'
+mkdir -p "$W/moved" && cp .cyborg/build/debug/app .cyborg/build/debug/libcore.so "$W/moved/"
+expect "exe and shared lib can move together" '(cd / && [ "$("$W/moved/app")" = "s0,s1 7" ])'
 cd ..
 printf 'name = "a"\nkind = "lib"\n[deps]\nb = "../b"\n' > a.cyproj; mkdir -p cyc/a cyc/b; mv a.cyproj cyc/a/cyproj.toml
 printf 'name = "b"\nkind = "lib"\n[deps]\na = "../a"\n' > cyc/b/cyproj.toml; touch cyc/a/main.cy cyc/b/main.cy
@@ -124,6 +128,42 @@ expect "dependency cycle is an error" '(cd cyc/a && "$C" info 2>&1 | grep -q "de
 mkdir -p notlib && printf 'name = "x"\n[deps]\napp = "../app"\n' > notlib/cyproj.toml && touch notlib/main.cy
 expect "an exe can't be a dependency" '(cd notlib && "$C" info 2>&1 | grep -q "only a lib can be a dependency")'
 expect "missing dependency path" '(cd notlib && printf "name = \"x\"\n[deps]\nq = \"../nope\"\n" > cyproj.toml && "$C" info 2>&1 | grep -q "no such directory")'
+
+# ---- platform files ----
+if [ "$(uname -s)" = Linux ]; then
+cd "$W" && mkdir -p plat/src plat/vendor plat/vendor2 && cd plat
+printf 'int foo_value(void) { return 41; }\n' > vendor/foo.c
+cc -shared -fPIC -o vendor/libfoo.so vendor/foo.c
+printf 'int bar_value(void) { return 1; }\n' > vendor2/bar.c
+cc -shared -fPIC -Wl,-soname,libbar.so.1 -o vendor2/libbar.so.1 vendor2/bar.c
+printf '#include <stdio.h>\n#include <math.h>\nint foo_value(void);\nint bar_value(void);\nint main() { printf("%%d\\n", foo_value() + bar_value() + (int) sqrt(0.0)); return 0; }\n' > src/main.cy
+printf 'name = "plat"\n[link]\nlibs = ["foo", "bar", "m"]\nlib_dirs = ["vendor", "vendor2"]\n' > cyproj.toml
+expect "platform: a file is chosen, extending linux" '"$C" platform | grep -q "chain .*< linux < unix"'
+expect "platform --flags is a classyc response file" '"$C" platform --flags > p.flags && head -1 p.flags | grep -q -- -nostdinc && grep -q -- "-isystem /usr/include" p.flags'
+expect "classyc reads @file" '"$ROOT/bin/classyc" @p.flags src/main.cy "-l$W/plat/vendor/libfoo.so" "-l$W/plat/vendor2/libbar.so.1" -eg | grep -qx 42'
+out=$("$C" info)
+expect "info: a library in lib_dirs" 'echo "$out" | grep -q "foo → $W/plat/vendor/libfoo.so"'
+expect "info: only a versioned file" 'echo "$out" | grep -q "bar → $W/plat/vendor2/libbar.so.1 (no libbar link"'
+expect "info: libm is built in" 'echo "$out" | grep -q "m (built in: -lm)"'
+expect "JIT loads libraries by path" '[ "$("$C" run)" = 42 ]'
+expect "AOT links a versioned-only library" '"$C" build > /dev/null 2>&1 && [ "$(LD_LIBRARY_PATH=vendor:vendor2 .cyborg/build/debug/plat)" = 42 ]'
+expect "--platform picks a file" '"$C" platform --platform linux-debian | grep -q "chain .*linux-debian < linux < unix"'
+expect "unknown platform name" '"$C" platform --platform nope 2>&1 | grep -q "no platform file nope.toml"'
+printf 'name = "plat"\n[link]\nlibs = ["nopelib"]\n' > cyproj.toml
+expect "missing library: info says so" '"$C" info | grep -q "nopelib → NOT FOUND"'
+expect "missing library: build fails with a hint" '! "$C" build > err.txt 2>&1 && grep -q "cyborg: library nopelib: " err.txt'
+mkdir -p xdg/classyc/platforms
+printf '[hints]\n"*" = "custom hint for ${name}"\n' > xdg/classyc/platform.toml
+expect "user platform.toml overrides" 'XDG_CONFIG_HOME=$PWD/xdg "$C" info | grep -q "custom hint for nopelib"'
+printf 'name = "plat"\n[link]\nlibs = ["foo"]\n[platform.libs]\ndirs = { prepend = ["%s/vendor"] }\n' "$PWD" > cyproj.toml
+expect "project [platform] list edit" '"$C" info | grep -q "foo → $W/plat/vendor/libfoo.so" && "$C" platform | grep -q "dirs .*$W/plat/vendor /usr"'
+printf 'format = 1\nmatch = { colour = "red" }\n' > xdg/classyc/platforms/odd.toml
+expect "unknown match key is an error" 'XDG_CONFIG_HOME=$PWD/xdg "$C" platform 2>&1 | grep -q "unknown match key colour"'
+printf 'format = 2\nmatch = { os = "linux" }\n' > xdg/classyc/platforms/odd.toml
+expect "wrong format is an error" 'XDG_CONFIG_HOME=$PWD/xdg "$C" platform --platform odd 2>&1 | grep -q "format must be 1"'
+printf 'format = 1\nextends = "linux"\nmatch = { os = "linux", arch = ["%s"], distro = ["%s"], libc = "gnu" }\n' "$(uname -m)" "$(. /etc/os-release; echo $ID)" > xdg/classyc/platforms/odd.toml
+expect "the best match wins; user files first" 'XDG_CONFIG_HOME=$PWD/xdg "$C" platform | grep -q "^platform      odd"'
+fi
 
 printf "cyborg: %s\n" "$([ $fails -eq 0 ] && echo "all passed" || echo "$fails failed")"
 exit $fails

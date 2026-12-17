@@ -1,0 +1,47 @@
+# macOS 11+ (Intel and Apple Silicon).  System libraries live in the dyld
+# cache, not on disk: the SDK's .tbd stubs say they exist.
+format = 1
+description = "macOS"
+extends = "unix"
+match = { os = "macos" }
+
+[probe.sdk]
+env = "SDKROOT"
+run = ["xcrun", "--show-sdk-path"]
+first_dir = ["/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"]
+
+[probe.homebrew]
+env = "HOMEBREW_PREFIX"
+first_dir = ["/opt/homebrew"]                 # Intel Homebrew is /usr/local, searched anyway
+
+[headers]
+system = ["${homebrew}/include", "/usr/local/include", "${sdk}/usr/include"]
+frameworks = ["${sdk}/System/Library/Frameworks", "/Library/Frameworks", "/System/Library/Frameworks"]
+
+[libs]
+dirs = ["${homebrew}/lib", "/usr/local/lib"]
+shared = ".dylib"
+versioned = ["lib${name}.*.dylib"]
+stubs = { dirs = ["${sdk}/usr/lib"], suffix = ".tbd" }
+ask_cc = false
+
+[link]
+exe_flags = []
+shared_flags = ["-dynamiclib", "-undefined", "dynamic_lookup", "-install_name", "@rpath/${file}"]
+origin = "@executable_path"
+system_libs = ["m", "pthread"]
+
+[alias]
+dl = { jit = "builtin", link = [] }            # part of libSystem
+GL = { framework = "OpenGL" }
+OpenGL = { framework = "OpenGL" }
+GLU = { framework = "OpenGL" }
+
+[hints]
+"*" = "brew install the formula providing lib${name}.dylib, or set lib_dirs / pkg_config in cyproj.toml"
+sqlite3 = "brew install sqlite"
+SDL2 = "brew install sdl2"
+glfw = "brew install glfw"
+ssl = "brew install openssl@3 (and add pkg_config = [\"openssl\"])"
+raylib = "brew install raylib"

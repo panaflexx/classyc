@@ -19,6 +19,7 @@
 #include "proc.h"
 #include "manifest.h"
 #include "toolchain.h"
+#include "platform.h"
 
 class Builder {
     Project *Proj;           /* lent */
@@ -224,46 +225,82 @@ class Builder {
             for (String o in objects) link.Add(o);
             return link;
         }
+        Platform *plat = Proj.Plat;
         link.Add(Tools.Cc);
         link.Add("-o");
         link.Add(out);
         if (Proj.Debug) link.Add("-g");
         if (Proj.IsShared()) {
             /* no runtime inside: the executable that loads it provides one
-               (it links with -rdynamic), so there is one string arena and
-               one exception state.  -Bsymbolic: the library's own symbols
-               bind locally, which b2obj's PC-relative references need. */
-            if (Tools.Darwin) {
-                link.Add("-dynamiclib");
-                link.Add("-undefined");
-                link.Add("dynamic_lookup");
-                link.Add("-install_name");
-                link.Add("@rpath/" + Proj.LibFileName());
-            } else {
-                link.Add("-shared");
-                link.Add("-Wl,-Bsymbolic");
-            }
+               (it exports its symbols), so there is one string arena and
+               one exception state.  The platform's shared_flags make the
+               library's own symbols bind locally, which b2obj's PC-relative
+               references need (-Bsymbolic on ELF). */
+            auto sf = plat.SharedFlags(Proj.LibFileName());
+            for (String f in sf) link.Add(f);
             for (String o in objects) link.Add(o);
             auto lf = Proj.LinkFlags();
             for (String f in lf) link.Add(f);
             return link;
         }
-        if (!Tools.Darwin) link.Add("-rdynamic");
+        auto ef = plat.Strings("link", "exe_flags");
+        for (String f in ef) link.Add(f);
         for (String o in objects) link.Add(o);
+        /* shared dependencies are copied next to the executable, which
+           finds them through an rpath relative to itself */
+        String here = Path.DirName(out);
+        bool shared_dep = false;
         auto deps = Proj.AllDeps();
         for (Project *d in deps) {
-            link.Add(d.OutputPath());
-            if (d.IsShared()) link.Add("-Wl,-rpath," + d.BuildDir());
+            if (d.IsShared()) {
+                link.Add(Path.Join(here, d.LibFileName()));
+                shared_dep = true;
+            } else {
+                link.Add(d.OutputPath());
+            }
+        }
+        if (shared_dep) {
+            String rp = plat.Rpath(plat.Str("link", "origin", ""));
+            if (!rp.Empty()) link.Add(rp);
         }
         link.Add(Path.Join(OutDir, "mir-aot-runtime.o"));
         String tlso = Path.Join(OutDir, "mir-tls.o");
         if (File.IsFile(tlso)) link.Add(tlso);
         auto lf = Proj.LinkFlags();
         for (String f in lf) link.Add(f);
-        link.Add("-lm");
-        link.Add("-lpthread");
-        if (!Tools.Darwin) link.Add("-ldl");
+        auto sys = plat.Strings("link", "system_libs");
+        for (String name in sys) {
+            auto args = plat.SystemLibArgs(name);
+            for (String a in args) Project.AddArg(&link, a);
+        }
         return link;
+    }
+
+    /* Copy each shared dependency next to OUT when it's missing there or
+       older.  0, or 1 after a message. */
+    int CopySharedDeps(String out) {
+        String here = Path.DirName(out);
+        auto deps = Proj.AllDeps();
+        for (Project *d in deps) {
+            if (!d.IsShared()) continue;
+            String from = d.OutputPath();
+            String to = Path.Join(here, d.LibFileName());
+            if (from == to) continue;
+            if (File.ModTime(to) >= File.ModTime(from) && File.SizeOf(to) == File.SizeOf(from)) continue;
+            if (File.Copy(from, to) != 0) {
+                fprintf(stderr, "cyborg: can't copy %s to %s\n", (const char *) from, (const char *) to);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /* After a failed link: the libraries that weren't found, and what to
+       install. */
+    void ExplainLinkFailure() {
+        auto missing = Proj.LibProblems("missing");
+        for (String m in missing) fprintf(stderr, "cyborg: library %s\n", (const char *) m);
+        if (missing.Count() > 0) fprintf(stderr, "cyborg: `cyborg info` shows where each library was found\n");
     }
 
     /* Build OUTPUT ("" for the default).  0, or a failing status. */
@@ -348,6 +385,10 @@ class Builder {
         /* link when an object, a dependency, the flags or the output
            changed */
         String out = output.Empty() ? Proj.OutputPath() : Path.Absolute(output);
+        if (!Proj.IsLib()) {
+            rc = CopySharedDeps(out);
+            if (rc != 0) return rc;
+        }
         auto link = LinkCommand(out, &objects);
         String key = Proc.Show(&link);
         String stampf = Path.Join(OutDir, "link.stamp");
@@ -370,6 +411,7 @@ class Builder {
             rc = Proc.Run(&link);
             if (rc != 0) {
                 fprintf(stderr, "cyborg: link failed\n");
+                ExplainLinkFailure();
                 return rc;
             }
             File.WriteText(stampf, key);

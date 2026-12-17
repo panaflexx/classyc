@@ -166,8 +166,10 @@ executable, so a program has one string arena and one exception state.
 - **Shared** is linked with `-Bsymbolic` (b2obj's PC-relative references need
   the library's own symbols to bind locally) and leaves the runtime symbols
   undefined, to be found in the executable, which is linked with `-rdynamic`.
-  Dependents get an rpath to the library's build directory. Only native
-  executables can load one: the JIT has no AOT runtime to give it.
+  `cyborg build` copies the library next to the executable, which finds it
+  through an rpath relative to itself (`$ORIGIN`, `@executable_path`), so the
+  two can be moved or shipped together. Only native executables can load
+  one: the JIT has no AOT runtime to give it.
 
 A project uses a library through `[deps]`:
 
@@ -189,6 +191,53 @@ that isn't `kind = "lib"`, is an error. Then:
 - `cyborg run` (JIT) compiles the dependencies' sources along with the
   program's.
 - `cyborg run` in a library is an error: there is nothing to run.
+
+### Platform files: headers, libraries and linking
+
+Where system headers and libraries live, what a library file is called, and
+how to link differ by OS and distro. `cyborg` keeps all of that as data in
+`platforms/*.toml` (installed in `share/classyc/platforms/`), so a new distro
+or a moved SDK needs a file, not a rebuild. `platforms/README.md` has the
+full format; in short:
+
+- **Choosing.** cyborg detects the OS, `uname -m`, `ID` / `ID_LIKE` from
+  `/etc/os-release` and the libc, and picks the file whose `match` table fits
+  best (`linux-arch` on Arch and its derivatives, `linux-debian` on Debian
+  and Ubuntu, `linux` otherwise, `macos`, ...). `--platform NAME` or
+  `CLASSYC_PLATFORM` picks one by name.
+- **Layers.** The file's `extends` chain (`unix` → `linux` → `linux-debian`),
+  then `~/.config/classyc/platform.toml` for this machine, then the project's
+  `[platform]` table. Lists replace, unless written as
+  `{ prepend = [...] }` / `{ append = [...] }`.
+- **Values.** `${triple}`, `${arch}`, `${env:NAME}` and `[probe.*]` entries
+  (an environment variable, a command such as `xcrun --show-sdk-path`, or
+  the first directory that exists) fill in paths. An entry whose variable is
+  empty is dropped.
+
+What it drives:
+
+- **Headers.** classyc gets `-nostdinc` and `-isystem DIR` for each
+  `[headers] system` directory (and `-F` for `frameworks`), instead of its
+  built-in list. `cyborg platform --flags` prints them as a response file
+  for `classyc @FILE`.
+- **Libraries.** Each `libs` name is resolved before anything is built: an
+  `[alias]` (libm and pthread are built into the JIT's process; `GL` is the
+  OpenGL framework on macOS), then the project's `lib_dirs` and pkg-config's
+  `-L`, then the platform's `[libs] dirs`, looking for the shared file, then
+  the static one. With only a versioned file (`libfoo.so.1`, no `-dev`
+  symlink) that file is used by path; glibc's `libm.so` linker script is
+  read for the libraries it names; macOS system libraries are recognized
+  by their SDK `.tbd` stubs; `cc -print-file-name` is the last resort.
+  `cyborg info` shows where each one was found. A JIT run loads each by
+  path (`classyc -l/path/libfoo.so.1`); a missing one is a warning there
+  and, when the link then fails, a hint from `[hints]` saying what to
+  install.
+- **Linking.** `[link]` gives the executable and shared-library flags, the
+  rpath form, the libraries every executable needs, and `cc` / `ar`
+  (`CC` and `AR` still win).
+
+`cyborg platform` prints the chosen file, its layers, the detected values
+and everything above.
 
 ### Vendored `.c` files
 
@@ -276,6 +325,8 @@ cyborg fetch [--allow-net]      Download & verify all [fetch.*] resources
 cyborg update [name]            Re-fetch URL resources and update cyborg.lock
 cyborg clean [--all]            Remove .cyborg/build/ (--all also cleans fetched files)
 cyborg info                     Print resolved sources, flags, libs, and targets
+cyborg platform [--flags]       The platform files chosen and what they say
+  --platform NAME               (any command) use platforms/NAME.toml
 ```
 
 ### Single-file mode (no `cyproj` required)
@@ -350,15 +401,17 @@ cd src/cyborg && ../../bin/cyborg build --release   # then copy the result to bi
 | `include/toml.h` | TOML 1.0 reader/writer (header-only, reusable) |
 | `include/file.h` | `File`, `Dir`, `Path` (globs with `**`), all String results |
 | `src/cyborg/proc.h` | fork/exec, captured output, the parallel `JobPool` |
-| `src/cyborg/toolchain.h` | finds classyc, b2obj, headers and runtime (repo or installed layout) |
+| `src/cyborg/toolchain.h` | finds classyc, b2obj, headers, runtime and platform files (repo or installed layout) |
+| `src/cyborg/platform.h` | platform files: detection, choice, layers, `${vars}` and probes, library resolution |
+| `platforms/*.toml` | the shipped platform files (`platforms/README.md`) |
 | `src/cyborg/manifest.h` | manifest discovery, defaults, profiles, `[link.<os>]`, pkg-config, single-file `//#` directives |
 | `src/cyborg/build.h` | incremental AOT: cached runtime objects, per-TU `.deps` (include scan + flags), parallel compiles, link stamp |
-| `src/cyborg/cyborg.cy` | the CLI: `init`, `run` (JIT or `--aot`), `build`, `info`, `clean` |
+| `src/cyborg/cyborg.cy` | the CLI: `init`, `run` (JIT or `--aot`), `build`, `info`, `clean`, `platform` |
 
 **Done:** Phase 1, plus from later phases the per-TU header dependency
 tracking, `kind = "lib"` (static and shared) and `[deps]` by path (3), and
 `[steps]` pre/post build and the single-file `//#link` / `//#pkg-config`
-directives (4). **Not yet:** `[fetch.*]` and trust (2), `cyborg test`,
+directives (4), and the platform files. **Not yet:** `[fetch.*]` and trust (2), `cyborg test`,
 `[[target]]`, `[deps]` from git or a URL, LSP reading the manifest (3),
 `build.cy` (4), installing a library's headers.
 

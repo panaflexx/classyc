@@ -1,0 +1,41 @@
+# Windows with MinGW-w64 (MSYS2).  A starting point: cyborg itself doesn't
+# run on Windows yet, so nothing here is tested.
+format = 1
+description = "Windows (MinGW-w64, untested)"
+match = { os = "windows" }
+
+[probe.msys]
+env = "MINGW_PREFIX"
+first_dir = ["C:/msys64/ucrt64", "C:/msys64/mingw64"]
+
+[tools]
+cc = "gcc"
+ar = "ar"
+
+[headers]
+system = ["${msys}/include"]
+
+[libs]
+dirs = ["${msys}/lib", "${msys}/bin"]
+prefix = ""
+shared = ".dll"
+static = ".a"
+versioned = ["lib${name}-*.dll", "${name}*.dll"]
+ask_cc = false
+
+[link]
+exe_flags = []
+shared_flags = ["-shared"]
+rpath = ""                        # no rpath: DLLs are found next to the .exe
+origin = ""
+system_libs = []
+exe_suffix = ".exe"
+
+[alias]
+c = { jit = "builtin", link = [] }
+m = { jit = "builtin", link = [] }
+pthread = { jit = "builtin", link = ["-lpthread"] }
+GL = { lib = "opengl32" }
+
+[hints]
+"*" = "pacman -S mingw-w64-ucrt-x86_64-${name} in an MSYS2 shell"

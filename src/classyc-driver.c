@@ -225,6 +225,7 @@ typedef const char *char_ptr_t;
 
 DEF_VARR (char_ptr_t);
 static VARR (char_ptr_t) * headers;
+static VARR (char_ptr_t) * system_include_dirs; /* -isystem */
 
 static int interp_exec_p, gen_exec_p, lazy_gen_exec_p, lazy_bb_gen_exec_p;
 static VARR (char_ptr_t) * exec_argv;
@@ -353,13 +354,44 @@ static void *open_lib (const char *dir, const char *name) {
   return res;
 }
 
+static size_t std_lib_dirs_num; /* lib_dirs starts with the built-in directories */
+
 static void process_cmdline_lib (char *lib_name) {
   lib_t lib;
+  size_t n = VARR_LENGTH (char_ptr_t, lib_dirs);
 
   lib.name = lib_name;
   lib.handler = NULL;
-  for (size_t i = 0; i < VARR_LENGTH (char_ptr_t, lib_dirs); i++)
-    if ((lib.handler = open_lib (VARR_GET (char_ptr_t, lib_dirs, i), lib_name)) != NULL) break;
+  if (strchr (lib_name, slash) != NULL) {
+    /* -l/path/to/libfoo.so.1: that file (cyborg passes resolved paths) */
+    if ((lib.handler = dlopen (lib_name, RTLD_LAZY)) == NULL) {
+#ifndef _WIN32
+      fprintf (stderr, "cannot load library %s: %s -- good bye\n", lib_name, dlerror ());
+#else
+      fprintf (stderr, "cannot load library %s -- good bye\n", lib_name);
+#endif
+      exit (1);
+    }
+    VARR_PUSH (lib_t, cmdline_libs, lib);
+    return;
+  }
+  /* -L directories first, then the built-in ones */
+  for (size_t i = std_lib_dirs_num; i < n && lib.handler == NULL; i++)
+    lib.handler = open_lib (VARR_GET (char_ptr_t, lib_dirs, i), lib_name);
+  for (size_t i = 0; i < std_lib_dirs_num && i < n && lib.handler == NULL; i++)
+    lib.handler = open_lib (VARR_GET (char_ptr_t, lib_dirs, i), lib_name);
+#ifndef _WIN32
+  if (lib.handler == NULL) {
+    /* the dynamic loader's own search (LD_LIBRARY_PATH, ld.so.cache,
+       DYLD_* paths) */
+    VARR_TRUNC (char, temp_string, 0);
+    VARR_PUSH_ARR (char, temp_string, "lib", 3);
+    VARR_PUSH_ARR (char, temp_string, lib_name, strlen (lib_name));
+    VARR_PUSH_ARR (char, temp_string, lib_suffix, strlen (lib_suffix));
+    VARR_PUSH (char, temp_string, 0);
+    lib.handler = dlopen (VARR_ADDR (char, temp_string), RTLD_LAZY);
+  }
+#endif
 #if defined(__APPLE__)
   /* Linux command lines keep working: -lGL is OpenGL.framework on Darwin. */
   if (lib.handler == NULL
@@ -400,6 +432,103 @@ static VARR (input_t) * inputs_to_compile;
 #define STRINGIFY(v) #v
 #define STRING(v) STRINGIFY (v)
 
+/* Expand @FILE arguments (before -eg/-el/...: the program's own arguments
+   are left alone) into the options in FILE: words separated by blanks or
+   newlines, "..." or '...' quoting, backslash escapes, # comments at the
+   start of a word.  An @FILE inside FILE is expanded too. */
+static void expand_response_file (VARR (char_ptr_t) * out, const char *path, int depth) {
+  FILE *f;
+  int c;
+
+  if (depth > 8) {
+    fprintf (stderr, "@%s: response files nest too deeply -- good bye\n", path);
+    exit (1);
+  }
+  if ((f = fopen (path, "r")) == NULL) {
+    fprintf (stderr, "cannot open response file %s -- good bye\n", path);
+    exit (1);
+  }
+  c = getc (f);
+  for (;;) {
+    while (c == ' ' || c == '\t' || c == '\n' || c == '\r') c = getc (f);
+    if (c == EOF) break;
+    if (c == '#') {
+      while (c != EOF && c != '\n') c = getc (f);
+      continue;
+    }
+    VARR_TRUNC (char, temp_string, 0);
+    while (c != EOF && c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+      if (c == '"' || c == '\'') {
+        int q = c;
+        for (c = getc (f); c != EOF && c != q; c = getc (f)) {
+          if (c == '\\' && q == '"') {
+            c = getc (f);
+            if (c == EOF) break;
+          }
+          VARR_PUSH (char, temp_string, c);
+        }
+        if (c == q) c = getc (f);
+        continue;
+      }
+      if (c == '\\') {
+        c = getc (f);
+        if (c == EOF) break;
+      }
+      VARR_PUSH (char, temp_string, c);
+      c = getc (f);
+    }
+    VARR_PUSH (char, temp_string, 0);
+    {
+      const char *word = VARR_ADDR (char, temp_string);
+      char *copy = reg_malloc (strlen (word) + 1);
+      strcpy (copy, word);
+      if (copy[0] == '@' && copy[1] != '\0')
+        expand_response_file (out, copy + 1, depth + 1);
+      else
+        VARR_PUSH (char_ptr_t, out, copy);
+    }
+  }
+  fclose (f);
+}
+
+/* ARGV with every @FILE before the first -eg/-el/-eb/-ei expanded. */
+static void expand_response_files (int *argc, char ***argv) {
+  VARR (char_ptr_t) * out;
+  int i, any = FALSE, exec_p = FALSE;
+
+  for (i = 1; i < *argc && !any; i++) {
+    const char *a = (*argv)[i];
+    if (strcmp (a, "-eg") == 0 || strcmp (a, "-el") == 0 || strcmp (a, "-eb") == 0
+        || strcmp (a, "-ei") == 0)
+      break;
+    if (a[0] == '@' && a[1] != '\0') any = TRUE;
+  }
+  if (!any) return;
+  VARR_CREATE (char_ptr_t, out, &default_alloc, *argc + 16);
+  VARR_PUSH (char_ptr_t, out, (*argv)[0]);
+  for (i = 1; i < *argc; i++) {
+    char *a = (*argv)[i];
+    if (!exec_p
+        && (strcmp (a, "-eg") == 0 || strcmp (a, "-el") == 0 || strcmp (a, "-eb") == 0
+            || strcmp (a, "-ei") == 0))
+      exec_p = TRUE;
+    if (!exec_p && a[0] == '@' && a[1] != '\0')
+      expand_response_file (out, a + 1, 0);
+    else
+      VARR_PUSH (char_ptr_t, out, a);
+  }
+  VARR_PUSH (char_ptr_t, out, NULL);
+  *argc = (int) VARR_LENGTH (char_ptr_t, out) - 1;
+  /* the array lives until exit, like argv */
+  {
+    size_t n = VARR_LENGTH (char_ptr_t, out) * sizeof (char *);
+    char **copy = reg_malloc (n);
+    memcpy (copy, VARR_ADDR (char_ptr_t, out), n);
+    *argv = copy;
+  }
+  VARR_DESTROY (char_ptr_t, out);
+}
+
 static void init_options (int argc, char *argv[]) {
   int incl_p, ldir_p = FALSE; /* to remove an uninitialized warning */
 
@@ -426,8 +555,9 @@ static void init_options (int argc, char *argv[]) {
   options.midopt_audit_p = FALSE; /* -fmidopt-audit: check midopt's facts at run time */
   options.fibers_p = FALSE; /* -ffibers: opt-in go/await fiber syntax */
   gen_debug_level = -1;
-  VARR_CREATE (char, temp_string, &default_alloc, 0);
   VARR_CREATE (char_ptr_t, headers, &default_alloc, 0);
+  VARR_CREATE (char_ptr_t, system_include_dirs, &default_alloc, 0);
+  options.no_std_inc_p = FALSE;
   VARR_CREATE (char_ptr_t, framework_dirs, &default_alloc, 0);
   VARR_CREATE (macro_command_t, macro_commands, &default_alloc, 0);
   optimize_level = -1;
@@ -533,6 +663,15 @@ static void init_options (int argc, char *argv[]) {
       arg = reg_malloc (strlen (dir) + 1);
       strcpy (arg, dir);
       VARR_PUSH (char_ptr_t, framework_dirs, arg);
+    } else if (strcmp (argv[i], "-nostdinc") == 0) {
+      options.no_std_inc_p = TRUE;
+    } else if (strncmp (argv[i], "-isystem", 8) == 0) {
+      char *arg;
+      const char *dir = argv[i][8] == '\0' && i + 1 < argc ? argv[++i] : argv[i] + 8;
+      if (*dir == '\0') continue;
+      arg = reg_malloc (strlen (dir) + 1);
+      strcpy (arg, dir);
+      VARR_PUSH (char_ptr_t, system_include_dirs, arg);
     } else if ((incl_p = strncmp (argv[i], "-I", 2) == 0)
                || (ldir_p = strncmp (argv[i], "-L", 2) == 0) || strncmp (argv[i], "-l", 2) == 0) {
       char *arg;
@@ -597,6 +736,9 @@ static void init_options (int argc, char *argv[]) {
       fprintf (stderr, "  -E -- output C preprocessed code into stdout\n");
       fprintf (stderr, "  -Dname[=value], -Uname -- predefine or unpredefine macros\n");
       fprintf (stderr, "  -Idir, -Ldir -- add directories to search include headers or libraries\n");
+      fprintf (stderr, "  -isystem dir, -nostdinc -- add a <...> header directory; drop the built-in ones\n");
+      fprintf (stderr, "  -lname, -l/path/libname.so -- load a library by name or by path (JIT)\n");
+      fprintf (stderr, "  @file -- read more options from FILE (one or more per line)\n");
       fprintf (stderr, "  -Fdir, -framework name -- clang-style framework include/search and JIT-load\n");
       fprintf (stderr, "                (<Foo/bar.h> → dir/Foo.framework/Headers/bar.h;\n");
       fprintf (stderr, "                 -lGL on Darwin aliases to OpenGL.framework)\n");
@@ -642,6 +784,8 @@ static void init_options (int argc, char *argv[]) {
   }
   options.include_dirs_num = VARR_LENGTH (char_ptr_t, headers);
   options.include_dirs = VARR_ADDR (char_ptr_t, headers);
+  options.system_include_dirs_num = VARR_LENGTH (char_ptr_t, system_include_dirs);
+  options.system_include_dirs = VARR_ADDR (char_ptr_t, system_include_dirs);
   options.framework_dirs_num = VARR_LENGTH (char_ptr_t, framework_dirs);
   options.framework_dirs = VARR_ADDR (char_ptr_t, framework_dirs);
   options.macro_commands_num = VARR_LENGTH (macro_command_t, macro_commands);
@@ -1312,8 +1456,11 @@ int main (int argc, char *argv[], char *env[]) {
   VARR_CREATE (char_ptr_t, lib_dirs, &default_alloc, 16);
   for (size_t n = 0; n < sizeof (std_lib_dirs) / sizeof (char_ptr_t); n++)
     VARR_PUSH (char_ptr_t, lib_dirs, std_lib_dirs[n]);
+  std_lib_dirs_num = VARR_LENGTH (char_ptr_t, lib_dirs);
   VARR_CREATE (input_t, inputs_to_compile, &default_alloc, 32);
   options.prepro_output_file = NULL;
+  VARR_CREATE (char, temp_string, &default_alloc, 0);
+  expand_response_files (&argc, &argv);
 	  init_options (argc, argv);
 
 	  /* Darwin compiler identity lives in include/mirc.h (the environment
@@ -1659,6 +1806,7 @@ int main (int argc, char *argv[], char *env[]) {
   MIR_finish (main_ctx);
   VARR_DESTROY (char, temp_string);
   VARR_DESTROY (char_ptr_t, headers);
+  VARR_DESTROY (char_ptr_t, system_include_dirs);
   VARR_DESTROY (macro_command_t, macro_commands);
   VARR_DESTROY (char_ptr_t, lib_dirs);
   VARR_DESTROY (lib_t, cmdline_libs);

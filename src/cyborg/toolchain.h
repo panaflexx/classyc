@@ -7,7 +7,10 @@
                  runtime in <prefix>/share/classyc/runtime, MIR in
                  <prefix>/share/classyc/mir
 
-   CLASSYC, B2OBJ and CC in the environment override the tools. */
+   The platform files are <root>/platforms or <prefix>/share/classyc/platforms.
+
+   CLASSYC, B2OBJ, CC and AR in the environment override the tools; the
+   platform file names cc and ar otherwise. */
 
 #ifndef CYBORG_TOOLCHAIN_H
 #define CYBORG_TOOLCHAIN_H
@@ -21,6 +24,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include "file.h"
+#include "platform.h"
 
 class Toolchain {
     String BinDir;       /* where classyc and b2obj are */
@@ -31,6 +35,7 @@ class Toolchain {
     String IncludeDir;   /* ClassyC headers (list.h, ...) */
     String RuntimeDir;   /* mir-aot-runtime.c */
     String MirDir;       /* mir-tls.c and MIR headers */
+    String PlatformDir;  /* the shipped platform files */
     bool Darwin;
 
     /* This executable's path: /proc/self/exe, the dyld path, or ARGV0
@@ -87,10 +92,12 @@ class Toolchain {
             IncludeDir = Path.Join(up, "include");
             RuntimeDir = Path.Join(up, "src");
             MirDir = Path.Join(up, "ext/mir");
+            PlatformDir = Path.Join(up, "platforms");
         } else {
             IncludeDir = Path.Join(up, "include/classyc");
             RuntimeDir = Path.Join(up, "share/classyc/runtime");
             MirDir = Path.Join(up, "share/classyc/mir");
+            PlatformDir = Path.Join(up, "share/classyc/platforms");
         }
         Classyc = Tool("classyc", "CLASSYC");
         B2obj = Tool(Darwin ? "b2objmac" : "b2obj", "B2OBJ");
@@ -98,6 +105,14 @@ class Toolchain {
         Cc = cc && *cc ? (String) cc : (String) "cc";
         const char *ar = getenv("AR");
         Ar = ar && *ar ? (String) ar : (String) "ar";
+    }
+
+    /* The platform's cc and ar, unless CC or AR is set. */
+    void UsePlatform(Platform *p) {
+        const char *cc = getenv("CC");
+        if (!(cc && *cc)) Cc = p.Cc();
+        const char *ar = getenv("AR");
+        if (!(ar && *ar)) Ar = p.Ar();
     }
 
     /* A stamp that changes whenever the compiler is rebuilt: cached objects
