@@ -1,0 +1,13 @@
+# The Lantern Below: a text adventure, built and run with cyborg.
+#   cyborg run          play it in the JIT
+#   cyborg build        a native binary (.cyborg/build/debug/dungeon)
+name = "dungeon"
+version = "1.0.0"
+sources = ["src/*.cy"]
+includes = ["src"]
+
+[compiler]
+warn_copy = false
+
+[profile.release]
+opt = 3

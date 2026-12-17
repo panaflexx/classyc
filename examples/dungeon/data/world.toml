@@ -1,0 +1,830 @@
+# The Lantern Below — the world.
+#
+# Rooms sit on a grid (pos = [x, y, level]; north is +y) so the map can draw
+# them. An exit is a room id, or a table:
+#   { to = "room", when = "flag", door = "item", blocked = "what stops you" }
+# Notes add a sentence to a room while a flag is set (when) or not (unless).
+# Items start in a room, in another item, in "player" (held) or "" (nowhere
+# yet). The puzzles themselves are in src/verbs.cy.
+
+title = "THE LANTERN BELOW"
+start = "causeway"
+levels = { "1" = "The Belfry", "0" = "The Surface", "-1" = "The Crypt", "-2" = "The Cistern" }
+
+intro = """
+You are a surveyor of the Admiralty, sent to chart the tidal island of Saint
+Vesper before the sea takes it. The abbey has been empty for a hundred years.
+The brothers were astronomers, the stories say, and they kept their greatest
+instrument underground: an orrery that turned the stars for a sky no one
+could see.
+
+Your commission is simple. Map the island. Recover what can be recovered.
+Be off before the tide.
+
+The tide, as it turns out, came early.
+"""
+
+ending = """
+The last word leaves your mouth and the orrery answers. The five arms swing
+round their bronze sun, faster and faster, until the plates blur into a ring
+of light. High above, something grinds; stone gives way to stone; and a
+shaft of grey dawn falls down through the dome onto your upturned face.
+
+A stair, hidden in the curve of the wall for a century, unfolds out of the
+dark. It climbs past the crypt, past the cloister, to a door on the island's
+high north shore, above the reach of any tide.
+
+You step out into the morning with your journal under your arm. Every room
+of Saint Vesper is in it now, drawn in your own hand.
+"""
+
+# ---------------------------------------------------------------- the surface
+
+[rooms.causeway]
+name = "Causeway's End"
+short = "Causeway"
+pos = [0, 0, 0]
+desc = """
+The causeway ends here, a spine of black stones slick with weed, running
+north out of the sea mist toward the abbey of Saint Vesper. Behind you the
+tide is already swallowing the way you came.
+"""
+[rooms.causeway.exits]
+n = "gate"
+s = { blocked = "The tide has closed the causeway behind you. The only way is forward." }
+
+[rooms.gate]
+name = "Abbey Gate"
+short = "Gate"
+pos = [0, 1, 0]
+desc = """
+A gatehouse of salt-eaten stone. The iron gate hangs open on one hinge,
+several of its bars rusted loose from their sockets. High in the arch above,
+gulls have built an untidy nest. The causeway is south; the cloister lies
+north.
+"""
+[rooms.gate.exits]
+s = "causeway"
+n = "cloister"
+
+[rooms.cloister]
+name = "Cloister"
+short = "Cloister"
+pos = [0, 2, 0]
+desc = """
+A square of cracked flagstones open to the sky, ringed by a colonnade of
+broken arches. An old well stands at the centre. Doorways lead east to the
+chapel and west to the scriptorium; a gap in the north wall opens onto a
+garden. The gate is south.
+"""
+[rooms.cloister.exits]
+s = "gate"
+e = "chapel"
+w = "scriptorium"
+n = "garden"
+d = { to = "crypt", when = "well_rope", blocked = "The well shaft drops into darkness. You'd need a rope to climb down." }
+[[rooms.cloister.notes]]
+when = "well_rope"
+text = "A rope, knotted to the well's windlass post, hangs down the shaft."
+
+[rooms.chapel]
+name = "Chapel"
+short = "Chapel"
+pos = [1, 2, 0]
+desc = """
+The pews have collapsed into kindling. Light falls through an empty rose
+window onto the altar, and onto a great stone slab set in the floor before
+it, carved with a ring of stars. The cloister is west.
+"""
+[rooms.chapel.exits]
+w = "cloister"
+d = { to = "ossuary", when = "slab_moved", blocked = "The stone slab covers whatever lies beneath it." }
+[[rooms.chapel.notes]]
+when = "slab_moved"
+text = "The slab has been levered aside, and worn steps lead down into the dark."
+
+[rooms.scriptorium]
+name = "Scriptorium"
+short = "Scribes"
+pos = [-1, 2, 0]
+desc = """
+Writing desks stand in ranks beneath tall windows, their inkwells long dry,
+and mildewed vellum lies drifted across the floor. A heavy oak door leads
+west. The cloister is east.
+"""
+[rooms.scriptorium.exits]
+e = "cloister"
+w = { to = "library", door = "door" }
+
+[rooms.library]
+name = "Library"
+short = "Library"
+pos = [-2, 2, 0]
+desc = """
+Shelves climb to a vaulted ceiling, most of their books reduced to pulp by
+the damp. One reading table has been spared, sheltered beneath a gallery
+whose stair rotted away long ago. The scriptorium is east.
+"""
+[rooms.library.exits]
+e = "scriptorium"
+
+[rooms.garden]
+name = "Herb Garden"
+short = "Garden"
+pos = [0, 3, 0]
+desc = """
+The brothers' herb garden has run wild: fennel taller than you, rosemary
+gone to wood, thistles everywhere. A bell tower rises to the east and a
+kitchen chimney leans to the west. The cloister is back to the south.
+"""
+[rooms.garden.exits]
+s = "cloister"
+e = "tower"
+w = "kitchen"
+
+[rooms.tower]
+name = "Bell Tower"
+short = "Tower"
+pos = [1, 3, 0]
+desc = """
+The base of a square tower, hollow all the way up. A bell rope, frayed but
+stout, hangs down the middle from the gloom above, and iron rungs climb one
+wall. The garden is west.
+"""
+[rooms.tower.exits]
+w = "garden"
+u = "belfry"
+
+[rooms.belfry]
+name = "Belfry"
+short = "Belfry"
+pos = [1, 3, 1]
+desc = """
+Wind howls through the open arches. A great bronze bell hangs from a
+blackened beam. From here you can see the whole island: the roofless abbey,
+the smothering sea mist, and the causeway long gone under the tide. The
+rungs lead back down.
+"""
+[rooms.belfry.exits]
+d = "tower"
+
+[rooms.kitchen]
+name = "Kitchen"
+short = "Kitchen"
+pos = [-1, 3, 0]
+desc = """
+A low, smoke-blackened room built around a great hearth heaped with old
+ashes. Hooks hang empty from the beams and a stone sink is choked with
+leaves. The garden is east.
+"""
+[rooms.kitchen.exits]
+e = "garden"
+
+# ---------------------------------------------------------------- the crypt
+
+[rooms.ossuary]
+name = "Ossuary"
+short = "Ossuary"
+pos = [1, 2, -1]
+dark = true
+desc = """
+Skulls look out from niches cut into every wall, thousands of them, stacked
+with terrible care. Steps climb up to the chapel. A low arch leads west.
+"""
+[rooms.ossuary.exits]
+u = "chapel"
+w = "crypt"
+
+[rooms.crypt]
+name = "Crypt"
+short = "Crypt"
+pos = [0, 2, -1]
+dark = true
+desc = """
+A long vault of tombs beneath the cloister. Water drips somewhere. The
+bottom of the well shaft is a black hole in the ceiling. An arch leads east,
+a narrow passage west, and a short stair south into a cellar. Worn steps
+descend toward the cistern below.
+"""
+[rooms.crypt.exits]
+e = "ossuary"
+w = "tomb"
+s = "cellar"
+u = { to = "cloister", when = "well_rope", blocked = "The well shaft is far above your reach." }
+d = { to = "cistern", when = "drained", blocked = "The steps vanish into black, still water. It is far too cold and deep to swim." }
+[[rooms.crypt.notes]]
+when = "well_rope"
+text = "Your rope hangs down out of the well shaft."
+[[rooms.crypt.notes]]
+unless = "drained"
+text = "Black water fills the stairwell to within a step of the floor."
+[[rooms.crypt.notes]]
+when = "drained"
+text = "The water has drained from the stairwell, leaving the steps glistening."
+
+[rooms.tomb]
+name = "Astronomer's Tomb"
+short = "Tomb"
+pos = [-1, 2, -1]
+dark = true
+desc = """
+A round chamber painted with faded constellations. In its centre lies a
+stone sarcophagus, its lid carved with the likeness of a monk holding a
+sextant to his chest. The crypt is east.
+"""
+[rooms.tomb.exits]
+e = "crypt"
+
+[rooms.cellar]
+name = "Undercroft"
+short = "Cellar"
+pos = [0, 1, -1]
+dark = true
+desc = """
+Barrel staves and broken bottles litter the undercroft. Pipes as thick as
+your arm run along the ceiling and into the wall, and from them juts a great
+iron valve wheel. The crypt is north.
+"""
+[rooms.cellar.exits]
+n = "crypt"
+
+# ---------------------------------------------------------------- the cistern
+
+[rooms.cistern]
+name = "Cistern"
+short = "Cistern"
+pos = [0, 2, -2]
+dark = true
+desc = """
+A vaulted cistern, its floor slick with silt now the water has gone. Steps
+climb back up to the crypt. An archway to the east glows faintly, and a long
+gallery runs north.
+"""
+[rooms.cistern.exits]
+u = "crypt"
+e = "lantern"
+n = "gallery"
+
+[rooms.gallery]
+name = "Drowned Gallery"
+short = "Gallery"
+pos = [0, 3, -2]
+dark = true
+desc = """
+A long gallery, its walls carved with ships and stars. Silt has drifted deep
+against the far end, where the last of the water drained away. The cistern
+is south.
+"""
+[rooms.gallery.exits]
+s = "cistern"
+
+[rooms.lantern]
+name = "The Lantern Below"
+short = "Orrery"
+pos = [1, 2, -2]
+desc = """
+A domed chamber whose ceiling is a mosaic of the night sky, lit by a pale
+glow that seeps down a shaft far above. In the middle stands a great bronze
+orrery: five arms around a central sun, each arm ending in a shallow socket.
+Words are engraved around its base. The cistern is west.
+"""
+[rooms.lantern.exits]
+w = "cistern"
+
+# ---------------------------------------------------------------- items
+
+[items.journal]
+name = "survey journal"
+words = ["journal", "notebook", "book", "map"]
+adj = ["survey", "leather"]
+where = "player"
+desc = "Your survey journal, its leather swollen with sea air. You sketch every room you enter into it. (Try MAP.)"
+read = "Pages of careful plans. The island's rooms fill in as you explore them: type MAP to see the floor you're on, or MAP ALL."
+
+[items.bar]
+name = "iron bar"
+words = ["bar", "rod", "lever"]
+adj = ["iron", "rusty", "loose", "gate"]
+where = "gate"
+here = "One of the gate's bars hangs loose in its socket."
+desc = "A length of rusted iron as long as your arm, flattened at one end. A fine pry bar."
+use = "pry {target} with {self}"
+
+[items.gatescenery]
+name = "iron gate"
+words = ["gate", "gatehouse", "hinge", "arch"]
+adj = ["iron", "rusted"]
+where = "gate"
+scenery = true
+portable = false
+desc = "The gate hangs from one hinge. Most of its bars are rusted solid, but one has worked loose."
+
+[items.nest]
+name = "gull's nest"
+words = ["nest"]
+adj = ["untidy", "gull", "gulls"]
+where = "gate"
+scenery = true
+portable = false
+desc = "A heap of sticks, weed and rope-ends wedged in the arch, far out of reach."
+
+[items.gull]
+name = "grey gull"
+words = ["gull", "bird", "seagull"]
+adj = ["fat", "grey", "gray", "sea"]
+where = "gate"
+portable = false
+here = "A fat grey gull glares down at you from the nest. Something under it glints."
+desc = "A big, greedy herring gull, sitting on something shiny in its nest and eyeing you in case you have food."
+
+[items.well]
+name = "well"
+words = ["well", "shaft", "windlass", "post"]
+adj = ["old", "dry", "well"]
+where = "cloister"
+scenery = true
+portable = false
+desc = "A round stone well. The bucket is long gone, but the windlass post is still sound. The shaft drops into darkness; you can't see the bottom."
+
+[items.altar]
+name = "altar"
+words = ["altar", "window", "pews", "kindling"]
+adj = ["rose", "stone"]
+where = "chapel"
+scenery = true
+portable = false
+desc = "Bare stone, stripped of everything that could be carried off."
+
+[items.slab]
+name = "stone slab"
+words = ["slab", "stone", "stars", "floor"]
+adj = ["stone", "great", "carved", "heavy"]
+where = "chapel"
+scenery = true
+portable = false
+desc = "A slab of grey stone as wide as a door, carved with a ring of stars. There's a gap along one edge, just wide enough for the end of a bar."
+
+[items.door]
+name = "oak door"
+words = ["door"]
+adj = ["oak", "heavy", "library"]
+where = "scriptorium"
+scenery = true
+portable = false
+openable = true
+locked = true
+key = "key"
+desc = "A heavy oak door bound with iron, with a brass lock plate."
+
+[items.desks]
+name = "writing desks"
+words = ["desks", "desk", "inkwells", "inkwell", "vellum", "windows"]
+adj = ["writing", "mildewed", "tall"]
+where = "scriptorium"
+scenery = true
+portable = false
+desc = "The desks have been picked clean, except for the rot."
+
+[items.lantern]
+name = "brass lantern"
+words = ["lantern", "lamp", "light"]
+adj = ["brass", "old"]
+where = "scriptorium"
+here = "A brass lantern stands on the nearest desk."
+desc = "An old brass lantern, its reservoir still sloshing with oil. It has no striker of its own."
+light = true
+
+[items.folio]
+name = "star folio"
+words = ["folio", "atlas", "book"]
+adj = ["star", "large", "open"]
+where = "library"
+here = "A large folio lies open on the reading table."
+desc = "An atlas of the night sky, drawn by hand. Something thin and stiff marks a page near the end."
+read = """
+The marked page shows the evening star, rising alone over a drawing of this
+very island. Beneath it the astronomer has written: "Our Lady of the Evening,
+whom the old sailors called ILVARIS, first light of the night and last of
+the day. When the plates are set, call her and she will show the way."
+"""
+
+[items.shelves]
+name = "shelves"
+words = ["shelves", "shelf", "books", "pulp", "table", "gallery"]
+adj = ["reading", "rotten"]
+where = "library"
+scenery = true
+portable = false
+desc = "Nothing on the shelves survives but the folio on the table."
+
+[items.rope]
+name = "coil of rope"
+words = ["rope", "coil", "line"]
+adj = ["coil", "hemp", "long"]
+where = "garden"
+here = "A coil of rope hangs from a crooked post."
+desc = "Thirty feet of tarred hemp, sound enough to take your weight."
+use = "tie {self} to {target}"
+
+[items.herbs]
+name = "herbs"
+words = ["herbs", "fennel", "rosemary", "thistles", "garden"]
+adj = ["wild", "overgrown"]
+where = "garden"
+scenery = true
+portable = false
+desc = "Everything smells of fennel and the sea."
+
+[items.bellrope]
+name = "bell rope"
+words = ["rope"]
+adj = ["bell", "frayed", "stout"]
+where = "tower"
+scenery = true
+portable = false
+desc = "It hangs from the bell far above. One good pull would ring it."
+
+[items.rungs]
+name = "iron rungs"
+words = ["rungs", "rung", "ladder"]
+adj = ["iron"]
+where = "tower"
+scenery = true
+portable = false
+desc = "Iron rungs set into the wall, climbing to the belfry."
+
+[items.bell]
+name = "bronze bell"
+words = ["bell", "lip", "beam"]
+adj = ["bronze", "great"]
+where = "belfry"
+scenery = true
+portable = false
+desc = "The bell is taller than you, green with age."
+
+[items.oilcan]
+name = "oilcan"
+words = ["oilcan", "can", "oiler", "oil"]
+adj = ["oil", "tin"]
+where = "belfry"
+here = "A bell-ringer's oilcan sits on the beam."
+desc = "A tin oilcan with a long spout. It still has a little oil in it."
+use = "oil {target}"
+
+[items.tinderbox]
+name = "tinderbox"
+words = ["tinderbox", "tinder", "box", "flint", "striker"]
+adj = ["tin", "tinder"]
+where = "kitchen"
+here = "A tinderbox sits on the mantel."
+desc = "Flint, steel and a wad of dry tinder in a tin box. Good for lighting things."
+use = "light lantern with tinderbox"
+
+[items.bread]
+name = "heel of bread"
+words = ["bread", "heel", "loaf", "crust", "food"]
+adj = ["hard", "stale"]
+where = "kitchen"
+here = "A heel of hard bread lies in a crock."
+desc = "Hard enough to drive nails, but you've eaten worse. Something with a beak would love it."
+use = "give bread to gull"
+
+[items.hearth]
+name = "hearth"
+words = ["hearth", "fireplace", "mantel", "chimney"]
+adj = ["great"]
+where = "kitchen"
+scenery = true
+portable = false
+desc = "A hearth you could stand up in, heaped with grey ashes."
+
+[items.ashes]
+name = "ashes"
+words = ["ashes", "ash", "cinders"]
+adj = ["grey", "gray", "old"]
+where = "kitchen"
+scenery = true
+portable = false
+desc = "A drift of old ashes. Something could easily be buried in there."
+
+[items.key]
+name = "brass key"
+words = ["key"]
+adj = ["brass", "small"]
+where = "ashes"
+hidden = true
+desc = "A small brass key, blackened by the fire."
+use = "unlock {target} with {self}"
+
+[items.skulls]
+name = "skulls"
+words = ["skulls", "skull", "niches", "bones"]
+adj = []
+where = "ossuary"
+scenery = true
+portable = false
+desc = "The brothers, arranged in order. Best not to disturb them."
+
+[items.tombs]
+name = "tombs"
+words = ["tombs", "tomb", "vault", "water", "steps", "stairwell"]
+adj = ["black", "worn"]
+where = "crypt"
+scenery = true
+portable = false
+desc = "Plain stone boxes for plain brothers."
+
+[items.sarcophagus]
+name = "sarcophagus"
+words = ["sarcophagus", "coffin", "lid", "monk"]
+adj = ["stone", "carved"]
+where = "tomb"
+scenery = true
+portable = false
+container = true
+desc = "The lid is a single slab of carved stone, far too heavy to lift by hand. A chisel-mark at one corner would take the end of a bar."
+
+[items.bones]
+name = "bones"
+words = ["bones", "skeleton", "remains"]
+adj = ["old"]
+where = "sarcophagus"
+scenery = true
+portable = false
+desc = "The astronomer, folded small, his finger bones still curled as if around a sextant."
+
+[items.valve]
+name = "valve wheel"
+words = ["valve", "wheel"]
+adj = ["iron", "great", "valve"]
+where = "cellar"
+scenery = true
+portable = false
+desc = "An iron wheel as wide as a cartwheel, on a pipe that leads toward the cistern. Its spindle is crusted with rust."
+
+[items.pipes]
+name = "pipes"
+words = ["pipes", "pipe", "barrels", "staves", "bottles"]
+adj = ["broken", "thick"]
+where = "cellar"
+scenery = true
+portable = false
+desc = "Drain pipes. Whoever built this cistern meant to be able to empty it."
+
+[items.silt]
+name = "silt"
+words = ["silt", "mud", "carvings", "ships"]
+adj = ["deep", "drifted"]
+where = "gallery"
+scenery = true
+portable = false
+desc = "Grey silt, drifted waist-deep against the far wall. Something hard might be buried in it."
+
+[items.orrery]
+name = "orrery"
+words = ["orrery", "arms", "sockets", "socket", "sun", "instrument"]
+adj = ["bronze", "great"]
+where = "lantern"
+scenery = true
+portable = false
+container = true
+open = true
+desc = "Five arms of bronze around a gilded sun, each ending in a shallow round socket the size of your palm."
+
+[items.inscription]
+name = "inscription"
+words = ["inscription", "words", "base", "engraving"]
+adj = ["engraved"]
+where = "lantern"
+scenery = true
+portable = false
+desc = "Letters cut into the orrery's base."
+read = "WHEN THE FIVE ARE SET, NAME THE EVENING STAR, AND THE WAY WILL OPEN."
+
+[items.mosaic]
+name = "mosaic"
+words = ["mosaic", "ceiling", "dome", "sky", "shaft", "glow"]
+adj = ["night"]
+where = "lantern"
+scenery = true
+portable = false
+desc = "Gold tesserae for stars on a field of lapis. The evening star sits low over a painted island."
+
+# The five star plates.
+
+[items.hare]
+name = "hare plate"
+words = ["plate", "disc", "disk"]
+adj = ["hare", "silver"]
+where = "bell"
+hidden = true
+plate = true
+desc = "A silver disc engraved with the stars of the Hare."
+
+[items.heron]
+name = "heron plate"
+words = ["plate", "disc", "disk"]
+adj = ["heron", "silver"]
+where = "folio"
+hidden = true
+plate = true
+desc = "A silver disc engraved with the stars of the Heron."
+
+[items.ship]
+name = "ship plate"
+words = ["plate", "disc", "disk"]
+adj = ["ship", "silver"]
+where = "sarcophagus"
+plate = true
+desc = "A silver disc engraved with the stars of the Ship."
+
+[items.crown]
+name = "crown plate"
+words = ["plate", "disc", "disk"]
+adj = ["crown", "silver"]
+where = "silt"
+hidden = true
+plate = true
+desc = "A silver disc engraved with the stars of the Crown."
+
+[items.gullplate]
+name = "gull plate"
+words = ["plate", "disc", "disk"]
+adj = ["gull", "silver"]
+where = "nest"
+hidden = true
+plate = true
+desc = "A silver disc engraved with the stars of the Gull. Fitting."
+
+# ---------------------------------------------------------------------------
+# Banter: replies from the survey journal to lines that aren't commands.
+# The first entry whose words (or phrases) appear in the line answers, those
+# for the current room first; its replies take turns.  With --llm, a model
+# answers longer lines; these still answer short ones, instantly.
+
+# Lines for failures and silliness, said in turn.  {the}/{The} is the item.
+# A key "<situation>_<item id>" (cant_take_gull) wins over "<situation>".
+[quips]
+not_food = [
+    "You consider {the} from a culinary angle. It does not come out of it well.",
+    "{The} would be crunchy, indigestible and, worst of all, unsalted.",
+    "You are hungry, but not {the} hungry.",
+]
+not_food_gull = [
+    "The gull has had exactly the same idea about you, and it's further along with it.",
+    "Raw gull. It's the sort of meal people write letters home about, as a warning.",
+]
+not_food_journal = ["Eat your words, by all means. Not the paper they're written on."]
+not_food_slab = ["Your dentist, were one within a hundred miles, would weep."]
+cant_take = [
+    "{The} stays exactly where it is. So, for now, do you.",
+    "You give {the} a heave. {The} wins.",
+    "That's fixed in place, and has been since before your grandmother.",
+]
+cant_take_gull = [
+    "The gull would have your fingers off.",
+    "You reach for the gull. The gull reaches for your eyes. A draw is declared.",
+]
+cant_take_bell = ["It's a church bell. You are one surveyor."]
+already_have = ["You already have {the}. Hoarding suits you.", "You're holding {the}. Check your hands."]
+not_held = ["You aren't carrying {the}, which simplifies dropping it enormously."]
+not_here = [
+    "You can't see any {what} here, and you've looked quite hard.",
+    "No {what} here. The island is short on {what} generally.",
+    "There is no {what}. There may never have been a {what}.",
+]
+cant_go = [
+    "You can't go that way.",
+    "You walk smartly {dir} into a wall. The wall wins on points.",
+    "There's no way {dir}, unless you know something about masonry that I don't.",
+]
+cant_climb = ["You can't climb that.", "You'd need to be a gull, or very much lighter."]
+nothing = ["Nothing happens.", "Nothing happens, with great conviction.", "{The} is unmoved, in every sense."]
+attack = [
+    "Violence won't help you here. It rarely does with {the}.",
+    "You strike {the}. {The} takes it stoically. Your knuckles do not.",
+]
+attack_gull = [
+    "The gull is well out of reach, and it knows it.",
+    "You shake a fist at the gull. It shakes a wing back, ruder somehow.",
+]
+attack_air = ["You lash out at nothing in particular. Nothing in particular is unharmed."]
+kiss = ["You kiss {the}. It's cold, and the relationship goes no further.", "{The} has no strong feelings about you either way."]
+kiss_gull = ["The gull, startled, considers your face as a food source. You withdraw."]
+kiss_journal = ["You kiss your journal. I'm touched, and slightly damp."]
+kiss_air = ["You pucker at the empty air. The empty air is spoken for."]
+hug = ["You hug {the}. It does not hug back.", "{The} accepts the embrace in the spirit in which it was given: silently."]
+hug_gull = ["Absolutely not. That gull has a beak and no sense of romance."]
+hug_air = ["You hug yourself. Somebody has to."]
+touch_gull = ["You touch the gull, briefly. The gull touches you, less briefly. Ow."]
+swim = ["The water here is cold enough to stop your heart. Find another way.", "You'd sink like a surveyor."]
+jump = ["You jump on the spot. You feel slightly sillier.", "Wheee. Nothing changes, except your dignity."]
+fly = ["You flap your arms. The gull watches, professionally unimpressed.", "Gravity, as usual, has the last word."]
+sleep = ["Not with the tide rising.", "You could sleep. The sea would wake you, briefly, at the end."]
+sing = ["Your voice comes back to you from the stones, thinner than it went out.", "You sing a sea shanty. Somewhere, the sea takes it personally."]
+dance = ["You dance a short, angry jig. The stones applaud by not falling on you.", "You dance. Nobody is watching. This is, on balance, a mercy."]
+cry = ["You have a little cry. The sea, which has salt to spare, is unimpressed.", "There, there. Map something; it helps."]
+laugh = ["You laugh. The abbey doesn't. Abbeys rarely do.", "Ha. Ha ha. The echo sounds less sure."]
+scream = ["You scream. Several gulls scream back, with more practice.", "AAAAAH. The abbey absorbs it, as it has absorbed a hundred years of silence."]
+sit = ["You sit down. The stone is wet. You stand up again.", "You take a moment. The tide does not."]
+think = ["You think. It's a start.", "You ponder. HINT might ponder better."]
+hide = ["You hide. Nothing is looking for you, which makes it very easy.", "You crouch behind your journal. It's not much of a wall."]
+swear = ["Language! The brothers took a vow of silence, and you're why.", "You curse fluently in three languages and one dialect of Admiralty."]
+pretend = ["You pretend. Nobody is fooled, least of all you.", "Very convincing. You have a future on the stage, if you have a future."]
+use_what = ["Use {the} how, exactly? Try saying what you want to do with it."]
+nickname = ["Very well, {nick}. I've noted it under 'Eccentricities'.", "{nick} it is. The Admiralty will be thrilled."]
+shrug = [
+    "I didn't follow that, and I'm a book.",
+    "I have no idea what that means, but I've written it down.",
+    "Hm. Try a verb. I hear they help.",
+]
+
+[[banter]]
+words = ["hello", "hi", "hey", "greetings", "good morning", "good evening", "howdy", "yo", "wassup", "sup", "hiya", "ahoy", "oi"]
+replies = [
+  "Hello yourself. Three days on this rock and you're greeting stationery.",
+  "Yes, hello. I'm still here. Where else would I be?",
+  "Good day to you too. The tide sends its regards.",
+]
+
+[[banter]]
+words = ["thanks", "thank you", "cheers", "ta"]
+replies = [
+  "Don't mention it. Really. I'm trying to keep this professional.",
+  "You're welcome. I'll add it to the margins.",
+]
+
+[[banter]]
+words = ["who are you", "what are you", "are you alive", "can you talk", "you talk"]
+replies = [
+  "Your survey journal, Admiralty issue. I have been with you for three hundred pages and I have opinions about most of them.",
+  "A book. A talking one, apparently. Let's not dwell on it.",
+]
+
+[[banter]]
+words = ["damn", "dammit", "hell", "bloody", "crap", "shit", "fuck", "bugger", "bollocks"]
+replies = [
+  "Language. The monks are listening. Well, they would be.",
+  "I'll write that down as 'expressed some frustration'.",
+  "Feel better? Good. Now, the map.",
+]
+
+[[banter]]
+words = ["stupid", "useless", "dumb", "idiot", "hate you", "shut up"]
+replies = [
+  "I'm a book. You're the one with legs. Use them.",
+  "Charming. I'll remember that when you need a map.",
+]
+
+[[banter]]
+words = ["xyzzy", "plugh", "plover", "frotz"]
+replies = [
+  "Nothing happens. It never did, you know. Wrong island.",
+  "A hollow voice says 'fool'. Mostly I made that up.",
+]
+
+[[banter]]
+words = ["scared", "afraid", "creepy", "frightened", "spooky", "nervous"]
+replies = [
+  "Noted. Keep the lantern high and keep moving. The dead have been very well behaved so far.",
+  "So am I, and I'm paper. Onwards.",
+]
+
+[[banter]]
+words = ["cold", "tired", "hungry", "wet", "freezing"]
+replies = [
+  "Complaints go in the back pages. There's a lot of room back there.",
+  "The Admiralty thanks you for your sacrifice. In writing, eventually.",
+]
+
+[[banter]]
+words = ["lost", "stuck", "what now", "what do i do", "what should i do", "no idea"]
+replies = [
+  "Try HINT. Or MAP, if you've been sketching properly.",
+  "When in doubt, look at everything twice. Then type HINT.",
+]
+
+[[banter]]
+words = ["lol", "haha", "ha ha", "hah"]
+replies = ["Glad one of us is enjoying this."]
+
+[[banter]]
+words = ["sorry", "apologies"]
+replies = ["Apology noted, in pencil, in case you need to take it back."]
+
+[[banter]]
+words = ["bye", "goodbye", "farewell"]
+replies = ["Going somewhere? The causeway's under six feet of sea. Type QUIT if you mean it."]
+
+[[banter]]
+room = "gate"
+words = ["gull", "bird", "seagull"]
+replies = [
+  "That bird has been staring at you since you arrived. I think it wants something.",
+  "Gulls. All appetite and no manners.",
+]
+
+[[banter]]
+room = "lantern"
+words = ["beautiful", "wow", "amazing", "incredible"]
+replies = ["Isn't it? Draw it carefully. Nobody will believe us otherwise."]

@@ -93,7 +93,51 @@ longer needed):
 | `-fno-exceptions` | disable exceptions and runtime safety traps |
 | `-Wcopy` | report every deep class-value copy that could not be turned into a move |
 | `-fauto-release` / `-fsafety-errors` / `-fobject-guards` | ownership auto-release, promote proven safety traps to errors, heap-use guards |
-| `-l name` / `-L dir` / `-framework name` | link/load C libraries and macOS frameworks in JIT and AOT |
+| `-l name` / `-L dir` / `-framework name` | link/load C libraries and macOS frameworks in JIT and AOT (`-l/path/libfoo.so.1` loads a file) |
+| `-isystem dir` / `-nostdinc` / `@file` | add a system header directory, drop the built-in ones, read options from a file |
+
+### Projects with `cyborg`
+
+`cyborg` is the project runner and build tool, written in ClassyC. A project
+is a `cyproj.toml` plus sources; `cyborg` builds it incrementally and in
+parallel (`classyc -c` → `b2obj` → `cc`), tracks `#include` dependencies,
+and builds `[deps]` libraries first.
+
+```bash
+# Build cyborg itself (it is not part of the CMake build yet)
+./classyc-aot.sh -I include -I src/cyborg src/cyborg/cyborg.cy -o bin/cyborg
+
+cyborg init hello && cyborg run          # JIT: no build step
+cyborg run --aot -- arg1 arg2            # native build, then run
+cyborg build --release                   # .cyborg/build/release/hello
+cyborg run script.cy                     # single file: no manifest needed
+```
+
+```toml
+name = "app"
+kind = "exe"                  # or "lib" (lib_type = "static" | "shared")
+sources = ["src/**/*.cy"]
+
+[compiler]
+auto_release = true           # -fauto-release
+
+[link]
+libs = ["sqlite3"]
+
+[deps]
+geom = "../geom"              # a kind = "lib" project, built and linked first
+```
+
+Where headers and libraries live and how to link comes from
+[`platforms/*.toml`](platforms/README.md), one file per OS or distro family,
+chosen by detection and overridable per machine or per project:
+`cyborg platform` shows what was picked, and `cyborg info` shows where each
+library was found. Details:
+[`newdocs/cyborg-design.md`](newdocs/cyborg-design.md).
+
+For a whole project built this way, see
+[`examples/dungeon`](examples/dungeon/README.md): *The Lantern Below*, a
+text adventure with a parser, a drawn map, and its world in TOML.
 
 ---
 
@@ -323,7 +367,8 @@ Memory has four composable layers (all opt-in except `String` management):
 3. **Heap pointers**: one owner per object, written in the code: `delete` /
    `defer delete`, `owned` bindings and parameters (a plain parameter
    borrows; handing over is `move x`), and owning collections
-   (`List<owned T*>`), all checked by the CFG ownership pass.
+   (`List<owned T*>`), all checked by the CFG ownership pass. `throw p`
+   hands `p` to the handler that catches it.
    `CY_MEM_STATS=check` fails a run that leaves anything alive at exit.
 4. **Escape hatches**: `detach` and `unowned` when handing memory to C.
 
@@ -353,9 +398,11 @@ int main(void) {
 }
 ```
 
-Bundled in `include/`: `list.h`, `map.h`, `set.h`, `chan.h`, `vec.h`, `file.h`,
-`term.h`, `tcp.h`, `httpclient.h` (HTTPS via on-demand OpenSSL), `httpserve.h`,
-and `sqlite.h` (`-l sqlite3`). Details:
+Bundled in `include/`: `list.h`, `map.h`, `set.h`, `chan.h`, `vec.h`, `file.h`
+(`File`, `Path` and `Dir`: text I/O returning `String`, path joins and
+`**` globs, directory walks), `toml.h` (a header-only TOML parser with
+`file:line:col` errors), `term.h`, `tcp.h`, `httpclient.h` (HTTPS via
+on-demand OpenSSL), `httpserve.h`, and `sqlite.h` (`-l sqlite3`). Details:
 [`13-concurrency.md`](newdocs/13-concurrency.md),
 [`14-libraries.md`](newdocs/14-libraries.md).
 
@@ -392,7 +439,7 @@ and `sqlite.h` (`-l sqlite3`). Details:
 - **JIT, tiny AOT binaries & tooling** — `bin/classyc`, `bin/b2obj`
   (ELF / Mach-O), `classyc-aot.sh` (~200 KB stripped native binaries with no VM
   or GC), DWARF v4 debug info, `bin/nmb`, `bin/classyc-lsp`, and the
-  `bin/jitrunner` hot-reload / DAP runner.
+  `bin/jitrunner` hot-reload / DAP runner, plus the `cyborg` project build tool.
 
 ---
 
@@ -449,7 +496,7 @@ compiled, run, and diffed against recorded output by `sh newdocs/check.sh`.
 | Exceptions, `Func` / `Event`, generics, reflection & JSON | [`08`](newdocs/08-exceptions.md), [`09`](newdocs/09-funcs-events.md), [`10`](newdocs/10-generics.md), [`11`](newdocs/11-reflection-json.md) |
 | Memory model, concurrency & bundled libraries | [`12`](newdocs/12-memory.md), [`13`](newdocs/13-concurrency.md), [`14`](newdocs/14-libraries.md) |
 | Known issues, suite status & language review | [`known-issues.md`](newdocs/known-issues.md), [`status.md`](newdocs/status.md), [`CLASSYC_LANGUAGE_REVIEW.md`](newdocs/CLASSYC_LANGUAGE_REVIEW.md) |
-| Planned designs (`cyborg` build tool, `-fstrict-memory`) | [`cyborg-design.md`](newdocs/cyborg-design.md), [`strict-memory-design.md`](newdocs/strict-memory-design.md) |
+| `cyborg` build tool, planned `-fstrict-memory` | [`cyborg-design.md`](newdocs/cyborg-design.md), [`strict-memory-design.md`](newdocs/strict-memory-design.md) |
 
 ### Standout examples
 
@@ -473,11 +520,12 @@ compiled, run, and diffed against recorded output by `sh newdocs/check.sh`.
 ### Test suites
 
 ```bash
-sh cy-validate/run-validate.sh     # 98 / 98 validation programs
-sh cy-validate/run-diag.sh         # 10 / 10 diagnostic suites
-sh bugs/run-bugs.sh                # 47 / 47 self-checking bug regressions
+sh cy-validate/run-validate.sh     # 101 / 101 validation programs
+sh cy-validate/run-diag.sh         # 16 / 16 diagnostic suites
+sh bugs/run-bugs.sh                # 55 / 55 self-checking bug regressions
 sh newdocs/check.sh                # 38 / 38 documented snippets
 ./examples/run-examples.sh         # 111 / 111 example checks
+sh sketch/cyborg/test-cyborg.sh    # cyborg end to end (builds, deps, libs, platforms)
 sh ext/mir/c-tests/runtests.sh ext/mir/c-tests/use-c2m-gen-O3 bin/classyc
 ```
 

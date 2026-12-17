@@ -1,0 +1,53 @@
+n
+take bar
+n
+w
+take lantern
+e
+n
+take rope
+w
+take tinderbox and bread
+search ashes
+take key
+e
+e
+pull rope
+take plate
+u
+take oilcan
+d
+w. s
+tie rope to well
+w
+unlock door with key
+open door
+w
+read folio
+e, e, s
+give bread to gull
+take plate
+n. e
+pry slab with bar
+light lantern with tinderbox
+d
+w
+w
+pry sarcophagus with bar
+take plate
+e
+s
+oil valve
+turn valve
+n
+d
+n
+search silt
+take plate
+s
+e
+put hare plate in orrery
+put heron plate in orrery
+put gull plate, ship plate and crown plate in orrery
+map all
+say ilvaris
