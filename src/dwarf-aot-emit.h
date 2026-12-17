@@ -405,10 +405,8 @@ static void dwarf_aot_emit(MIR_context_t ctx, size_t text_size,
         } else if (v->mach_kind == MIR_DBMACH_REG) {
           if (v->mach_reg < 32) dwbuf_u8(&loc, (uint8_t)(DW_OP_reg0 + v->mach_reg));
           else { dwbuf_u8(&loc, DW_OP_regx); dwbuf_uleb(&loc, v->mach_reg); }
-        } else if (v->loc_kind == MIR_DBLOC_FRAME) {
-          dwbuf_u8(&loc, DW_OP_fbreg);
-          dwbuf_sleb(&loc, v->loc.frame_offset);
-        }
+        } /* else no location: an unresolved frame variable is not at a fixed
+             offset from the frame base, so DW_OP_fbreg would show garbage */
         dwbuf_uleb(dw_info, loc.len);
         if (loc.len > 0) dwbuf_bytes(dw_info, loc.data, loc.len);
         dwbuf_free(&loc);

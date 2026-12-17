@@ -1909,11 +1909,10 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
                             dwbuf_u8(&loc, DW_OP_regx);
                             dwbuf_uleb(&loc, v->mach_reg);
                         }
-                    } else if (v->loc_kind == MIR_DBLOC_FRAME) {
-                        /* DW_OP_fbreg <offset> */
-                        dwbuf_u8(&loc, DW_OP_fbreg);
-                        dwbuf_sleb(&loc, v->loc.frame_offset);
                     }
+                    /* An unresolved MIR_DBLOC_FRAME variable gets no location:
+                       its frame area is not at a fixed offset from the frame
+                       base (the CFA), so DW_OP_fbreg would show garbage. */
                     dwbuf_uleb(&dw_info, loc.len); /* exprloc length (0 = unavailable) */
                     if (loc.len > 0) dwbuf_bytes(&dw_info, loc.data, loc.len);
                     dwbuf_free(&loc);
