@@ -161,15 +161,46 @@ if(NOT APPLE)
   target_link_libraries(nmb PRIVATE m)
 endif()
 
-# ------------------ Optional: Examples and classyc-aot support -----------------------
-# You can extend this to build examples if desired, but since they use classyc-aot script,
-# the main targets above should suffice for manual use.
+include(GNUInstallDirs)
+
+# ------------------ cyborg ---------------------------------------------------
+# cyborg, the project runner and build tool, is written in ClassyC: build it
+# with the classyc and b2obj just built, through classyc-aot.sh (the same
+# bootstrap as src/cyborg/cyproj.toml describes).  It rebuilds when either
+# tool, its sources, the headers or the AOT runtime change.
+option(CLASSYC_BUILD_CYBORG "Build the cyborg project tool" ON)
+if(CLASSYC_BUILD_CYBORG AND UNIX)
+  if(APPLE)
+    set(CYBORG_B2OBJ b2objmac)
+  else()
+    set(CYBORG_B2OBJ b2obj)
+  endif()
+  find_program(CYBORG_BASH bash)
+  file(GLOB CYBORG_DEPENDS CONFIGURE_DEPENDS
+       ${CMAKE_SOURCE_DIR}/src/cyborg/*.cy
+       ${CMAKE_SOURCE_DIR}/src/cyborg/*.h
+       ${CMAKE_SOURCE_DIR}/include/*.h)
+  set(CYBORG_EXE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/cyborg)
+  add_custom_command(
+      OUTPUT ${CYBORG_EXE}
+      COMMAND ${CMAKE_COMMAND} -E env
+              C2M=$<TARGET_FILE:classyc> B2OBJ=$<TARGET_FILE:${CYBORG_B2OBJ}>
+              ${CYBORG_BASH} ${CMAKE_SOURCE_DIR}/classyc-aot.sh -O2
+              -I ${CMAKE_SOURCE_DIR}/include -I ${CMAKE_SOURCE_DIR}/src/cyborg
+              ${CMAKE_SOURCE_DIR}/src/cyborg/cyborg.cy -o ${CYBORG_EXE}
+      DEPENDS classyc ${CYBORG_B2OBJ} ${CYBORG_DEPENDS}
+              ${CMAKE_SOURCE_DIR}/classyc-aot.sh
+              ${CMAKE_SOURCE_DIR}/src/mir-aot-runtime.c
+      COMMENT "Building cyborg with classyc"
+      VERBATIM)
+  add_custom_target(cyborg ALL DEPENDS ${CYBORG_EXE})
+  install(PROGRAMS ${CYBORG_EXE} DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # ------------------ Install ------------------------------------------------
 # Works identically for a system install (default prefix /usr/local, needs
 # sudo/root) and a per-user install (-DCMAKE_INSTALL_PREFIX=$HOME/.classyc,
 # no elevated privileges) — same rules, different prefix.
-include(GNUInstallDirs)
 
 install(TARGETS classyc classyc-lsp nmb
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

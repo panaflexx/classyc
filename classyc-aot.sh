@@ -62,7 +62,9 @@ usage () { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; }
 #                support files under <prefix>/share/classyc/... and
 #                <prefix>/lib (see CMakeLists.txt's install() rules).
 script_dir=$(cd "$(dirname "$0")" && pwd)
-if [ -x "$script_dir/bin/classyc" ]; then
+# The repo tree is known by its runtime source, so an out-of-tree CMake build
+# (no ./bin yet, tools passed in C2M / B2OBJ) still finds the support files.
+if [ -x "$script_dir/bin/classyc" ] || [ -f "$script_dir/src/mir-aot-runtime.c" ]; then
   tool_dir="$script_dir/bin"
   include_dir="$script_dir/include"
   csrc_dir="$script_dir/src"

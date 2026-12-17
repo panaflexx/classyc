@@ -104,7 +104,8 @@ parallel (`classyc -c` → `b2obj` → `cc`), tracks `#include` dependencies,
 and builds `[deps]` libraries first.
 
 ```bash
-# Build cyborg itself (it is not part of the CMake build yet)
+# The CMake build makes bin/cyborg (turn off with -DCLASSYC_BUILD_CYBORG=OFF);
+# by hand it is:
 ./classyc-aot.sh -I include -I src/cyborg src/cyborg/cyborg.cy -o bin/cyborg
 
 cyborg init hello && cyborg run          # JIT: no build step
