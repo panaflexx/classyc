@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
 #include "list.h"
 #include "map.h"
 
@@ -224,6 +225,21 @@ class TomlValue {
     void Put(String key, owned TomlValue *val) {
         if (Kind != TomlTable) { delete val; throw new InvalidOperationException("Put on a non-table TOML value"); }
         Fields.Set(key, move val);
+    }
+
+    /* A deep copy (Line kept; parser bookkeeping reset). */
+    TomlValue *Clone() {
+        TomlValue *c = new TomlValue(Kind);
+        c.Str = Str;
+        c.Int = Int;
+        c.Float = Float;
+        c.Bool = Bool;
+        c.Line = Line;
+        if (Kind == TomlArray)
+            for (int i = 0; i < Items.Count(); i++) c.Items.Add(Items[i].Clone());
+        if (Kind == TomlTable)
+            for (auto k, v in Fields) c.Fields.Set(k, v.Clone());
+        return c;
     }
 
     /* Append VAL to this array. */

@@ -10,27 +10,27 @@
 
        #include "include/httpclient.h"
 
-       auto resp = Http.get("https://pokeapi.co/api/v2/pokemon/ditto");
+       auto resp = Http.Get("https://pokeapi.co/api/v2/pokemon/ditto");
        defer delete resp;
 
-       if (resp->ok()) {
-           dict d = resp->asDict();              // parse JSON body -> dict
+       if (resp.Ok()) {
+           dict d = resp.AsDict();               // parse JSON body -> dict
            printf("#%d %s\n", (int)d.id, (char*)d.name);
        } else {
-           printf("HTTP %d  %s\n", resp->status, (char*)resp->error);
+           printf("HTTP %d  %s\n", resp.status, (char*)resp.error);
        }
 
    ── API ───────────────────────────────────────────────────────────────────
 
-       Http.get(url)                         -> HttpResponse*
-       Http.get(url, List<String>* headers)  -> HttpResponse*   // extra headers
-       Http.post(url, contentType, body)     -> HttpResponse*
-       Http.put(url, contentType, body)      -> HttpResponse*
-       Http.del(url)                         -> HttpResponse*
-       Http.request(method, url, headers, body) -> HttpResponse*
+       Http.Get(url)                         -> HttpResponse*
+       Http.Get(url, List<String>* headers)  -> HttpResponse*   // extra headers
+       Http.Post(url, contentType, body)     -> HttpResponse*
+       Http.Put(url, contentType, body)      -> HttpResponse*
+       Http.Delete(url)                      -> HttpResponse*
+       Http.Request(method, url, headers, body) -> HttpResponse*
 
-       Http.download(url, FILE* out)         -> HttpResponse*   // stream body
-       Http.download(method, url, headers, body, FILE* out) -> HttpResponse*
+       Http.Download(url, FILE* out)         -> HttpResponse*   // stream body
+       Http.Download(method, url, headers, body, FILE* out) -> HttpResponse*
 
        Extra headers are passed as a List<String> of "Name: Value" lines.
 
@@ -42,12 +42,12 @@
        dict    headers       // response headers (lower-cased names)
        String  body          // decoded response body (chunked is handled)
 
-       resp->ok()                  // 1 when no error and status in 200..299
-       resp->header("name")        // case-insensitive lookup -> String or NULL
-       resp->headerNames()         // -> List<String>* (caller deletes)
-       resp->asDict()              // parse JSON body -> dict
-       resp->length()              // body length in bytes
-       resp->Print()               // dump status + headers + body
+       resp.Ok()                   // 1 when no error and status in 200..299
+       resp.Header("name")         // case-insensitive lookup -> String or NULL
+       resp.HeaderNames()          // -> List<String>* (caller deletes)
+       resp.AsDict()               // parse JSON body -> dict
+       resp.Length()               // body length in bytes
+       resp.Print()                // dump status + headers + body
 
    ── Notes ──────────────────────────────────────────────────────────────────
 
@@ -71,14 +71,14 @@
      socket is probed for liveness; if the peer dropped it (or it has gone
      stale) the connection is discarded and the request transparently
      redialed.  Servers may opt out with `Connection: close`, which is honored.
-   * `Http.download(url, out)` streams the body straight to a FILE* instead of
+   * `Http.Download(url, out)` streams the body straight to a FILE* instead of
      buffering it, so large transfers need no full-response allocation.  The
      returned HttpResponse still carries status + headers; `length()` reports
      the number of bytes written and `body` is empty.
    * Each HttpResponse owns one heap buffer (the raw response); `statusText`
      and `body` are views into it, freed together by `delete` / `defer delete`.
    * Blocking I/O with a 20s send/recv timeout.  No redirect following (a 3xx
-     is returned as-is so you can read `resp->header("location")`).
+     is returned as-is so you can read `resp.Header("location")`).
    ========================================================================= */
 
 #ifndef CLASSYC_HTTPCLIENT_H
@@ -1042,7 +1042,7 @@ class HttpResponse {
     dict   headers;      /* response headers, names lower-cased              */
     String body;         /* decoded body (view into `raw`)                   */
     char  *raw;          /* owned heap buffer holding the whole response     */
-    long   downloaded;   /* bytes streamed to a FILE* by Http.download (else 0) */
+    long   downloaded;   /* bytes streamed to a FILE* by Http.Download (else 0) */
     dict   jsonCache;    /* lazily-parsed body dict (owned); valid iff jsonParsed */
     int    jsonParsed;   /* 1 once asDict() has populated jsonCache            */
 

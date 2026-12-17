@@ -2662,6 +2662,16 @@ static void fstring_record_expansion (c2m_ctx_t c2m_ctx, token_t fstr) {
           i += 2;
           continue;
         }
+        if (ec == '"' || ec == '\'') {
+          /* a literal in the expression: copy it whole, braces and all */
+          VARR_PUSH (char, ebuf, ec);
+          for (i++; i < end && raw[i] != ec; i++) {
+            VARR_PUSH (char, ebuf, raw[i]);
+            if (raw[i] == '\\' && i + 1 < end) VARR_PUSH (char, ebuf, raw[++i]);
+          }
+          if (i < end) VARR_PUSH (char, ebuf, raw[i++]);
+          continue;
+        }
         if (ec == '{') {
           depth++;
         } else if (ec == '}') {

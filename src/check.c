@@ -12697,77 +12697,8 @@ static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
           e = r->attr;
           break;
         }
-        /* String arena scope: gen emits c2m_str_release_to at every return,
-           and only a *returned* String is protected via release_keeping.
-           Class fields go through c2m_str_own (private heap copy).  A plain
-           store through an out-param `String *` does neither — the pointer
-           written to the caller dangles as soon as this function returns:
-
-               void f (String *out) {
-                 *out = f"id={n}";   // UAF after return
-               }
-
-           Scope (keep noise down):
-             - Only simple `*id = …` (out-param shape), not `*(p+i) = …`
-               (List/Map buffer writes).
-             - Suppress when the RHS is a non-tracked value (literal), an
-               explicit detach, or a plain pointer load (`*p`, a[i], field)
-               that is not itself a fresh arena allocation in this statement.
-           Safe escapes: return-by-value, `detach <expr>` / `.detach()`,
-           string literals, class-field assignment. */
-        if (op1->code == N_DEREF && builtin_string_type_p (t1)) {
-          node_t base = NL_HEAD (op1->u.ops);
-          while (base != NULL && base->code == N_CAST)
-            base = NL_EL (base->u.ops, 1);
-          if (base != NULL && base->code == N_ID) {
-            node_t rhs = op2;
-            while (rhs != NULL && rhs->code == N_CAST)
-              rhs = NL_EL (rhs->u.ops, 1);
-            int safe_p = 0;
-            if (rhs == NULL)
-              safe_p = 1;
-            else if (rhs->code == N_STR)
-              safe_p = 1; /* string literal — not arena-tracked */
-            else if (rhs->code == N_DETACH)
-              safe_p = 1; /* explicit detach — removed from tracker */
-            else if (rhs->code == N_DEREF || rhs->code == N_IND
-                     || rhs->code == N_FIELD || rhs->code == N_DEREF_FIELD)
-              /* Copying an existing pointer (e.g. List.TryGet) — not a
-                 fresh f-string/concat in this statement.  Still UAF if the
-                 source was allocated earlier in *this* function; that case
-                 is rarer and needs flow-sensitive analysis. */
-              safe_p = 1;
-            else if (rhs->code == N_CALL) {
-              node_t fn = NL_HEAD (rhs->u.ops);
-              if (fn != NULL
-                  && (fn->code == N_FIELD || fn->code == N_DEREF_FIELD)) {
-                node_t mid = NL_EL (fn->u.ops, 1);
-                if (mid != NULL && mid->code == N_ID
-                    && strcmp (mid->u.s.s, "Detach") == 0)
-                  safe_p = 1;
-              }
-            }
-            /* Opt out via `__attribute__((da_ignore))` on the enclosing
-               function/method (list.h / map.h / set.h already annotate their
-               methods).  No blanket ".h" silence — the attribute is the
-               intentional contract for stdlib internals. */
-            if (!safe_p) {
-              int ignore_p = 0;
-              if (curr_func_def != NULL && curr_func_def->attr != NULL
-                  && curr_func_def->attr != (void *) ((intptr_t) -1)
-                  && curr_func_def->attr != PRECHECK_DA_IGNORE) {
-                decl_t fdecl = (decl_t) curr_func_def->attr;
-                if (fdecl->da_ignore_p) ignore_p = 1;
-              }
-              if (!ignore_p)
-                warning (c2m_ctx, POS (r),
-                         "String stored through pointer may be freed when "
-                         "this function returns (use-after-free); return the "
-                         "String by value, or store `detach <expr>` / "
-                         "`<expr>.detach()` so it survives the scope");
-            }
-          }
-        }
+        /* A String stored through a raw pointer (`*out = s`) is an error in
+           gen.c (raw_rc_store_error): nothing would count the reference. */
         *e->type = *t1;
         if ((e->type2 = assign_expr_type) != NULL) set_type_layout (c2m_ctx, assign_expr_type);
         break;

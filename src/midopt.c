@@ -281,6 +281,7 @@ static void midopt_mark_named_on_class (c2m_ctx_t c2m_ctx, node_t class_tag, con
 
 /* ── AST walk: collect uses / apply elisions ─────────────────────────────── */
 
+static void midopt_keep_dtors_on_class (node_t class_tag);
 static void midopt_collect_uses (c2m_ctx_t c2m_ctx, node_t n, node_t class_tag);
 
 /* c11_cond_known lives in classyc.c (also used by gen to skip dead arms). */
@@ -620,11 +621,22 @@ static void midopt_collect_uses (c2m_ctx_t c2m_ctx, node_t n, node_t class_tag) 
     }
   }
 
-  /* delete p: r->attr is the resolved destructor N_FUNC_DEF (or NULL / -1). */
+  /* delete p: r->attr is the resolved destructor N_FUNC_DEF (or NULL / -1).
+     The destructor gen synthesizes also runs the destructors of p's by-value
+     class fields (a `List<owned T*>` frees its elements), which may have no
+     other use in this file when p's class is built elsewhere: keep them. */
   if (n->code == N_DELETE) {
     node_t dtor = (node_t) n->attr;
+    node_t operand = NL_EL (n->u.ops, 1); /* ops: labels, then the pointer */
     if (dtor != NULL && dtor != (node_t) (intptr_t) -1 && dtor->code == N_FUNC_DEF)
       midopt_mark_keep (dtor);
+    if (operand != NULL && operand->attr != NULL && operand->attr != (void *) ((intptr_t) -1)
+        && midopt_expr_node_p (operand->code)) {
+      struct type *ot = ((struct expr *) operand->attr)->type;
+      if (ot != NULL && ot->mode == TM_PTR && ot->u.ptr_type != NULL
+          && ot->u.ptr_type->mode == TM_CLASS)
+        midopt_keep_dtors_on_class (ot->u.ptr_type->u.tag_type);
+    }
   }
 
   if (midopt_collect_c11_p (c2m_ctx, n, class_tag)) return;
@@ -4672,6 +4684,10 @@ static void midopt_commit_inlines (c2m_ctx_t c2m_ctx, node_t module) {
    midopt_dead_p.  Exported C functions are never pruned. */
 static VARR (node_t) * midopt_skeep;
 static VARR (node_t) * midopt_swork;
+/* The internal free functions sorted by name: a call checked before the
+   definition (through a `static void f (...);` prototype) has the prototype
+   as its def_node, so it is resolved to the definition by name. */
+static VARR (node_t) * midopt_sdefs;
 
 static int midopt_internal_free_p (node_t f) {
   decl_t d;
@@ -4707,6 +4723,34 @@ static void midopt_skeep_mark (node_t f) {
 
 static void midopt_skeep_walk (node_t n);
 
+static int midopt_sdef_cmp (const void *a, const void *b) {
+  return strcmp (midopt_func_name (*(const node_t *) a), midopt_func_name (*(const node_t *) b));
+}
+
+static void midopt_sdefs_collect (node_t n) {
+  if (n == NULL) return;
+  if (n->code == N_FUNC_DEF) {
+    if (midopt_internal_free_p (n)) VARR_PUSH (node_t, midopt_sdefs, n);
+    return;
+  }
+  if (!midopt_node_has_ops (n->code)) return;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) midopt_sdefs_collect (c);
+}
+
+/* The definition of the internal free function NAME, or NULL. */
+static node_t midopt_sdef_find (const char *name) {
+  size_t lo = 0, hi = midopt_sdefs == NULL ? 0 : VARR_LENGTH (node_t, midopt_sdefs);
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    node_t f = VARR_GET (node_t, midopt_sdefs, mid);
+    int c = strcmp (name, midopt_func_name (f));
+    if (c == 0) return f;
+    if (c < 0) hi = mid;
+    else lo = mid + 1;
+  }
+  return NULL;
+}
+
 static void midopt_skeep_from_expr (node_t n) {
   struct expr *e;
   node_t def;
@@ -4715,7 +4759,17 @@ static void midopt_skeep_from_expr (node_t n) {
   e = (struct expr *) n->attr;
   def = e->def_node;
   if (def == NULL || def == (node_t) (intptr_t) 1 || def == (node_t) (intptr_t) 2) return;
-  if (def->code == N_FUNC_DEF) midopt_skeep_mark (def);
+  if (def->code == N_FUNC_DEF) {
+    midopt_skeep_mark (def);
+  } else if (def->code == N_SPEC_DECL && n->code == N_ID && def->attr != NULL
+             && def->attr != (void *) ((intptr_t) -1)) {
+    /* a reference through a prototype */
+    decl_t d = (decl_t) def->attr;
+    if (d->decl_spec.type != NULL && d->decl_spec.type->mode == TM_FUNC) {
+      node_t f = midopt_sdef_find (n->u.s.s);
+      if (f != NULL) midopt_skeep_mark (f);
+    }
+  }
 }
 
 static void midopt_skeep_walk (node_t n) {
@@ -4777,6 +4831,11 @@ static void midopt_prune_static_funcs (c2m_ctx_t c2m_ctx, node_t module) {
 
   VARR_CREATE (node_t, midopt_skeep, alloc, 16);
   VARR_CREATE (node_t, midopt_swork, alloc, 16);
+  VARR_CREATE (node_t, midopt_sdefs, alloc, 16);
+  midopt_sdefs_collect (module);
+  if (VARR_LENGTH (node_t, midopt_sdefs) > 1)
+    qsort (VARR_ADDR (node_t, midopt_sdefs), VARR_LENGTH (node_t, midopt_sdefs), sizeof (node_t),
+           midopt_sdef_cmp);
   midopt_skeep_seed (c2m_ctx, module);
   wi = 0;
   while (wi < VARR_LENGTH (node_t, midopt_swork)) {
@@ -4790,8 +4849,10 @@ static void midopt_prune_static_funcs (c2m_ctx_t c2m_ctx, node_t module) {
              (unsigned long) VARR_LENGTH (node_t, midopt_skeep), n_dead);
   VARR_DESTROY (node_t, midopt_skeep);
   VARR_DESTROY (node_t, midopt_swork);
+  VARR_DESTROY (node_t, midopt_sdefs);
   midopt_skeep = NULL;
   midopt_swork = NULL;
+  midopt_sdefs = NULL;
 }
 
 /* Safety lattice only pays when gen will emit traps.  -fno-exceptions (the
@@ -4804,6 +4865,7 @@ static int midopt_want_safety_p (c2m_ctx_t c2m_ctx) {
 static void midopt_late_passes (c2m_ctx_t c2m_ctx, node_t module) {
   midopt_log ("phase 7: static DCE");
   midopt_prune_static_funcs (c2m_ctx, module);
+  if (midopt_level == 0) return; /* -O0: pruning only */
 
   midopt_safety_n_warn = 0;
   midopt_safety_n_elide = 0;
@@ -4850,11 +4912,13 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
                    : midopt_latch_opt_level (c2m_ctx);
   midopt_t0 = midopt_now ();
   midopt_n_safety_func = 0;
-  if (midopt_level == 0) {
-    if (midopt_verbose_p || midopt_dump_p)
-      fprintf (stderr, "  [midopt] SKIPPED (-O0: no inline/DCE/safety)\n");
-    return;
-  }
+  /* -O0 still drops what nothing reaches (unused methods of the library
+     headers' classes and monomorphs, unreferenced statics): that only
+     removes code, so a debug build stays as debuggable and much smaller.
+     Everything that changes the code kept (inlining, trap elision, for-in
+     by-ref) waits for -O1. */
+  if (midopt_level == 0 && (midopt_verbose_p || midopt_dump_p))
+    fprintf (stderr, "  [midopt] -O0: dead-code pruning only (no inline/safety/byref)\n");
   VARR_CREATE (node_t, midopt_keep, alloc, 64);
   VARR_CREATE (node_t, midopt_work, alloc, 64);
   VARR_CREATE (node_t, midopt_icand, alloc, 64);
@@ -4865,8 +4929,10 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
      reachability/pruning machinery below -- run it unconditionally, before
      any early return (e.g. the "zero method keeps" safety net) that would
      otherwise skip it in a file with no classyc classes at all. */
-  midopt_log ("phase 0: mark inline free funcs");
-  midopt_mark_inline_free_funcs (c2m_ctx, module);
+  if (midopt_level > 0) {
+    midopt_log ("phase 0: mark inline free funcs");
+    midopt_mark_inline_free_funcs (c2m_ctx, module);
+  }
 
   /* 1) Seed ONLY from free functions (and nested decls/ctors in them). */
   midopt_log ("phase 1: seed from free funcs");
@@ -4913,19 +4979,21 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
   if (VARR_LENGTH (node_t, midopt_keep) == 0) {
     midopt_log ("no method keeps — skip dead pruning");
     midopt_mark_dead_prelude_methods (c2m_ctx, module);
-    midopt_log ("phase 4b: commit inlines (cost analyzer)");
-    midopt_commit_inlines (c2m_ctx, module);
     /* Pure C TU (oggenc): C16 static DCE has been observed to drop live
        helpers whose def_node the AST walk missed (K&R / implicit decl).
        Skip prune; still run safety/byref no-ops. */
     midopt_safety_n_warn = 0;
     midopt_safety_n_elide = 0;
-    if (midopt_want_safety_p (c2m_ctx)) {
-      midopt_log ("phase 5: safety lattice");
-      midopt_safety_module (c2m_ctx, module);
-      midopt_elide_walk (c2m_ctx, module);
+    if (midopt_level > 0) {
+      midopt_log ("phase 4b: commit inlines (cost analyzer)");
+      midopt_commit_inlines (c2m_ctx, module);
+      if (midopt_want_safety_p (c2m_ctx)) {
+        midopt_log ("phase 5: safety lattice");
+        midopt_safety_module (c2m_ctx, module);
+        midopt_elide_walk (c2m_ctx, module);
+      }
+      midopt_byref_module (c2m_ctx, module);
     }
-    midopt_byref_module (c2m_ctx, module);
     if (c2m_options != NULL && c2m_options->verbose_p) {
       FILE *f = c2m_options->message_file != NULL ? c2m_options->message_file : stderr;
       fprintf (f, "  [midopt] class methods=unknown kept=0 dead=0 (prune skipped)\n");
@@ -4946,11 +5014,11 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
   midopt_log ("phase 3d: mark dead methods");
   midopt_mark_dead_methods (c2m_ctx, module, &n_methods, &n_dead);
 
-  /* 4) Mark only trivial scalar accessors for MIR_INLINE.
+  /* 4) Mark only trivial scalar accessors for MIR_INLINE (not at -O0).
      Do NOT mark Get/GetMut — MIR_INLINE of methods that return pointers into
      `this` buffers has been observed to miscompile chaining (GetMut().Boost).
      Dense List Count/IsEmpty/Capacity are open-coded in gen instead. */
-  {
+  if (midopt_level > 0) {
     size_t ki;
     for (ki = 0; ki < VARR_LENGTH (node_t, midopt_keep); ki++) {
       node_t f = VARR_GET (node_t, midopt_keep, ki);
@@ -4962,8 +5030,10 @@ static void midopt_run (c2m_ctx_t c2m_ctx, node_t module) {
     }
   }
 
-  midopt_log ("phase 4b: commit inlines (cost analyzer)");
-  midopt_commit_inlines (c2m_ctx, module);
+  if (midopt_level > 0) {
+    midopt_log ("phase 4b: commit inlines (cost analyzer)");
+    midopt_commit_inlines (c2m_ctx, module);
+  }
 
   /* 5–7) DCE statics, then safety (if traps exist), then for-in byref. */
   midopt_late_passes (c2m_ctx, module);

@@ -24,7 +24,7 @@ Arguments after `-eg` (etc.) go to the program.
 | | |
 |---|---|
 | `-g` | debug info: source lines, types, variables. Also turns off inlining so every call keeps its frame |
-| `-O0` .. `-O3` | MIR generator, midopt and inliner level; `-O2` is the default |
+| `-O0` .. `-O3` | MIR generator, midopt and inliner level; `-O2` is the default. `-O0` still drops unreachable functions and methods (nothing else), so debug builds stay small |
 | `-Wcopy` | warn at each deep copy of a class value the compiler couldn't turn into a move ([05](05-classes.md)) |
 | `-w` | no warnings |
 | `-fno-ownership` | no ownership checking, for fast compiles; programs behave the same ([12](12-memory.md)) |

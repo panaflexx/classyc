@@ -964,8 +964,15 @@ C2M_STR_API int64_t c2m_str_contains (const char *s, const char *needle) {
   return c2m_str_index_of (s, needle) >= 0;
 }
 
+/* Whitespace for Trim, as C#'s ASCII range: space, \t \n \v \f \r.  Other
+   control bytes are text: an ANSI escape (ESC, 0x1B) that starts a String
+   must survive Trim. */
+static int c2m__trim_space_p (unsigned char c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 /* Return a fresh tracked String with leading and trailing ASCII whitespace
-   (any byte <= ' ') stripped.  NULL input yields the empty string. */
+   stripped.  NULL input yields the empty string. */
 C2M_STR_API char *c2m_str_trim (const char *s) {
   size_t n, start, end;
   char *r;
@@ -973,8 +980,8 @@ C2M_STR_API char *c2m_str_trim (const char *s) {
   n = c2m__bytelen (s);
   start = 0;
   end   = n;
-  while (start < end && (unsigned char) s[start] <= ' ') start++;
-  while (end > start && (unsigned char) s[end - 1] <= ' ') end--;
+  while (start < end && c2m__trim_space_p ((unsigned char) s[start])) start++;
+  while (end > start && c2m__trim_space_p ((unsigned char) s[end - 1])) end--;
   if (start == end) return c2m__empty_string ();
   r = (char *) c2m__str_alloc (end - start + 1);
   if (r == NULL) return NULL;

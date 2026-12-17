@@ -14,9 +14,15 @@ Known gaps:
 
 - A local `T arr[N];` does not run `T()` on each element (elements with user
   destructors are tracked per slot so `~T()` runs only after a store, and not
-  after `move arr[i]`). `thread_local` class objects are not constructed. A
-  global or `static` class value's destructor does not run at process exit.
-  File-scope constructors run only in the translation unit that defines `main`.
+  after `move arr[i]`). `thread_local` class objects are not constructed.
+  File-scope constructors run only in the translation unit that defines `main`:
+  a global with a constructor in another file stays zeroed (a `List`, `Map`
+  or `Set` works zeroed, so collections are fine).
+
+Completed. Global and `static` class values are destroyed at process exit,
+last first, in every file, not only the one with `main`: each function that
+uses one registers its file's destructor with `atexit` on first use
+(`bugs/056`).
 
 Completed. A global, a file-scope `static`, and a function-local `static`
 of class type run the same default constructor a local `Tick t;` runs,
@@ -138,8 +144,6 @@ null ([02](02-language.md)).
 
 - f-string format specs are basic printf specs only: no `{n:5}` without a
   conversion letter, no `,` grouping, no C#-style `{x:N2}`.
-- A string literal inside f-string braces is a syntax error:
-  `f"{tls ? "https" : "http"}"` doesn't parse. Put it in a local first.
 - `#define` macros in scope expand inside f-string `{...}` braces
   (`bugs/034-fstring-macros.cy`), including standard macros like `atomic_load`,
   while literal text outside braces is untouched. Because `#define` still

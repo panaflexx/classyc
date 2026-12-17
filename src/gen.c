@@ -110,12 +110,16 @@ struct gen_ctx {
   node_t cleanup_block_items;
   /* dict runtime helpers */
   MIR_item_t dict_init_funcs[64]; /* generated __dict_init_* funcs */
-  /* Global class values with owned fields or a destructor, declared before
-     main: main registers __cy_global_dtors with atexit, which destroys them
-     (in reverse order), as C++ does for static objects. */
+  /* Global class values with owned fields or a destructor (file scope, and
+     static locals).  __cy_global_dtors destroys them in reverse order at exit,
+     as C++ does for static objects.  Every function that uses one first calls
+     __cy_greg, which registers __cy_global_dtors with atexit once; so a file
+     without main frees its globals too.  Both are defined at the end of the
+     module (gen_finish_global_dtors), after every global is known. */
   decl_t global_value_decls[256];
   int global_value_count;
-  MIR_item_t global_dtors_fwd;
+  MIR_item_t global_dtors_fwd;  /* forward to __cy_greg, once a function calls it */
+  MIR_item_t global_reg_proto;
   int dict_init_func_count;
   /* File-scope class values whose default constructor runs at the start of
      main.  Filled while their storage is generated; the calls are emitted
@@ -6213,6 +6217,17 @@ static int subtree_assigns_tracked_id_p (c2m_ctx_t c2m_ctx, node_t n) {
   return subtree_assigns_tracked_id_in_p (c2m_ctx, n, n);
 }
 
+/* Does the subtree contain a `return` (not in a nested function)? */
+static int subtree_returns_p (node_t n) {
+  if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
+  if (n->code == N_RETURN) return TRUE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+    if (c->code == N_FUNC_DEF) continue;
+    if (subtree_returns_p (c)) return TRUE;
+  }
+  return FALSE;
+}
+
 /* TRUE if the subtree stores a tracked `Any<I>` handle into a
    handle-holding collection via a method call, e.g. `shapes->Add(any<Shape>(new
    Circle(r)))` / `byName->Set(key, h)` where the receiver is a `List<Any<I>*>`
@@ -9283,6 +9298,133 @@ static void gen_func_static_ctor (c2m_ctx_t c2m_ctx, decl_t decl, const char *na
 
 /* Names of the per-object init funcs.  Unique across modules in one process. */
 static int global_ctor_seq;
+
+/* Does the function body BODY use a global class value that is destroyed at
+   exit (one in global_value_decls, or a static local of such a type)?  It
+   must then register __cy_global_dtors before it can fill one.  A global
+   used only from another file through `extern` is not seen here: the file
+   that defines it registers when one of its own functions uses it. */
+static int global_value_decl_p (c2m_ctx_t c2m_ctx, decl_t d) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  for (int gi = 0; gi < gen_ctx->global_value_count; gi++)
+    if (gen_ctx->global_value_decls[gi] == d) return TRUE;
+  return FALSE;
+}
+
+static int global_value_type_p (c2m_ctx_t c2m_ctx, struct type *t) {
+  return t != NULL && t->mode == TM_CLASS
+         && (class_has_owned_fields_p (c2m_ctx, t, 0) || class_has_any_dtor_p (c2m_ctx, t, 0)
+             || func_class_type_p (t) || event_class_type_p (t));
+}
+
+static int func_uses_global_values_p (c2m_ctx_t c2m_ctx, node_t n) {
+  if (n == NULL) return FALSE;
+  if (n->code == N_ID && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
+    node_t def = ((struct expr *) n->attr)->def_node;
+    if (def != NULL && def != (node_t) (intptr_t) 1 && def != (node_t) (intptr_t) 2
+        && def->code == N_SPEC_DECL && def->attr != NULL && def->attr != (void *) ((intptr_t) -1)
+        && global_value_decl_p (c2m_ctx, (decl_t) def->attr))
+      return TRUE;
+  }
+  if (n->code == N_SPEC_DECL && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
+    decl_t d = (decl_t) n->attr;
+    if (d->decl_spec.static_p && !d->decl_spec.thread_local_p && !d->decl_spec.extern_p
+        && !d->decl_spec.typedef_p && global_value_type_p (c2m_ctx, d->decl_spec.type))
+      return TRUE;
+  }
+  if (node_is_leaf_p (n->code)) return FALSE;
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c))
+    if (func_uses_global_values_p (c2m_ctx, c)) return TRUE;
+  return FALSE;
+}
+
+/* Define __cy_global_dtors (destroy the file's global class values, last
+   first) and __cy_greg (register it with atexit, once).  Only when some
+   function called __cy_greg. */
+static void gen_finish_global_dtors (c2m_ctx_t c2m_ctx) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_module_t module;
+  MIR_item_t dtors, guard, ae_proto, ae_item;
+  MIR_type_t rt = MIR_T_I32;
+  MIR_var_t av;
+  MIR_op_t arg;
+  MIR_label_t done;
+  op_t g;
+  int n = gen_ctx->global_value_count;
+  int saved_reg_free_mark = reg_free_mark;
+
+  if (gen_ctx->global_dtors_fwd == NULL || curr_func != NULL) return;
+  module = DLIST_TAIL (MIR_module_t, *MIR_get_module_list (ctx));
+  if (module == NULL) return;
+
+  /* __cy_global_dtors */
+  HTAB_CLEAR (reg_var_t, reg_var_tab);
+  reg_free_mark = 0;
+  curr_func = dtors = MIR_new_func (ctx, "__cy_global_dtors", 0, NULL, 0);
+  {
+    for (int gi = n - 1; gi >= 0; gi--) {
+      decl_t gd = gen_ctx->global_value_decls[gi];
+      op_t addr;
+      if (gd->u.item == NULL) continue;
+      addr = get_new_temp (c2m_ctx, MIR_T_I64);
+      emit2 (c2m_ctx, MIR_MOV, addr.mir_op, MIR_new_ref_op (ctx, gd->u.item));
+      if (func_class_type_p (gd->decl_spec.type) || event_class_type_p (gd->decl_spec.type)) {
+        /* A Func global owns its environment clone; an Event its handler
+           block and firing snapshot (as a field of those types does). */
+        static const char *const blk_fields[] = {"__env", "__blk", "__old"};
+        string_ensure_imports (c2m_ctx);
+        for (int k = 0; k < 3; k++) {
+          node_t em = find_class_field_member (c2m_ctx, gd->decl_spec.type->u.tag_type,
+                                               blk_fields[k]);
+          op_t blk;
+          MIR_op_t darg;
+          if (em == NULL || em->attr == NULL) continue;
+          blk = get_new_temp (c2m_ctx, MIR_T_I64);
+          emit2 (c2m_ctx, MIR_MOV, blk.mir_op,
+                 MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
+                                 addr.mir_op.u.reg, 0, 1));
+          darg = blk.mir_op;
+          gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
+        }
+        continue;
+      }
+      gen_value_destroy (c2m_ctx, addr.mir_op, gd->decl_spec.type);
+    }
+  }
+  emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
+  MIR_finish_func (ctx);
+  HTAB_CLEAR (reg_var_t, reg_var_tab);
+  curr_func = NULL;
+
+  /* __cy_greg: if (!done) { done = 1; atexit (__cy_global_dtors); } */
+  guard = MIR_new_bss (ctx, "__cy_greg_done", 8);
+  av.name = "fn";
+  av.type = MIR_T_I64;
+  ae_proto = MIR_new_proto_arr (ctx, "__cy_atexit_p", 1, &rt, 1, &av);
+  ae_item = MIR_new_import (ctx, "atexit");
+  move_item_to_module_start (module, ae_proto);
+  move_item_to_module_start (module, ae_item);
+  reg_free_mark = 0;
+  curr_func = MIR_new_func (ctx, "__cy_greg", 0, NULL, 0);
+  g = get_new_temp (c2m_ctx, MIR_T_I64);
+  done = MIR_new_label (ctx);
+  emit2 (c2m_ctx, MIR_MOV, g.mir_op, MIR_new_ref_op (ctx, guard));
+  emit2 (c2m_ctx, MIR_BT, MIR_new_label_op (ctx, done),
+         MIR_new_mem_op (ctx, MIR_T_I64, 0, g.mir_op.u.reg, 0, 1));
+  emit2 (c2m_ctx, MIR_MOV, MIR_new_mem_op (ctx, MIR_T_I64, 0, g.mir_op.u.reg, 0, 1),
+         MIR_new_int_op (ctx, 1));
+  arg = MIR_new_ref_op (ctx, dtors);
+  (void) gen_rt_call (c2m_ctx, ae_proto, ae_item, 1, &arg);
+  emit_insn (c2m_ctx, done);
+  emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
+  MIR_finish_func (ctx);
+  HTAB_CLEAR (reg_var_t, reg_var_tab);
+  curr_func = NULL;
+  reg_free_mark = saved_reg_free_mark;
+  gen_ctx->global_value_count = 0;
+  gen_ctx->global_dtors_fwd = NULL;
+}
 
 /* Emit one function that runs every file-scope default constructor, in
    definition order, and call it from main after prologue/dict_init_funcs and
@@ -13135,22 +13277,18 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       }
       dict_init_func_count = 0; /* consumed */
     }
-    if (strcmp (name, "main") == 0 && gen_ctx->global_value_count > 0
-        && gen_ctx->global_dtors_fwd == NULL) {
-      MIR_type_t rt = MIR_T_I32;
-      MIR_var_t av;
-      MIR_item_t ae_proto, ae_item;
-      MIR_op_t arg;
-      av.name = "fn";
-      av.type = MIR_T_I64;
-      ae_proto = MIR_new_proto_arr (ctx, "__cy_atexit_p", 1, &rt, 1, &av);
-      ae_item = MIR_new_import (ctx, "atexit");
-      move_item_to_module_start (curr_func->module, ae_proto);
-      move_item_to_module_start (curr_func->module, ae_item);
-      gen_ctx->global_dtors_fwd = MIR_new_forward (ctx, "__cy_global_dtors");
-      move_item_forward (c2m_ctx, gen_ctx->global_dtors_fwd);
-      arg = MIR_new_ref_op (ctx, gen_ctx->global_dtors_fwd);
-      (void) gen_rt_call (c2m_ctx, ae_proto, ae_item, 1, &arg);
+    if (func_uses_global_values_p (c2m_ctx, stmt)) {
+      /* this function can fill a global that must be destroyed at exit */
+      MIR_op_t args[2];
+      if (gen_ctx->global_dtors_fwd == NULL) {
+        gen_ctx->global_reg_proto = MIR_new_proto_arr (ctx, "__cy_greg_p", 0, NULL, 0, NULL);
+        move_item_to_module_start (curr_func->module, gen_ctx->global_reg_proto);
+        gen_ctx->global_dtors_fwd = MIR_new_forward (ctx, "__cy_greg");
+        move_item_forward (c2m_ctx, gen_ctx->global_dtors_fwd);
+      }
+      args[0] = MIR_new_ref_op (ctx, gen_ctx->global_reg_proto);
+      args[1] = MIR_new_ref_op (ctx, gen_ctx->global_dtors_fwd);
+      emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 2, args));
     }
     if (strcmp (name, "main") == 0)
       main_init_anchor = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
@@ -13272,49 +13410,6 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
        later N_CLASS (methods of List specializations, nested classes) is not
        treated as "nested" and skipped. */
     curr_func = NULL;
-    if (gen_ctx->global_dtors_fwd != NULL && gen_ctx->global_value_count > 0) {
-      /* main registered __cy_global_dtors: define it now. */
-      int saved_reg_free_mark = reg_free_mark;
-      int n = gen_ctx->global_value_count;
-      HTAB_CLEAR (reg_var_t, reg_var_tab);
-      reg_free_mark = 0;
-      curr_func = MIR_new_func (ctx, "__cy_global_dtors", 0, NULL, 0);
-      for (int gi = n - 1; gi >= 0; gi--) {
-        decl_t gd = gen_ctx->global_value_decls[gi];
-        op_t addr;
-        if (gd->u.item == NULL) continue;
-        addr = get_new_temp (c2m_ctx, MIR_T_I64);
-        emit2 (c2m_ctx, MIR_MOV, addr.mir_op, MIR_new_ref_op (ctx, gd->u.item));
-        if (func_class_type_p (gd->decl_spec.type) || event_class_type_p (gd->decl_spec.type)) {
-          /* A Func global owns its environment clone; an Event its handler
-             block and firing snapshot (as a field of those types does). */
-          static const char *const blk_fields[] = {"__env", "__blk", "__old"};
-          string_ensure_imports (c2m_ctx);
-          for (int k = 0; k < 3; k++) {
-            node_t em = find_class_field_member (c2m_ctx, gd->decl_spec.type->u.tag_type,
-                                                 blk_fields[k]);
-            op_t blk;
-            MIR_op_t darg;
-            if (em == NULL || em->attr == NULL) continue;
-            blk = get_new_temp (c2m_ctx, MIR_T_I64);
-            emit2 (c2m_ctx, MIR_MOV, blk.mir_op,
-                   MIR_new_mem_op (ctx, MIR_T_I64, (MIR_disp_t) ((decl_t) em->attr)->offset,
-                                   addr.mir_op.u.reg, 0, 1));
-            darg = blk.mir_op;
-            gen_rt_call_void (c2m_ctx, str_drop_proto, str_drop_item, 1, &darg);
-          }
-          continue;
-        }
-        gen_value_destroy (c2m_ctx, addr.mir_op, gd->decl_spec.type);
-      }
-      emit_insn (c2m_ctx, MIR_new_ret_insn (ctx, 0));
-      MIR_finish_func (ctx);
-      HTAB_CLEAR (reg_var_t, reg_var_tab);
-      curr_func = NULL;
-      reg_free_mark = saved_reg_free_mark;
-      gen_ctx->global_value_count = 0;
-      gen_ctx->global_dtors_fwd = NULL;
-    }
 
     // NEW: Export with the appropriate name
     if (func_decl->decl_spec.linkage == N_EXTERN) {
@@ -13822,6 +13917,11 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     defer_break_mark = defer_continue_mark = VARR_LENGTH (node_t, defer_stmts);
     unsigned fsn = r->attr ? ((struct node_scope *) r->attr)->func_scope_num : 0;
     int saved_byref_n = gen_byref_n; /* R2: pop this loop's bindings after the body */
+    /* An open-coded read of a String (or dict) element borrows the
+       collection's reference.  When the body can keep the element past the
+       iteration (`outer = s;`, `return s;`), it takes its own reference, as
+       Get does: otherwise freeing the collection dangles the copy. */
+    int forin_share_rc = subtree_assigns_tracked_id_p (c2m_ctx, body) || subtree_returns_p (body);
 
     assert (false_label == NULL && true_label == NULL);
     emit_label (c2m_ctx, r);
@@ -14091,6 +14191,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           op_t k_res = get_new_temp (c2m_ctx, load_t);
           emit2 (c2m_ctx, tp_mov (dense_k_mir), k_res.mir_op,
                  MIR_new_mem_op (ctx, dense_k_mir, 0, k_addr.mir_op.u.reg, 0, 1));
+          if (forin_share_rc) k_res = gen_coll_share_if_string (c2m_ctx, k_res, dense_k_type);
           STORE_FORIN_VAR (key_id, k_res);
         }
         if (val_id->code == N_ID) {
@@ -14119,6 +14220,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             op_t v_res = get_new_temp (c2m_ctx, load_t);
             emit2 (c2m_ctx, tp_mov (dense_v_mir), v_res.mir_op,
                    MIR_new_mem_op (ctx, dense_v_mir, 0, v_addr.mir_op.u.reg, 0, 1));
+            if (forin_share_rc) v_res = gen_coll_share_if_string (c2m_ctx, v_res, dense_v_type);
             STORE_FORIN_VAR (val_id, v_res);
           }
         }
@@ -14179,6 +14281,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
           op_t el_res = get_new_temp (c2m_ctx, load_t);
           emit2 (c2m_ctx, tp_mov (dense_el_mir), el_res.mir_op,
                  MIR_new_mem_op (ctx, dense_el_mir, 0, addr.mir_op.u.reg, 0, 1));
+          if (forin_share_rc) el_res = gen_coll_share_if_string (c2m_ctx, el_res, dense_el_type);
           STORE_FORIN_VAR (el_var, el_res);
         }
       } else {
@@ -15906,6 +16009,7 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   gen_forward_class_methods (c2m_ctx, r);
   top_gen (c2m_ctx, r, NULL, NULL, NULL);
   gen_finish_global_ctors (c2m_ctx);
+  gen_finish_global_dtors (c2m_ctx);
   gen_finish (c2m_ctx);
 }
 

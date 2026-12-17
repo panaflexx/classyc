@@ -1456,10 +1456,48 @@ static token_t get_next_pptoken_1 (c2m_ctx_t c2m_ctx, int header_p) {
       token_t t;
       int stop = curr_c;
 
+      int fdepth = 0; /* f"...": depth inside {...}, where quotes nest */
+
       pos = cs->pos;
       VARR_PUSH (char, symbol_text, curr_c);
-      for (curr_c = cs_get (c2m_ctx); curr_c != stop && curr_c != '\n' && curr_c != EOF;
+      for (curr_c = cs_get (c2m_ctx); (curr_c != stop || fdepth > 0) && curr_c != '\n' && curr_c != EOF;
            curr_c = cs_get (c2m_ctx)) {
+        if (wide_type == 'f' && stop == '"') {
+          if (curr_c == '{') {
+            int nx = fdepth == 0 ? cs_get (c2m_ctx) : 0;
+            VARR_PUSH (char, symbol_text, curr_c);
+            if (nx == '{') { /* {{ : a literal brace */
+              VARR_PUSH (char, symbol_text, nx);
+              continue;
+            }
+            if (fdepth == 0) cs_unget (c2m_ctx, nx);
+            fdepth++;
+            continue;
+          }
+          if (curr_c == '}' && fdepth > 0) {
+            fdepth--;
+            VARR_PUSH (char, symbol_text, curr_c);
+            continue;
+          }
+          if (fdepth > 0 && (curr_c == '"' || curr_c == '\'')) {
+            /* a string or character literal inside {expr}: its quotes and
+               braces belong to the expression, not to the f-string */
+            int q = curr_c;
+            VARR_PUSH (char, symbol_text, curr_c);
+            for (curr_c = cs_get (c2m_ctx); curr_c != q && curr_c != '\n' && curr_c != EOF;
+                 curr_c = cs_get (c2m_ctx)) {
+              VARR_PUSH (char, symbol_text, curr_c);
+              if (curr_c == '\\') {
+                curr_c = cs_get (c2m_ctx);
+                if (curr_c == '\n' || curr_c == EOF) break;
+                VARR_PUSH (char, symbol_text, curr_c);
+              }
+            }
+            if (curr_c != q) break; /* unterminated: reported below */
+            VARR_PUSH (char, symbol_text, curr_c);
+            continue;
+          }
+        }
         if (curr_c == '\0') {
           warning (c2m_ctx, pos, "null character in %s literal ignored",
                    stop == '"' ? "string" : "char");

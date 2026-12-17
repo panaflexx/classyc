@@ -19,6 +19,7 @@ String b = buf;                       // a char * / char[] becomes a String by a
 String c = name + ": " + 128 + ", ratio " + 0.5;   // "rows: 128, ratio 0.5"
 String d = f"{a} + {b} = {a + b}";    // f-string: any expression in braces
 String e = f"{ratio:.2f} {n:04d}";    // with a printf spec (02-language.md)
+String f = f"{tags.Join(", ")} via {tls ? "https" : "http"}";   // quotes nest in braces
 ```
 
 `+` concatenates when **one operand is a String** (a `String` variable or
@@ -69,7 +70,7 @@ These are the built-in methods (`include/string_builtins.h`):
 | `Replace(old, new)` | every occurrence |
 | `Replace(pos, len, new)` | positional (code points), pairs with `IndexOf`; returns a new String like the others |
 | `Upper()`, `Lower()` | Unicode, one character to one (like C#'s `ToUpperInvariant`): `"grüße".Upper()` is `"GRÜßE"` |
-| `Trim()` | |
+| `Trim()` | strips leading and trailing whitespace (space, `\t \n \v \f \r`); other control bytes, such as an ANSI escape, are kept |
 | `Split(sep)` | a new `List<String> *` — `delete` it |
 | `Detach()` | see Lifetimes |
 | `String.Copy(p, n)` | static: a String from the first `n` bytes of `p` |
