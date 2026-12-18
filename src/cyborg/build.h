@@ -136,23 +136,42 @@ class Builder {
         File.WriteText(Path.Join(OutDir, unit + ".deps"), text);
     }
 
-    /* Build the runtime objects when missing or from another toolchain.
-       0, or the failing status. */
-    int Runtime() {
+    /* The runtime objects are compiled by CC (not classyc), so their stamp
+       depends on CC, the debug flag, and the runtime sources/headers — not
+       on bin/classyc's mtime (rebuilding the compiler used to force a full
+       ~2s gcc recompile of mir-aot-runtime.c on every build). */
+    String RuntimeKey() {
         String rt = Path.Join(Tools.RuntimeDir, "mir-aot-runtime.c");
         String tls = Path.Join(Tools.MirDir, "mir-tls.c");
+        String key = f"{Tools.Cc} {Proj.Debug} {File.ModTime(rt)} {File.ModTime(tls)}";
+        auto hdrs = List<String>();
+        hdrs.Add("cstring.h");
+        hdrs.Add("cyexc.h");
+        hdrs.Add("dict.h");
+        hdrs.Add("cobjarena.h");
+        hdrs.Add("cyfiber.h");
+        hdrs.Add("cyfiber-arena.h");
+        for (String h in hdrs) key += f" {File.ModTime(Path.Join(Tools.IncludeDir, h))}";
+        key += f" {File.ModTime(Path.Join(Tools.MirDir, "mir.h"))}";
+        return key;
+    }
+
+    bool RuntimeStale(String key) {
+        if (Force) return true;
         String rto = Path.Join(OutDir, "mir-aot-runtime.o");
         String tlso = Path.Join(OutDir, "mir-tls.o");
-        String stampf = Path.Join(OutDir, "runtime.stamp");
-        String key = f"{Tools.Stamp()} {File.ModTime(rt)} {File.ModTime(tls)} {Proj.Debug}";
-        String old = File.ReadText(stampf);
-        if (!Force && old != null && old == key && File.IsFile(rto) && File.IsFile(tlso)) return 0;
-        if (!File.IsFile(rt)) {
-            fprintf(stderr, "cyborg: no AOT runtime at %s\n", (const char *) rt);
-            return 1;
-        }
-        fprintf(stderr, "  runtime   %s\n", (const char *) Path.BaseName(rt));
-        auto cc = List<String>();
+        String old = File.ReadText(Path.Join(OutDir, "runtime.stamp"));
+        return old == null || old != key || !File.IsFile(rto) || !File.IsFile(tlso);
+    }
+
+    /* The runtime build as a parallel job, so gcc compiling mir-aot-runtime.c
+       overlaps with the classyc/b2obj translation units instead of blocking
+       the start of every clean build. */
+    Job *RuntimeJob() {
+        String rt = Path.Join(Tools.RuntimeDir, "mir-aot-runtime.c");
+        String tls = Path.Join(Tools.MirDir, "mir-tls.c");
+        Job *j = new Job("  runtime   " + Path.BaseName(rt));
+        auto cc = new List<String>();
         cc.Add(Tools.Cc);
         cc.Add("-O2");
         if (Proj.Debug) cc.Add("-g");
@@ -163,11 +182,10 @@ class Builder {
         cc.Add("-I" + Tools.RuntimeDir);
         cc.Add(rt);
         cc.Add("-o");
-        cc.Add(rto);
-        int rc = Proc.Run(&cc);
-        if (rc != 0) return rc;
+        cc.Add(Path.Join(OutDir, "mir-aot-runtime.o"));
+        j.AddQuiet(move cc);
         if (File.IsFile(tls)) {
-            auto t = List<String>();
+            auto t = new List<String>();
             t.Add(Tools.Cc);
             t.Add("-O2");
             if (Proj.Debug) t.Add("-g");
@@ -175,12 +193,10 @@ class Builder {
             t.Add("-I" + Tools.MirDir);
             t.Add(tls);
             t.Add("-o");
-            t.Add(tlso);
-            rc = Proc.Run(&t);
-            if (rc != 0) return rc;
+            t.Add(Path.Join(OutDir, "mir-tls.o"));
+            j.AddQuiet(move t);
         }
-        File.WriteText(stampf, key);
-        return 0;
+        return j;
     }
 
     /* Run the shell STEPS in the project root.  0, or the failing status. */
@@ -325,16 +341,26 @@ class Builder {
 
         int rc = Steps(&Proj.PreBuild, "pre");
         if (rc != 0) return rc;
-        if (!Proj.IsLib()) {
-            rc = Runtime();
-            if (rc != 0) return rc;
-        }
 
-        /* compile what changed, in parallel */
+        /* compile the runtime (if stale) and changed units, in parallel */
         auto jobs = List<owned Job*>();
         auto units = List<String>();
         auto rebuilt = List<String>();
         auto objects = List<String>();
+        int rt_offset = 0;
+        String rt_key = "";
+        if (!Proj.IsLib()) {
+            String rt = Path.Join(Tools.RuntimeDir, "mir-aot-runtime.c");
+            if (!File.IsFile(rt)) {
+                fprintf(stderr, "cyborg: no AOT runtime at %s\n", (const char *) rt);
+                return 1;
+            }
+            rt_key = RuntimeKey();
+            if (RuntimeStale(rt_key)) {
+                jobs.Add(move RuntimeJob());
+                rt_offset = 1;
+            }
+        }
         for (String src in Proj.Sources) {
             String unit = UnitName(src);
             for (String u in units)
@@ -365,11 +391,13 @@ class Builder {
         }
         if (jobs.Count() > 0) {
             rc = JobPool.RunAll(&jobs, Width);
+            if (rc == 0 && rt_offset != 0)
+                File.WriteText(Path.Join(OutDir, "runtime.stamp"), rt_key);
             /* record dependencies of the units that did build */
             for (int i = 0, k = 0; i < Proj.Sources.Count(); i++) {
                 String src = Proj.Sources.Get(i);
                 if (k < rebuilt.Count() && rebuilt.Get(k) == src) {
-                    if (jobs.Get(k).Status == 0 && File.IsFile(objects.Get(i)))
+                    if (jobs.Get(k + rt_offset).Status == 0 && File.IsFile(objects.Get(i)))
                         WriteDeps(units.Get(i), Path.Join(Proj.Root, src));
                     else
                         File.RemoveFile(Path.Join(OutDir, units.Get(i) + ".deps"));

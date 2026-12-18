@@ -217,19 +217,26 @@ struct node {
 };
 
 static pos_t get_node_pos (c2m_ctx_t c2m_ctx, node_t n) {
-  if(n)
-      return VARR_GET (pos_t, node_positions, n->uid);
-  else {
-      pos_t empty = {0,};
-      return empty;
-  }
+  if (n != NULL && node_positions != NULL && n->uid < VARR_LENGTH (pos_t, node_positions))
+    return VARR_ADDR (pos_t, node_positions)[n->uid];
+  pos_t empty = {0,};
+  return empty;
 }
 
 #define POS(n) get_node_pos (c2m_ctx, n)
 
 static void set_node_pos (c2m_ctx_t c2m_ctx, node_t n, pos_t pos) {
-  while (n->uid >= VARR_LENGTH (pos_t, node_positions)) VARR_PUSH (pos_t, node_positions, no_pos);
-  VARR_SET (pos_t, node_positions, n->uid, pos);
+  size_t uid = n->uid, len = VARR_LENGTH (pos_t, node_positions);
+  if (uid >= len) {
+    /* Grow geometrically in one step instead of pushing no_pos per slot
+       (called for every AST node created in parse / specialization). */
+    size_t ncap = VARR_CAPACITY (pos_t, node_positions);
+    if (ncap < 256) ncap = 256;
+    while (ncap <= uid) ncap *= 2;
+    VARR_TAILOR (pos_t, node_positions, ncap);
+    memset (VARR_ADDR (pos_t, node_positions) + len, 0, (ncap - len) * sizeof (pos_t));
+  }
+  VARR_ADDR (pos_t, node_positions)[uid] = pos;
 }
 
 DEF_DLIST_CODE (node_t, op_link);
