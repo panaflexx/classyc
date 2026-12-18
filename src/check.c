@@ -3773,7 +3773,7 @@ static int owned_view_p (c2m_ctx_t c2m_ctx, struct type *to, struct type *from) 
     }
 
     static node_t select_method_overload (c2m_ctx_t c2m_ctx, symbol_t *msym, node_t class_tag,
-                                          node_t arg_list) {
+                                          node_t arg_list, int this_in_args) {
       size_t i, n = VARR_LENGTH (node_t, msym->defs);
       node_t best = NULL;
       int best_score = -1;
@@ -3794,6 +3794,13 @@ static int owned_view_p (c2m_ctx_t c2m_ctx, struct type *to, struct type *from) 
         param = NL_HEAD (ft->param_list->u.ops);
         if (!d->decl_spec.static_p && param != NULL) param = NL_NEXT (param); /* skip 'this' */
         a = NL_HEAD (arg_list->u.ops);
+        /* On a re-check of this N_CALL (e.g. after lazy generic specialization
+           of a value temporary `QueryBuilder<User>(db, "t").Where(...)`),
+           'this' was already prepended to arg_list (see `r->attr == NULL`
+           guard at the prepend site).  Skip it here too, or every overload is
+           rejected and selection silently falls back to the first overload. */
+        if (!d->decl_spec.static_p && this_in_args && a != NULL)
+          a = NL_NEXT (a);
         for (; param != NULL && a != NULL; param = NL_NEXT (param), a = NL_NEXT (a)) {
           struct decl_spec *pds = get_param_decl_spec (param);
           struct expr *ae = a->attr;
@@ -9359,7 +9366,7 @@ static node_t build_seq_count_arg (c2m_ctx_t c2m_ctx, node_t arg, struct type *a
    (methods/constructors).  Returns TRUE and mutates ARG_LIST only on a complete
    match; otherwise leaves ARG_LIST untouched. */
 static int try_expand_collection_count_args (c2m_ctx_t c2m_ctx, node_t r, struct func_type *ft,
-                                             node_t arg_list, int skip_this) {
+                                             node_t arg_list, int skip_this, int this_in_args) {
 #define SEQ_EXPAND_MAX 32
   node_t params[SEQ_EXPAND_MAX], synth_src[SEQ_EXPAND_MAX];
   int is_synth[SEQ_EXPAND_MAX];
@@ -9367,7 +9374,7 @@ static int try_expand_collection_count_args (c2m_ctx_t c2m_ctx, node_t r, struct
   int np = 0, na, i, ai, n_synth = 0, prev_ptr_collection = FALSE;
 
   if (ft == NULL || ft->dots_p) return FALSE;
-  na = (int) NL_LENGTH (arg_list->u.ops);
+  na = (int) NL_LENGTH (arg_list->u.ops) - (this_in_args ? 1 : 0);
   p = NL_HEAD (ft->param_list->u.ops);
   if (skip_this && p != NULL) p = NL_NEXT (p);
   for (; p != NULL; p = NL_NEXT (p)) {
@@ -9380,6 +9387,7 @@ static int try_expand_collection_count_args (c2m_ctx_t c2m_ctx, node_t r, struct
 
   ai = 0;
   a = NL_HEAD (arg_list->u.ops);
+  if (this_in_args && a != NULL) a = NL_NEXT (a);
   for (i = 0; i < np; i++) {
     struct decl_spec *pds = get_param_decl_spec (params[i]);
     struct type *pt = pds != NULL ? pds->type : NULL;
@@ -9425,7 +9433,7 @@ static int try_expand_collection_count_args (c2m_ctx_t c2m_ctx, node_t r, struct
    inserts the synthesized length argument(s) into ARG_LIST and returns the
    chosen N_FUNC_DEF; otherwise returns NULL and leaves ARG_LIST untouched. */
 static node_t select_overload_with_count_expansion (c2m_ctx_t c2m_ctx, node_t r, symbol_t *sym,
-                                                    int skip_this) {
+                                                    int skip_this, int this_in_args) {
   for (size_t ci = 0; ci < VARR_LENGTH (node_t, sym->defs); ci++) {
     node_t cand = VARR_GET (node_t, sym->defs, ci);
     decl_t cd;
@@ -9433,7 +9441,8 @@ static node_t select_overload_with_count_expansion (c2m_ctx_t c2m_ctx, node_t r,
     cd = cand->attr;
     if (cd == NULL || cd->decl_spec.type == NULL || cd->decl_spec.type->mode != TM_FUNC) continue;
     if (try_expand_collection_count_args (c2m_ctx, r, cd->decl_spec.type->u.func_type,
-                                          NL_NEXT (NL_HEAD (r->u.ops)) /* arg_list */, skip_this))
+                                          NL_NEXT (NL_HEAD (r->u.ops)) /* arg_list */,
+                                          skip_this, this_in_args))
       return cand;
   }
   return NULL;
@@ -13186,12 +13195,12 @@ static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
            that all argument types are known.  Named-arg calls already set
            ctor_def during the reordering step above. */
         if (!has_named && has_ctor_sym) {
-          ctor_def = select_method_overload (c2m_ctx, &ctor_sym, class_def, arg_list);
+          ctor_def = select_method_overload (c2m_ctx, &ctor_sym, class_def, arg_list, FALSE);
           /* Collection convenience: a short call passing a sized collection where
              a (T* items, int count) constructor is expected fills in the count,
              e.g. new List<T>(arr) == new List<T>(arr, arr.count()). */
           {
-            node_t expanded = select_overload_with_count_expansion (c2m_ctx, r, &ctor_sym, TRUE);
+            node_t expanded = select_overload_with_count_expansion (c2m_ctx, r, &ctor_sym, TRUE, FALSE);
             if (expanded != NULL) ctor_def = expanded;
           }
         }
@@ -15467,7 +15476,7 @@ if (base != NULL && base->code == N_ID) {
             ctor_id = build_id (c2m_ctx, ctor_name, POS (r));
             has_ctor_sym = find_overload_sym (c2m_ctx, ctor_id, curr_scope, &ctor_sym);
             if (has_ctor_sym)
-              ctor_def = select_method_overload (c2m_ctx, &ctor_sym, class_def, val_arg_list);
+              ctor_def = select_method_overload (c2m_ctx, &ctor_sym, class_def, val_arg_list, FALSE);
 
             e = create_expr (c2m_ctx, r);
             class_type = create_class_type (c2m_ctx, class_def);
@@ -16203,7 +16212,7 @@ if (base != NULL && base->code == N_ID) {
 	                for (arg = NL_HEAD(arg_list->u.ops); arg != NULL; arg = NL_NEXT(arg))
 	                  if (!arg->attr) check(c2m_ctx, arg, r);
 	                if (find_overload_sym(c2m_ctx, method_id, class_node, &msym))
-	                  func_def = select_method_overload(c2m_ctx, &msym, class_node, arg_list);
+	                  func_def = select_method_overload(c2m_ctx, &msym, class_node, arg_list, FALSE);
 	                if (!func_def)
 	                  func_def = find_def(c2m_ctx, S_REGULARS, method_id, class_node, NULL);
 	                if (!func_def || func_def->code != N_FUNC_DEF) {
@@ -16631,14 +16640,14 @@ if (base != NULL && base->code == N_ID) {
 	                node_t mowner = class_member_owner(c2m_ctx, obj_type->u.tag_type, method_id);
 	                int have_msym = find_overload_sym(c2m_ctx, method_id, mowner, &msym);
 	                if (have_msym)
-	                  func_def = select_method_overload(c2m_ctx, &msym, mowner, arg_list);
+	                  func_def = select_method_overload(c2m_ctx, &msym, mowner, arg_list, r->attr != NULL);
 	                if (!func_def)
 	                  func_def = find_def(c2m_ctx, S_REGULARS, method_id, mowner, NULL);
 	                /* Collection convenience: list->AddRange(arr) fills the count of a
 	                   (T* items, int count) method, just like the constructor case. */
 	                if (have_msym) {
 	                  node_t expanded
-	                    = select_overload_with_count_expansion(c2m_ctx, r, &msym, TRUE);
+	                    = select_overload_with_count_expansion(c2m_ctx, r, &msym, TRUE, r->attr != NULL);
 	                  if (expanded != NULL) func_def = expanded;
 	                }
 	                if (!func_def) {

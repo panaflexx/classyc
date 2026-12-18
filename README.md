@@ -521,11 +521,11 @@ compiled, run, and diffed against recorded output by `sh newdocs/check.sh`.
 ### Test suites
 
 ```bash
-sh cy-validate/run-validate.sh     # 101 / 101 validation programs
-sh cy-validate/run-diag.sh         # 18 / 18 diagnostic suites
-sh bugs/run-bugs.sh                # 59 / 59 self-checking bug regressions
+sh cy-validate/run-validate.sh     # 102 / 102 validation programs
+sh cy-validate/run-diag.sh         # 19 / 19 diagnostic suites
+sh bugs/run-bugs.sh                # 76 / 76 self-checking bug regressions
 sh newdocs/check.sh                # 38 / 38 documented snippets
-./examples/run-examples.sh         # 111 / 111 example checks
+bash examples/run-examples.sh      # 111 example checks (+ pre-existing untracked stubs)
 sh sketch/cyborg/test-cyborg.sh    # cyborg end to end (builds, deps, libs, platforms)
 sh ext/mir/c-tests/runtests.sh ext/mir/c-tests/use-c2m-gen-O3 bin/classyc
 ```
