@@ -146,6 +146,8 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 
 > **✅ Confirmed** (`state_meet` is now at `ownership.c:769`). The `use(p)` version compiles with no diagnostic; the `free(p)` version gives `error -- double-free risk: \`p\` was already escaped (detach/return/store) on this path`. Small correction to the associativity example: `meet(Owned, Released)` is `OS_MAYBE_FREED` (not `MaybeOwned`), and `meet(MaybeFreed, Lent)` then yields `OS_MAYBE_OWNED` — so the two orders give `Detached` vs `MaybeOwned` and the non-associativity conclusion stands. `meet(MaybeOwned, Released) == MaybeOwned` confirmed by reading.
 
+> **FIXED.** `state_meet` / `state_meet_c` now use a 4-bit powerset lattice over `{OWN, GONE, FREED, LENT}` with a canonical decode (`bits(state(bits(s))) == bits(s)`), making the join associative, commutative, idempotent and monotone regardless of predecessor order. Added `OS_MAYBE_OWNED_FREED`, `OS_MAYBE_OWNED_LENT`, `OS_MAYBE_FREED_LENT` and `OS_MAYBE_ANY_LENT`: `Lent + Released` and `Detached + Released` now warn on later reads (maybe-UAF) and later releases (double-free risk warning, not a hard "already escaped" error), without false leak reports when all owning paths were lent. Regression: `cy-validate/diag/ownership-lattice.cy`.
+
 ### 2.2 Alias-group members bypass transfer rules, and `b = a` is treated as a move
 - **Where:** `src/ownership.c:2306-2346`, `2627-2641`, `2774-2807`, `3133-3141`, `5196-5226`
 - An alias `b` (`b.alias_root == a`) sits in `OS_DETACHED` while live. `take(b)` to an `owned` parameter, `return b;`, `throw b;`, and `g = b;` only check `OS_OWNED`/`OS_LENT`/`MaybeOwned` and never forward to `alias_root` → `owned auto a` still gets a scope-exit `delete a` (**double-free**), or a false leak warning + lost `returns_owned_p` summary.
@@ -158,6 +160,8 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 > - `owned auto a = ...; Box *b = 0; if (c) b = a;` → `CY_MEM_STATS: 1 objects alive at exit` (leak).
 > - `b = a; b = other; delete a; delete other; delete b;` → `double free of object` at runtime, nothing at compile time.
 > - `p = p;` — **only for the C/malloc path**: `char *p = malloc(8); p = p; free(p);` gives the false `double-free risk ... already escaped` error. The class version (`Box *p = new Box(); p = p; delete p;`) compiles and runs cleanly.
+
+> **FIXED.** Added a flow-sensitive alias root (`candidate_t.cur_root`, tracked as `root_in`/`root_out` over the CFG): `take(b)`, `take(move b)`, `return b`, `throw b` and `g = b` act on the owning root, and repointed aliases (`b = a; b = other;`) track the object they name on each path. In `transfer_assign`, `p = p;` is a no-op, and assignment into a non-owning (`da_only_p`) local borrows rather than detaching an `owned` source. Plain C copies/field stores are distinguished from `return`/`throw`/`detach` via `escaped_away_p`, so `buf = tmp; free(tmp);` and `c.Last = b; delete b;` stay legal; single-write aliases (`T *info = (T *) i;`) propagate null-test narrowing to their root (`if (info) free(info);` infers `PA_RELEASES`). Regressions: `cy-validate/diag/ownership-lattice.cy`, `bugs/071-ownership-alias-and-move.cy`.
 
 ### 2.3 Borrowed parameters and `owned` sinks leak/double-free across functions
 - **Where:** `src/ownership.c:2411-2439`, `2627-2641`, `3091-3148`
@@ -172,6 +176,8 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 - **Fix:** reject moving/returning/throwing a non-`owned` parameter unless the function's contract takes ownership, and diagnose `Released`/`Detached`/`Moved` arguments to `PA_TAKES`.
 
 > **✅ Confirmed.** `void f(Box *p) { owned Box *g = move p; }` + caller `f(b); delete b;` compiles silently and fails with `double free of object`. `Box *g2(Box *p) { return move p; }`, `take(move b); take(b);` and `delete b; take(b);` all compile with zero diagnostics.
+
+> **FIXED.** `PA_TAKES` now diagnoses `OS_RELEASED` (UAF), `os_may_dangle_p` (maybe-UAF), `OS_MOVED`, and `OS_DETACHED` (already handed over vs. missing `move`). `check_borrowed_param_given` also runs on `N_SPEC_DECL` initializers (`owned Box *g = move p;`) and `return move p;`, and `check_borrowed_param_handoff` rejects `throw p;` / `throw move p;` / `detach p;` on borrowed parameters. Regression: `cy-validate/diag/ownership-lattice.cy`.
 
 ### 2.4 `DEREF_GUARD_SAFE` elides null checks on nullable `OS_OWNED` pointers
 - **Where:** `src/ownership.c:3301`, `3616-3620`; `src/gen.c:8562`, `8695-8697`; `src/midopt.c:4031`
@@ -306,9 +312,9 @@ No machine-code miscompilations found in the diff. Minor items:
 
 ## Remaining after the 2026-12-17 fix pass
 
-- **§2.1–2.3 (`ownership.c`):** associative lattice join, alias-member escape/`=` vs `move` rules, and borrowed-parameter / `PA_TAKES` dead-state checks.
+- **§2.1–2.3 (`ownership.c`):** fixed in the second pass (powerset lattice, CFG-tracked `cur_root`, borrowed-param / `PA_TAKES` checks; `cy-validate/diag/ownership-lattice.cy`, `bugs/071-ownership-alias-and-move.cy`).
 - **§2.6 leftovers:** `catch_all_p` for user `Exception` base classes, inner-block `defer` exit timing, flow-sensitive FAM bounds.
 - **§4:** `values.c` 64-pass cap + `try`/`goto` bailout; `parser.c` `_owned` mangling collision + `owned` primitive lookahead; `classyc.c` continuing after ownership errors + `-fno-ownership` indirect `move`; all five `ext/mir` minor items.
 - **§3:** `cy_hash.h` (seed race, aliasing/endianness, `NULL` vs `""`).
 - **Small edges in the new fixes:** `Map::AddOrUpdate` deletes `val` before checking whether `updated == val`; `Map::Merge` still copies borrowed pointers into an owning map; `global_best = s` in `for-in` shares twice; `cy_spawn8` failure path drops `pk` without releasing `rcmask` refs.
-- **Docs/counts:** `README.md` bug count (`55 / 55` → 68), `04-collections.md` read-only views / moving range ops, `known-issues.md` refresh.
+- **Docs/counts:** `README.md` bug count (`55 / 55` → 69), diagnostic count (`16 / 16` → 18), `04-collections.md` read-only views / moving range ops, `known-issues.md` refresh.

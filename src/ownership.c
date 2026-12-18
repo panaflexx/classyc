@@ -693,9 +693,10 @@ static void check_unowned_pointer_collections (c2m_ctx_t c2m_ctx, node_t func_de
 /* ────────────────────────────────────────────────────────────────────────
  * State lattice + per-function analysis context (Step F).
  *
- * Per-binding state: one of the five values from the design doc.  Stored
- * inline on each `candidate_t`; cloned for save/restore at branch points.
- * The lattice meet is the textbook "agreement, else MaybeOwned" rule.
+ * Per-binding state: a subset of path facts {OWN, GONE, FREED, LENT}
+ * encoded as owstate_t (below), plus a parallel flow-sensitive alias root
+ * (`candidate_t.cur_root`).  Stored inline on each `candidate_t` and in
+ * per-block state_in/state_out arrays over the CFG.
  * ──────────────────────────────────────────────────────────────────────── */
 
 typedef enum {
@@ -713,9 +714,16 @@ typedef enum {
   OS_LENT,               /* still owned, but passed to a C function whose body
                             we can't see: it may have kept the pointer.  Used
                             and freed like Owned; never reported as a leak. */
-  OS_MAYBE_RELEASED,     /* alias-group members and holders only: the object
-                            was deleted on some paths reaching here and is
-                            still live on others */
+  OS_MAYBE_RELEASED,     /* the object was deleted on some paths reaching
+                            here and is still live (or escaped) on others;
+                            not owned on any path, so no leak report */
+  OS_MAYBE_OWNED_FREED,  /* OWNED on some paths, GONE on others, FREED on
+                            the rest */
+  OS_MAYBE_OWNED_LENT,   /* OWNED/GONE, with an opaque C call on an owning
+                            path (lent): no leak report, release warns */
+  OS_MAYBE_FREED_LENT,   /* OWNED/FREED, owning paths all Lent: may dangle
+                            and may double-free, but no leak report */
+  OS_MAYBE_ANY_LENT,     /* OWNED/GONE/FREED with an owning path Lent */
 } owstate_t;
 
 /* Definite-assignment lattice (added for compile-time uninit-read detection).
@@ -740,56 +748,116 @@ static const char *owstate_name (owstate_t s) {
   case OS_MAYBE_FREED: return "MaybeFreed";
   case OS_MOVED:       return "Moved";
   case OS_LENT:        return "Lent";
+  case OS_MAYBE_RELEASED: return "MaybeReleased";
+  case OS_MAYBE_OWNED_FREED: return "MaybeOwnedFreed";
+  case OS_MAYBE_OWNED_LENT: return "MaybeOwnedLent";
+  case OS_MAYBE_FREED_LENT: return "MaybeFreedLent";
+  case OS_MAYBE_ANY_LENT: return "MaybeAnyLent";
   default:             return "?";
   }
 }
 
-/* Lattice meet: combine two states at a control-flow join.
+/* Lattice join: combine two states at a control-flow merge.
  *
- * Rules:
- *   - Same on both sides: trivial passthrough.
- *   - Unowned + X: propagate X (the Unowned side hadn't acquired yet).
- *   - Released + Detached: both paths disposed of the resource, just by
- *     different mechanisms; collapse to Detached (a "gone" state that
- *     doesn't trigger leak warnings and still flags any subsequent release
- *     as a double-free risk).  Without this, code like
- *         if (a) free(p); else escape(p);
- *     would falsely warn about a potential leak on the join.
- *   - Anything else (Owned vs Released, Owned vs Detached, …): conflict;
- *     widen to MaybeOwned so the user gets a path-sensitive diagnostic. */
-static int ow_maybe_owned_p (owstate_t s) { return s == OS_MAYBE_OWNED || s == OS_MAYBE_FREED; }
+ * Each state denotes a non-empty subset of path facts:
+ *   OW_M_OWN  — some path still owns the resource here
+ *   OW_M_GONE — some path left without freeing (detach / return / escape)
+ *   OW_M_FREED— some path released the object
+ *   OW_M_LENT — an opaque C call may have kept the pointer (suppresses leak
+ *               reports; kept only while no path has gone without freeing)
+ * OS_UNOWNED is the identity (0): before acquisition, or after `p = NULL`.
+ *
+ * Join is bitwise OR followed by a canonical decode for which
+ * bits(state(bits(s))) == bits(s).  Because every state re-encodes to its
+ * own bitset, the join is associative, commutative and idempotent — the
+ * result never depends on predecessor order (CODEREVIEW-20261217 §2.1).
+ *
+ * Second names (aliases / holders) use the same join: a live view is GONE
+ * (doesn't own), a deleted view is FREED, and live-on-one-path / deleted-
+ * on-another is MAYBE_RELEASED. */
+enum {
+  OW_M_OWN   = 1u << 0,
+  OW_M_GONE  = 1u << 1,
+  OW_M_FREED = 1u << 2,
+  OW_M_LENT  = 1u << 3,
+};
+
+static unsigned ow_state_bits (owstate_t s);
+/* In a Maybe* state that may still own (OWN mixed with GONE and/or FREED;
+   plain OS_OWNED and OS_LENT are definite owners, not Maybe* states). */
+static int ow_maybe_owned_p (owstate_t s) {
+  unsigned b = ow_state_bits (s);
+  return (b & OW_M_OWN) != 0 && (b & (OW_M_GONE | OW_M_FREED)) != 0;
+}
+/* May the object have been freed on some path reaching here? */
+static int os_may_dangle_p (owstate_t s) { return (ow_state_bits (s) & OW_M_FREED) != 0; }
+/* Every owning path went through an opaque C call that may have kept the
+   pointer (as with OS_LENT, suppresses leak warnings, not UAF warnings). */
+static int ow_lent_only_p (owstate_t s) {
+  return (ow_state_bits (s) & (OW_M_OWN | OW_M_LENT)) == (OW_M_OWN | OW_M_LENT);
+}
+
+static unsigned ow_state_bits (owstate_t s) {
+  switch (s) {
+  case OS_OWNED:             return OW_M_OWN;
+  case OS_LENT:              return OW_M_OWN | OW_M_LENT;
+  case OS_DETACHED:          return OW_M_GONE;
+  case OS_MOVED:             return OW_M_GONE;
+  case OS_RELEASED:          return OW_M_FREED;
+  case OS_MAYBE_OWNED:       return OW_M_OWN | OW_M_GONE;
+  case OS_MAYBE_FREED:       return OW_M_OWN | OW_M_FREED;
+  case OS_MAYBE_OWNED_FREED: return OW_M_OWN | OW_M_GONE | OW_M_FREED;
+  case OS_MAYBE_OWNED_LENT:  return OW_M_OWN | OW_M_GONE | OW_M_LENT;
+  case OS_MAYBE_FREED_LENT:  return OW_M_OWN | OW_M_FREED | OW_M_LENT;
+  case OS_MAYBE_ANY_LENT:    return OW_M_OWN | OW_M_GONE | OW_M_FREED | OW_M_LENT;
+  case OS_MAYBE_RELEASED:    return OW_M_GONE | OW_M_FREED;
+  case OS_UNOWNED:
+  default:                   return 0;
+  }
+}
+
+static owstate_t ow_bits_state (unsigned m) {
+  if (m == 0) return OS_UNOWNED;
+  if (!(m & OW_M_OWN)) {
+    if ((m & OW_M_FREED) && (m & OW_M_GONE)) return OS_MAYBE_RELEASED;
+    if (m & OW_M_FREED) return OS_RELEASED;
+    return OS_DETACHED;
+  }
+  unsigned core = m & (OW_M_OWN | OW_M_GONE | OW_M_FREED);
+  int lent = (m & OW_M_LENT) != 0;
+  switch (core) {
+  case OW_M_OWN:
+    return lent ? OS_LENT : OS_OWNED;
+  case OW_M_OWN | OW_M_GONE:
+    return lent ? OS_MAYBE_OWNED_LENT : OS_MAYBE_OWNED;
+  case OW_M_OWN | OW_M_FREED:
+    return lent ? OS_MAYBE_FREED_LENT : OS_MAYBE_FREED;
+  default: /* OW_M_OWN | OW_M_GONE | OW_M_FREED */
+    return lent ? OS_MAYBE_ANY_LENT : OS_MAYBE_OWNED_FREED;
+  }
+}
 
 static owstate_t state_meet (owstate_t a, owstate_t b) {
-  if (a == b) return a;
-  /* Owned on some paths, freed on the others: a use may be after the free. */
-  if ((a == OS_OWNED || a == OS_RELEASED || a == OS_MAYBE_FREED || a == OS_UNOWNED)
-      && (b == OS_OWNED || b == OS_RELEASED || b == OS_MAYBE_FREED || b == OS_UNOWNED)
-      && (a == OS_MAYBE_FREED || b == OS_MAYBE_FREED
-          || (a == OS_OWNED && b == OS_RELEASED) || (a == OS_RELEASED && b == OS_OWNED)))
-    return a == OS_UNOWNED ? b : b == OS_UNOWNED ? a : OS_MAYBE_FREED;
-  if (a == OS_UNOWNED) return b;
-  if (b == OS_UNOWNED) return a;
-  /* OS_MOVED is a "gone" state like OS_DETACHED for merge purposes: a binding
-     that is Moved on one path and Detached/Released on another is simply gone.
-     Moved meeting Owned is a genuine conflict (MaybeOwned) — e.g. a
-     conditional move — so a later use is not flagged (it may still be live). */
-  /* Lent is Owned that a callee may have kept: with Owned it stays Lent (no
-     leak report, and a later free is fine); with a gone state it is gone. */
-  if ((a == OS_LENT && b == OS_OWNED) || (a == OS_OWNED && b == OS_LENT)) return OS_LENT;
-  if (a == OS_LENT || b == OS_LENT) {
-    owstate_t o = a == OS_LENT ? b : a;
-    if (o == OS_DETACHED || o == OS_MOVED || o == OS_RELEASED) return OS_DETACHED;
-    return OS_MAYBE_OWNED;
+  if (a == b) return a; /* keeps OS_MOVED when moved on every path */
+  return ow_bits_state (ow_state_bits (a) | ow_state_bits (b));
+}
+
+/* The state a non-owning name (alias, holder, out-param) takes when it
+   copies a binding in state SS: it may read the object, never release it. */
+static owstate_t ow_alias_state_from_source (owstate_t ss) {
+  switch (ss) {
+  case OS_RELEASED:                         return OS_RELEASED;
+  case OS_MAYBE_RELEASED:
+  case OS_MAYBE_FREED:
+  case OS_MAYBE_OWNED_FREED:
+  case OS_MAYBE_FREED_LENT:
+  case OS_MAYBE_ANY_LENT:                   return OS_MAYBE_RELEASED;
+  case OS_OWNED:
+  case OS_LENT:
+  case OS_MAYBE_OWNED:
+  case OS_DETACHED:                         return OS_DETACHED;
+  default:                                  return OS_UNOWNED;
   }
-  {
-    owstate_t na = (a == OS_MOVED) ? OS_DETACHED : a;
-    owstate_t nb = (b == OS_MOVED) ? OS_DETACHED : b;
-    if (na == nb) return na;
-    if ((na == OS_RELEASED && nb == OS_DETACHED)
-        || (na == OS_DETACHED && nb == OS_RELEASED))
-      return OS_DETACHED;
-  }
-  return OS_MAYBE_OWNED;
 }
 
 static da_state_t da_meet (da_state_t a, da_state_t b) {
@@ -852,6 +920,18 @@ typedef struct candidate {
      the object this one only ever copies (directly, through casts or other
      members), or -1.  Releasing any member releases the whole group. */
   int         alias_root;
+  /* Single-write alias (`T *info = (T *) i;`, never reassigned): the alias
+     is null iff its root is null, so a null test narrows both (§2.2). */
+  int         alias_exact_p;
+  /* Flow-sensitive alias root on the current path (an index into cands, or
+     -1 when this binding owns its value / is null / has mixed roots).
+     Seeded from alias_root and tracked through the CFG so a repointed alias
+     (`b = a; b = other;`) releases the object it names *here* (§2.2). */
+  int         cur_root;
+  /* Ownership left the function / program (`return`, `throw`, `detach`),
+     as opposed to a plain C copy or field store (`buf = tmp`, `g = p`)
+     where the pointer is still valid to release through this name (§2.2). */
+  int         escaped_away_p;
   /* A holder: a field of a local / a global that a call stored a borrowed
      pointer into (`c.Remember (b)` keeping b in c.Last).  It joins the
      source's alias group; a read after the group is released warns.
@@ -1030,23 +1110,10 @@ static int cand_lookup (flowctx_t *ctx, node_t decl) {
 }
 
 /* Save / restore / merge state across a branch split. */
-/* Meet for candidate C.  A second name for an object (an alias-group member
-   or a holder) never owns it, so Released on one path and live on another
-   is "may dangle", not "gone". */
-static int ow_second_name_p (const candidate_t *c) {
-  return c->alias_root >= 0 || c->holder_p || c->fb_decl != NULL;
-}
 static owstate_t state_meet_c (const candidate_t *c, owstate_t a, owstate_t b) {
-  if (ow_second_name_p (c)) {
-    if (a == b) return a;
-    if (a == OS_UNOWNED) return b;
-    if (b == OS_UNOWNED) return a;
-    int ra = a == OS_RELEASED || a == OS_MAYBE_RELEASED, rb = b == OS_RELEASED || b == OS_MAYBE_RELEASED;
-    int la = a == OS_DETACHED || a == OS_MOVED || a == OS_MAYBE_RELEASED;
-    int lb = b == OS_DETACHED || b == OS_MOVED || b == OS_MAYBE_RELEASED;
-    if ((ra || la) && (rb || lb) && (ra || rb)) return OS_MAYBE_RELEASED;
-    if (a == OS_MAYBE_RELEASED || b == OS_MAYBE_RELEASED) return OS_MAYBE_OWNED;
-  }
+  /* The bitset join in state_meet already models second names (a live view
+     is GONE, a deleted view is FREED), so one associative join serves both. */
+  (void) c;
   return state_meet (a, b);
 }
 
@@ -1407,7 +1474,9 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
                  c->name, c->acquire_fn, exit_kind, c->release_fn,
                  c->release_fn, c->name);
       diag_mark_leak_warned (ctx, c);
-    } else if (ow_maybe_owned_p (c->state)) {
+    } else if (ow_maybe_owned_p (c->state) && !ow_lent_only_p (c->state)) {
+      /* (Lent-only states: every owning path was lent to an opaque C call
+         that may have kept it, so — as with OS_LENT — no leak report.) */
       if (delete_p)
         warning (ctx->c2m_ctx, c->acquire_pos,
                  "potential leak: `%s` allocated by %s may be owned on "
@@ -2055,12 +2124,9 @@ static void out_store_transfer (node_t xdecl, node_t src_arg, void *data) {
   node_t r = peel_casts (src_arg);
   int s = r != NULL && r->code == N_ID ? cand_lookup (ctx, id_resolves_to_decl (r)) : -1;
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
-  if (x < 0 || s < 0 || a[x].alias_root < 0) return;
-  owstate_t ss = a[s].state;
-  a[x].state = ss == OS_RELEASED ? OS_RELEASED
-               : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
-               : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
-               : OS_UNOWNED;
+  if (x < 0 || s < 0 || (a[x].alias_root < 0 && a[x].cur_root < 0)) return;
+  a[x].state = ow_alias_state_from_source (a[s].state);
+  a[x].cur_root = a[s].cur_root >= 0 ? a[s].cur_root : s;
   a[x].da_state = DA_INIT;
 }
 
@@ -2084,11 +2150,7 @@ static void holder_on_call (flowctx_t *ctx, node_t call) {
   for (size_t i = holders_start (n); i < n; i++) {
     if (!a[i].holder_p) continue;
     if (a[i].holder_call == call) {
-      owstate_t ss = a[a[i].holder_src].state;
-      a[i].state = ss == OS_RELEASED ? OS_RELEASED
-                   : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
-                   : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
-                   : OS_UNOWNED;
+      a[i].state = ow_alias_state_from_source (a[a[i].holder_src].state);
       continue;
     }
     if (a[i].state == OS_UNOWNED) continue;
@@ -2157,11 +2219,7 @@ static void holder_on_store (flowctx_t *ctx, node_t assign) {
       if (assign->code == N_SPEC_DECL && a[i].decl == assign) a[i].state = OS_UNOWNED;
       continue;
     }
-    owstate_t ss = a[a[i].holder_src].state;
-    a[i].state = ss == OS_RELEASED ? OS_RELEASED
-                 : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
-                 : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
-                 : OS_UNOWNED;
+    a[i].state = ow_alias_state_from_source (a[a[i].holder_src].state);
   }
 }
 
@@ -2224,7 +2282,8 @@ static void ow_report_uaf (flowctx_t *ctx, pos_t pos, candidate_t *c) {
 
 /* C names an object that was deleted on some paths reaching POS. */
 static void ow_report_maybe_uaf (flowctx_t *ctx, pos_t pos, candidate_t *c) {
-  candidate_t *root = c->alias_root >= 0 ? &VARR_ADDR (candidate_t, ctx->cands)[c->alias_root] : NULL;
+  int ri = c->cur_root >= 0 ? c->cur_root : c->alias_root;
+  candidate_t *root = ri >= 0 ? &VARR_ADDR (candidate_t, ctx->cands)[ri] : NULL;
   if (c->fb_decl != NULL && root == NULL)
     warning (ctx->c2m_ctx, pos,
              "use after free: `%s` is a copy of `%s.%s`, whose object may have been deleted "
@@ -2260,22 +2319,30 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
   if (rhs_peeled != NULL && rhs_peeled->code == N_ID)
     rhs_idx = cand_lookup (ctx, id_resolves_to_decl (rhs_peeled));
 
+  /* `p = p;` changes neither ownership nor aliasing (§2.2). */
+  if (lhs_idx >= 0 && lhs_idx == rhs_idx) {
+    a[lhs_idx].da_state = DA_INIT;
+    return;
+  }
+  int rhs_is_move_p = rhs_peeled != NULL && rhs_peeled->code == N_MOVE;
+
   /* An alias-group member set to null no longer names the object. */
-  if (lhs_idx >= 0 && a[lhs_idx].alias_root >= 0 && rhs != NULL && ow_null_const_p (rhs)) {
+  if (lhs_idx >= 0 && (a[lhs_idx].alias_root >= 0 || a[lhs_idx].cur_root >= 0)
+      && !a[lhs_idx].managed_p && rhs != NULL && ow_null_const_p (rhs)) {
     a[lhs_idx].state = OS_UNOWNED;
+    a[lhs_idx].cur_root = -1;
+    a[lhs_idx].handed_p = 0;
     a[lhs_idx].da_state = DA_INIT;
     return;
   }
 
   /* An alias-group member assigned `c ? x : null`: it may name x's object. */
-  if (lhs_idx >= 0 && a[lhs_idx].alias_root >= 0 && rhs != NULL) {
+  if (lhs_idx >= 0 && (a[lhs_idx].alias_root >= 0 || a[lhs_idx].cur_root >= 0)
+      && !a[lhs_idx].managed_p && rhs != NULL) {
     int s = alias_cond_src (ctx, rhs);
     if (s >= 0) {
-      owstate_t ss = a[s].state;
-      a[lhs_idx].state = ss == OS_RELEASED ? OS_RELEASED
-                         : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
-                         : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
-                         : OS_UNOWNED;
+      a[lhs_idx].state = ow_alias_state_from_source (a[s].state);
+      a[lhs_idx].cur_root = a[s].cur_root >= 0 ? a[s].cur_root : s;
       a[lhs_idx].da_state = DA_INIT;
       return;
     }
@@ -2303,12 +2370,14 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
         a[lhs_idx].overwrite_pos = POS (assign);
       }
       a[lhs_idx].state = OS_OWNED;
+      a[lhs_idx].cur_root = -1;
       a[lhs_idx].da_state = DA_INIT; /* writing a freshly acquired value */
       return;
     }
     /* IP path: x = make_buf(...) where make_buf has summary.returns_owned_p. */
     if (summary_release_for_init (rhs) != NULL) {
       a[lhs_idx].state = OS_OWNED;
+      a[lhs_idx].cur_root = -1;
       a[lhs_idx].da_state = DA_INIT;
       return;
     }
@@ -2323,32 +2392,38 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
          if (tmp) buf = tmp;
      The `buf = tmp` assignment moves Owned from tmp to buf so we know
      the new buffer is the live one and the old name (tmp) is gone. */
-  if (lhs_idx >= 0 && rhs_idx >= 0 && rhs_idx != lhs_idx) {
+  if (lhs_idx >= 0 && rhs_idx >= 0 && !rhs_is_move_p) {
     owstate_t rs = a[rhs_idx].state;
-    if (rs == OS_OWNED || rs == OS_LENT) {
+    if (a[lhs_idx].da_only_p || (a[lhs_idx].alias_root >= 0 && !a[lhs_idx].managed_p)) {
+      /* A non-owning local (`Box *b = 0; ... b = a;`) borrows rhs's object:
+         rhs keeps ownership (and its scope-exit release if `owned`), while
+         lhs becomes another name for the same root (§2.2). */
+      a[lhs_idx].state = ow_alias_state_from_source (rs);
+      a[lhs_idx].cur_root = a[rhs_idx].cur_root >= 0 ? a[rhs_idx].cur_root : rhs_idx;
+      a[lhs_idx].da_state = DA_INIT;
+      return;
+    }
+    if (rs == OS_OWNED || rs == OS_LENT || ow_maybe_owned_p (rs)) {
       a[lhs_idx].state = rs;
+      a[lhs_idx].cur_root = -1;
       a[rhs_idx].state = OS_DETACHED;
-      a[rhs_idx].escapes_p = 1;
-      a[rhs_idx].unsafe_escape_p = 1; /* plain `=` alias is not a nulling move */
-      record_disposition (ctx, &a[rhs_idx], POS (assign), "moved to another binding");
-    } else if (ow_maybe_owned_p (rs)) {
-      a[lhs_idx].state = rs;
-      a[rhs_idx].state = OS_DETACHED;
+      a[rhs_idx].cur_root = lhs_idx; /* rhs is now a view of lhs's object */
       a[rhs_idx].escapes_p = 1;
       a[rhs_idx].unsafe_escape_p = 1;
       record_disposition (ctx, &a[rhs_idx], POS (assign), "moved to another binding");
     } else if (rs == OS_DETACHED) {
-      /* Copying a dead pointer.  lhs inherits the disposed state. */
       a[lhs_idx].state = OS_DETACHED;
+      a[lhs_idx].cur_root = a[rhs_idx].cur_root;
     } else if (rs == OS_RELEASED) {
-      /* Reading a freed pointer — UAF already emitted by the N_ID case
-         during recursion.  Inherit Released so a later release sees it. */
       a[lhs_idx].state = OS_RELEASED;
+      a[lhs_idx].cur_root = -1;
       a[lhs_idx].keeps_ptr_release_p = 1;
+    } else if (rs == OS_MAYBE_RELEASED) {
+      a[lhs_idx].state = OS_MAYBE_RELEASED;
+      a[lhs_idx].cur_root = a[rhs_idx].cur_root;
     } else {
-      /* Unowned: lhs is just receiving a non-tracked pointer value.
-         If lhs was Owned, it's been overwritten without a free. */
       if (a[lhs_idx].state == OS_OWNED) a[lhs_idx].state = OS_MAYBE_OWNED;
+      a[lhs_idx].cur_root = -1;
     }
     return;
   }
@@ -2356,31 +2431,52 @@ static void transfer_assign (flowctx_t *ctx, node_t assign) {
   /* --- Case C: RHS is a direct tracked N_ID being stored into something
      non-tracked (e.g. a global, a struct field, a non-candidate local) ---
      The pointer's escaped into a wider scope; treat as Detached. */
-  if (rhs_idx >= 0
-      && (a[rhs_idx].state == OS_OWNED || a[rhs_idx].state == OS_LENT
-          || ow_maybe_owned_p (a[rhs_idx].state))) {
-    a[rhs_idx].state = OS_DETACHED;
-    a[rhs_idx].escapes_p = 1;
-    a[rhs_idx].unsafe_escape_p = 1;
-    record_disposition (ctx, &a[rhs_idx], POS (assign), "stored into non-tracked location");
-    return;
+  if (rhs_idx >= 0 && !rhs_is_move_p) {
+    int src = a[rhs_idx].cur_root >= 0 ? a[rhs_idx].cur_root : rhs_idx;
+    if (a[rhs_idx].state != OS_UNOWNED
+        && (a[src].state == OS_OWNED || a[src].state == OS_LENT || ow_maybe_owned_p (a[src].state))) {
+      a[src].state = OS_DETACHED;
+      a[src].cur_root = -1;
+      a[src].escapes_p = 1;
+      a[src].unsafe_escape_p = 1;
+      if (src != rhs_idx) {
+        a[rhs_idx].state = OS_DETACHED;
+        a[rhs_idx].cur_root = src;
+      }
+      record_disposition (ctx, &a[src], POS (assign), "stored into non-tracked location");
+      return;
+    }
   }
 
-  /* `free (p); p = NULL;`: p holds nothing now (a later `if (p)`, `free (p)`
-     is fine).  Freed on some paths only: the others leak (MaybeOwned). */
-  if (lhs_idx >= 0 && rhs != NULL && ow_null_const_p (rhs)
-      && (a[lhs_idx].state == OS_RELEASED || a[lhs_idx].state == OS_MAYBE_FREED)) {
-    a[lhs_idx].state = a[lhs_idx].state == OS_RELEASED ? OS_UNOWNED : OS_MAYBE_OWNED;
-    a[lhs_idx].da_state = DA_INIT;
-    return;
+  /* `free (p); p = NULL;` (or `take (move p); p = NULL;`): p holds nothing
+     now (a later `if (p)`, `free (p)`, `delete p` is fine).  Freed on some
+     paths only: the others leak or stay escaped (§2.2). */
+  if (lhs_idx >= 0 && rhs != NULL && ow_null_const_p (rhs)) {
+    if (a[lhs_idx].state == OS_RELEASED
+        || (a[lhs_idx].state == OS_DETACHED && a[lhs_idx].handed_p)) {
+      a[lhs_idx].state = OS_UNOWNED;
+      a[lhs_idx].handed_p = 0;
+      a[lhs_idx].cur_root = -1;
+      a[lhs_idx].da_state = DA_INIT;
+      return;
+    }
+    if (os_may_dangle_p (a[lhs_idx].state) || ow_maybe_owned_p (a[lhs_idx].state)) {
+      a[lhs_idx].state = a[lhs_idx].state == OS_MAYBE_RELEASED ? OS_DETACHED : OS_MAYBE_OWNED;
+      a[lhs_idx].handed_p = 0;
+      a[lhs_idx].cur_root = -1;
+      a[lhs_idx].da_state = DA_INIT;
+      return;
+    }
+    if (a[lhs_idx].state == OS_OWNED) a[lhs_idx].handed_p = 0;
   }
 
   /* --- Case D: LHS is tracked, RHS is some other expression
      (function call we don't recognise, arithmetic, etc.) ---
      The previous Owned value is overwritten by an unknown one.  Widen to
      MaybeOwned so a subsequent release picks it up either way. */
-  if (lhs_idx >= 0 && a[lhs_idx].state == OS_OWNED) {
-    a[lhs_idx].state = OS_MAYBE_OWNED;
+  if (lhs_idx >= 0 && !rhs_is_move_p) {
+    if (a[lhs_idx].state == OS_OWNED) a[lhs_idx].state = OS_MAYBE_OWNED;
+    a[lhs_idx].cur_root = -1;
   }
 }
 
@@ -2455,6 +2551,37 @@ static void check_borrowed_param_given (flowctx_t *ctx, node_t arg) {
            "  hint: declare it `owned` (`owned T *%s`) to take ownership; callers then "
            "write `move x`",
            e->u.s.s, e->u.s.s, e->u.s.s);
+    return;
+  }
+}
+
+/* `throw p;` / `throw move p;` / `detach p;` where P is a plain (borrowed)
+   parameter of the enclosing function: the handler (or C code) takes
+   ownership of an object the caller still owns (§2.3). */
+static void check_borrowed_param_handoff (flowctx_t *ctx, node_t expr, const char *what) {
+  c2m_ctx_t c2m_ctx = ctx->c2m_ctx;
+  node_t e = peel_casts (expr);
+  if (e != NULL && e->code == N_MOVE) {
+    check_borrowed_param_given (ctx, e);
+    return;
+  }
+  if (e == NULL || e->code != N_ID || strcmp (e->u.s.s, "this") == 0
+      || strncmp (e->u.s.s, "__", 2) == 0)
+    return;
+  node_t d = id_resolves_to_decl (e);
+  struct expr *pe = e->attr;
+  if (d == NULL || pe == NULL || pe->type == NULL || pe->type->mode != TM_PTR) return;
+  for (size_t i = 0; ; i++) {
+    node_t p = param_at_pos (ctx->func_def, i);
+    if (p == NULL) return;
+    if (p != d) continue;
+    param_attr_t pa = classify_param_attr (p);
+    if (pa == PA_TAKES || pa == PA_RELEASES) return;
+    error (c2m_ctx, POS (expr),
+           "`%s %s`: the parameter `%s` is borrowed, so this function can't give it "
+           "away: its caller still owns the object\n"
+           "  hint: declare it `owned` (`owned T *%s`) to take ownership",
+           what, e->u.s.s, e->u.s.s, e->u.s.s);
     return;
   }
 }
@@ -2623,8 +2750,14 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
 
     if (direct_idx >= 0) {
       /* Direct N_ID argument referring to a tracked candidate.
-         Authoritative path for release / double-free / direct UAF. */
+         Authoritative path for release / double-free / direct UAF.
+         An alias member (`Box *b = a;`) acts on the root that owns the
+         object, unless the alias itself was nulled or already released. */
       candidate_t *c = &a[direct_idx];
+      if (c->cur_root >= 0 && c->state != OS_UNOWNED) {
+        if (a[c->cur_root].state == OS_RELEASED) c->state = OS_RELEASED;
+        else direct_idx = c->cur_root, c = &a[direct_idx];
+      }
       if (pa == PA_DEFAULT && !(c->release_fn != NULL && strcmp (c->release_fn, "delete") == 0))
         pa = pa_inferred;
       int is_release_call = (callee_name != NULL
@@ -2647,16 +2780,41 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
       }
       if (pa == PA_TAKES) {
         /* `take (x)` to an `owned` parameter: ownership moves only when the
-           call says so. */
+           call says so.  Already-released / moved / handed-over pointers
+           can't be handed to an `owned` parameter (§2.3). */
         if (c->state == OS_OWNED && !c->warned_p && diag_active_p (ctx)) {
           error (ctx->c2m_ctx, POS (arg),
                  "`%s` is lent to this call, but the parameter is `owned`: it takes "
                  "ownership\n  hint: write `move %s` to hand it over",
                  c->name, c->name);
           diag_mark_warned (ctx, c);
+        } else if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
+          ow_report_uaf (ctx, POS (arg), c);
+          diag_mark_warned (ctx, c);
+        } else if (os_may_dangle_p (c->state) && !c->warned_p && diag_active_p (ctx)) {
+          ow_report_maybe_uaf (ctx, POS (arg), c);
+          diag_mark_warned (ctx, c);
+        } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
+          error (ctx->c2m_ctx, POS (arg),
+                 "use of moved value: `%s` was consumed by `move` on this path "
+                 "and is dead; use the new owner instead", c->name);
+          diag_mark_warned (ctx, c);
+        } else if (c->state == OS_DETACHED && !c->warned_p && diag_active_p (ctx)) {
+          if (c->escaped_away_p)
+            error (ctx->c2m_ctx, POS (arg),
+                   "double-free risk: `%s` already had its ownership transferred out "
+                   "on this path; handing it to an `owned` parameter releases it twice",
+                   c->name);
+          else
+            error (ctx->c2m_ctx, POS (arg),
+                   "`%s` is lent to this call, but the parameter is `owned`: it takes "
+                   "ownership\n  hint: write `move %s` to hand it over",
+                   c->name, c->name);
+          diag_mark_warned (ctx, c);
         }
         if (c->state == OS_OWNED || c->state == OS_LENT || ow_maybe_owned_p (c->state)) {
           c->state = OS_MOVED;
+          c->cur_root = -1;
           record_disposition (ctx, c, POS (call), "handed to an owned parameter");
         }
         continue;
@@ -2667,10 +2825,11 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
                  "double-free: `%s` was already `%s()`d on this path",
                  c->name, c->release_fn);
           diag_mark_warned (ctx, c);
-        } else if (c->state == OS_DETACHED && !c->warned_p && diag_active_p (ctx)) {
+        } else if (c->state == OS_DETACHED && c->escaped_away_p
+                   && !c->warned_p && diag_active_p (ctx)) {
           error (ctx->c2m_ctx, POS (call),
                  "double-free risk: `%s` was already escaped (detach/return/"
-                 "store) on this path; freeing it again is undefined",
+                 "throw) on this path; freeing it again is undefined",
                  c->name);
           diag_mark_warned (ctx, c);
         } else if (ow_maybe_owned_p (c->state) && !c->warned_p && diag_active_p (ctx)) {
@@ -2692,12 +2851,13 @@ static void transfer_call (flowctx_t *ctx, node_t call) {
         c->released_p = 1; /* user released it here (sticky) */
         record_disposition (ctx, c, POS (call), "freed by release fn");
         ow_release_aliases (ctx, (int) (c - VARR_ADDR (candidate_t, ctx->cands)), POS (call));
+        c->cur_root = -1;
       } else {
         /* Non-release call carrying the candidate by N_ID. */
         if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
           ow_report_uaf (ctx, POS (arg), c);
           diag_mark_warned (ctx, c);
-        } else if ((c->state == OS_MAYBE_RELEASED || c->state == OS_MAYBE_FREED) && !c->warned_p && diag_active_p (ctx)) {
+        } else if (os_may_dangle_p (c->state) && !c->warned_p && diag_active_p (ctx)) {
           ow_report_maybe_uaf (ctx, POS (arg), c);
           diag_mark_warned (ctx, c);
         } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
@@ -2796,13 +2956,18 @@ static void mark_return_value_escape (flowctx_t *ctx, node_t expr) {
   if (expr->code != N_ID) return;
   node_t decl = id_resolves_to_decl (expr);
   for (size_t i = 0; i < n; i++)
-    if (a[i].decl == decl && !a[i].holder_p
-        && (a[i].state == OS_OWNED || a[i].state == OS_LENT || ow_maybe_owned_p (a[i].state))) {
-      a[i].state = OS_DETACHED;
-      a[i].escapes_p = 1;
-      a[i].unsafe_escape_p = 1; /* returned value escapes; delete would UAF */
-      a[i].returned_p = 1; /* shipped to caller on this path (sticky) */
-      record_disposition (ctx, &a[i], POS (expr), "returned to caller");
+    if (a[i].decl == decl && !a[i].holder_p) {
+      int r = (a[i].cur_root >= 0 && a[i].state != OS_UNOWNED) ? a[i].cur_root : (int) i;
+      if (a[r].state == OS_OWNED || a[r].state == OS_LENT || ow_maybe_owned_p (a[r].state)) {
+        a[r].state = OS_DETACHED;
+        a[r].cur_root = -1;
+        a[r].escaped_away_p = 1;
+        a[r].escapes_p = 1;
+        a[r].unsafe_escape_p = 1; /* returned value escapes; delete would UAF */
+        a[r].returned_p = 1; /* shipped to caller on this path (sticky) */
+        record_disposition (ctx, &a[r], POS (expr), "returned to caller");
+        if (r != (int) i) a[i].state = OS_DETACHED, a[i].cur_root = r;
+      }
     }
 }
 
@@ -2820,12 +2985,17 @@ static void mark_throw_value_escape (flowctx_t *ctx, node_t expr) {
   if (expr == NULL || expr->code != N_ID) return;
   node_t decl = id_resolves_to_decl (expr);
   for (size_t i = 0; i < n; i++)
-    if (a[i].decl == decl && !a[i].holder_p
-        && (a[i].state == OS_OWNED || ow_maybe_owned_p (a[i].state))) {
-      a[i].state = OS_DETACHED;
-      a[i].escapes_p = 1;
-      a[i].unsafe_escape_p = 1; /* the handler owns it now */
-      record_disposition (ctx, &a[i], POS (expr), "thrown");
+    if (a[i].decl == decl && !a[i].holder_p) {
+      int r = (a[i].cur_root >= 0 && a[i].state != OS_UNOWNED) ? a[i].cur_root : (int) i;
+      if (a[r].state == OS_OWNED || ow_maybe_owned_p (a[r].state)) {
+        a[r].state = OS_DETACHED;
+        a[r].cur_root = -1;
+        a[r].escaped_away_p = 1;
+        a[r].escapes_p = 1;
+        a[r].unsafe_escape_p = 1; /* the handler owns it now */
+        record_disposition (ctx, &a[r], POS (expr), "thrown");
+        if (r != (int) i) a[i].state = OS_DETACHED, a[i].cur_root = r;
+      }
     }
 }
 
@@ -2839,6 +3009,7 @@ static void transfer_return (flowctx_t *ctx, node_t ret) {
     /* First, recurse into the return expression so any call effects /
        use-after-frees inside it fire properly. */
     analyze (ctx, expr);
+    if (diag_active_p (ctx)) check_borrowed_param_given (ctx, expr);
     /* Then mark only the binding whose *value* is returned as escaped. */
     mark_return_value_escape (ctx, expr);
     /* Inline acquire-shape detection: even when there's no candidate to
@@ -2979,9 +3150,21 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
                "use of moved value: `%s` was consumed by `move` on this path "
                "and is dead; the new owner releases the object", a[i].name);
         diag_mark_warned (ctx, &a[i]);
+      } else if (a[i].cur_root >= 0 && a[i].state != OS_UNOWNED
+                 && a[a[i].cur_root].state == OS_RELEASED && !a[i].warned_p && diag_active_p (ctx)) {
+        error (ctx->c2m_ctx, POS (del),
+               "double-free: `%s`'s object was already deleted on this path",
+               a[i].name);
+        diag_mark_warned (ctx, &a[i]);
       } else if (a[i].state == OS_MAYBE_RELEASED && !a[i].warned_p && diag_active_p (ctx)) {
         warning (ctx->c2m_ctx, POS (del),
                  "double-free risk: `%s` names an object that is deleted on some paths "
+                 "reaching here", a[i].name);
+        diag_mark_warned (ctx, &a[i]);
+      } else if (os_may_dangle_p (a[i].state) && a[i].state != OS_MAYBE_RELEASED
+                 && a[i].keeps_ptr_release_p && !a[i].warned_p && diag_active_p (ctx)) {
+        warning (ctx->c2m_ctx, POS (del),
+                 "double-free risk: `%s` may already have been freed on some paths "
                  "reaching here", a[i].name);
         diag_mark_warned (ctx, &a[i]);
       } else if (ow_maybe_owned_p (a[i].state) && a[i].handed_p
@@ -3011,6 +3194,7 @@ static void transfer_delete (flowctx_t *ctx, node_t del) {
       a[i].released_p = 1; /* user released it here (sticky) */
       record_disposition (ctx, &a[i], POS (del), "deleted");
       ow_release_aliases (ctx, (int) i, POS (del));
+      a[i].cur_root = -1;
       ow_release_owned_by (ctx, (int) i, POS (del));
     }
 }
@@ -3032,14 +3216,19 @@ static void transfer_detach (flowctx_t *ctx, node_t det) {
      do NOT transfer m's ownership.  Patterns like `detach new Box(v)` or
      `detach (String)"x#" + i` have no binding to transfer at all (the
      value flows through transfer_return's return-owned detection). */
+  if (diag_active_p (ctx)) check_borrowed_param_handoff (ctx, inner, "detach");
   node_t direct = id_resolves_to_decl (inner);
   if (direct == NULL) return;
   for (size_t i = 0; i < n; i++)
     if (a[i].decl == direct && !a[i].holder_p) {
-      a[i].state = OS_DETACHED;
-      a[i].escapes_p = 1;
-      a[i].unsafe_escape_p = 1;
-      record_disposition (ctx, &a[i], POS (det), "detached");
+      int r = (a[i].cur_root >= 0 && a[i].state != OS_UNOWNED) ? a[i].cur_root : (int) i;
+      a[r].state = OS_DETACHED;
+      a[r].cur_root = -1;
+      a[r].escaped_away_p = 1;
+      a[r].escapes_p = 1;
+      a[r].unsafe_escape_p = 1;
+      record_disposition (ctx, &a[r], POS (det), "detached");
+      if (r != (int) i) a[i].state = OS_DETACHED, a[i].cur_root = r;
     }
 }
 
@@ -3162,47 +3351,59 @@ static void transfer_move (flowctx_t *ctx, node_t mov) {
   int idx = cand_lookup (ctx, direct);
   if (idx < 0) return;
   candidate_t *c = &a[idx];
+  /* An alias member (`Box *b = a;`) moves the root owner's object, not its
+     own (it owns nothing): check and transition the root (§2.2). */
+  int is_alias = c->cur_root >= 0 && c->state != OS_UNOWNED && c->state != OS_RELEASED;
+  candidate_t *rc = is_alias ? &a[c->cur_root] : c;
   /* Use-after-move / move-after-release diagnostics, keyed off the per-path
      STATE (not the sticky moved_p flag, which is set during the silent
      fixpoint and would otherwise mis-fire on the first move during replay). */
-  if (diag_active_p (ctx) && !c->warned_p) {
-    if (c->state == OS_MOVED) {
+  if (diag_active_p (ctx) && !rc->warned_p) {
+    if (rc->state == OS_MOVED) {
       error (ctx->c2m_ctx, POS (mov),
              "use of moved value: `%s` was already consumed by `move` on this "
              "path; it is dead (use the new owner, or take a fresh `readonly`)",
-             c->name);
-      diag_mark_warned (ctx, c);
-    } else if (c->state == OS_DETACHED) {
+             rc->name);
+      diag_mark_warned (ctx, rc);
+    } else if (!is_alias && rc->state == OS_DETACHED) {
       error (ctx->c2m_ctx, POS (mov),
              "use of escaped value: `%s` already had its ownership transferred "
-             "out on this path and cannot be moved again", c->name);
-      diag_mark_warned (ctx, c);
-    } else if (c->state == OS_RELEASED) {
-      ow_report_uaf (ctx, POS (mov), c);
-      diag_mark_warned (ctx, c);
-    } else if (ow_maybe_owned_p (c->state) && c->handed_p) {
+             "out on this path and cannot be moved again", rc->name);
+      diag_mark_warned (ctx, rc);
+    } else if (rc->state == OS_RELEASED) {
+      ow_report_uaf (ctx, POS (mov), rc);
+      diag_mark_warned (ctx, rc);
+    } else if (rc->state == OS_MAYBE_RELEASED
+               || (os_may_dangle_p (rc->state) && rc->keeps_ptr_release_p)) {
+      ow_report_maybe_uaf (ctx, POS (mov), rc);
+      diag_mark_warned (ctx, rc);
+    } else if (ow_maybe_owned_p (rc->state) && rc->handed_p) {
       warning (ctx->c2m_ctx, POS (mov),
              "double-free risk: `%s` may already have been handed over (on another "
              "path, or an earlier loop iteration); it can be handed over only once",
-             c->name);
-      diag_mark_warned (ctx, c);
+             rc->name);
+      diag_mark_warned (ctx, rc);
     }
   }
   if (ow_move_keeps_alias_p (mov)) {
     /* Handed to an `owned` parameter: no longer ours to delete, still
        readable (a borrow of the new owner's object). */
-    c->state = OS_DETACHED;
-    c->escapes_p = 1;
-    c->handed_p = 1;
-    record_disposition (ctx, c, POS (mov), "handed to an owned parameter");
+    rc->state = OS_DETACHED;
+    rc->cur_root = -1;
+    rc->escapes_p = 1;
+    rc->handed_p = 1;
+    record_disposition (ctx, rc, POS (mov), "handed to an owned parameter");
+    if (is_alias) c->state = OS_DETACHED, c->handed_p = 1;
     return;
   }
   /* Consumed move: the source binding is now dead (OS_MOVED).  gen nulls the
      source pointer, so the synthesized scope-exit delete is a safe no-op. */
-  c->state = OS_MOVED;
-  c->escapes_p = 1;
-  c->moved_p = 1;
-  record_disposition (ctx, c, POS (mov), "moved out");
+  rc->state = OS_MOVED;
+  rc->cur_root = -1;
+  rc->escapes_p = 1;
+  rc->moved_p = 1;
+  record_disposition (ctx, rc, POS (mov), "moved out");
+  if (is_alias) c->state = OS_MOVED, c->cur_root = -1;
 }
 
 /* Analyse an if-statement with structured split-and-meet. */
@@ -3399,6 +3600,8 @@ static void analyze (flowctx_t *ctx, node_t n) {
     if (idx >= 0) {
       candidate_t *c = &VARR_ADDR (candidate_t, ctx->cands)[idx];
       int has_init = decl_has_real_init_p (SPEC_DECL_INIT (n));
+      if (has_init && diag_active_p (ctx))
+        check_borrowed_param_given (ctx, SPEC_DECL_INIT (n));
       if (!c->da_only_p) {
         /* Ownership tracking: declaration-with-init (or managed empty slot
            later assigned via move/acquire) is treated as Owned once the
@@ -3423,10 +3626,10 @@ static void analyze (flowctx_t *ctx, node_t n) {
                 : alias_cond_src (ctx, r);
         owstate_t ss = s >= 0 ? VARR_ADDR (candidate_t, ctx->cands)[s].state : OS_UNOWNED;
         c = &VARR_ADDR (candidate_t, ctx->cands)[idx];
-        c->state = ss == OS_RELEASED ? OS_RELEASED
-                   : ss == OS_MAYBE_RELEASED ? OS_MAYBE_RELEASED
-                   : (ss == OS_OWNED || ss == OS_LENT || ow_maybe_owned_p (ss) || ss == OS_DETACHED) ? OS_DETACHED
-                   : OS_UNOWNED;
+        c->state = ow_alias_state_from_source (ss);
+        c->cur_root = s >= 0 ? (VARR_ADDR (candidate_t, ctx->cands)[s].cur_root >= 0
+                                ? VARR_ADDR (candidate_t, ctx->cands)[s].cur_root : s)
+                             : -1;
       }
     }
     if (ow_n_holders > 0) holder_on_store (ctx, n);
@@ -3499,6 +3702,7 @@ static void analyze (flowctx_t *ctx, node_t n) {
           if (VARR_GET (node_t, ctx->caught_throws, k) == n) caught_p = 1;
       if (thrown != NULL && thrown->code != N_IGNORE) {
         analyze (ctx, thrown);
+        if (diag_active_p (ctx)) check_borrowed_param_handoff (ctx, thrown, "throw");
         /* caught here or not, the exception machinery owns the object
            now (a handler's variable is released after the handler) */
         mark_throw_value_escape (ctx, thrown);
@@ -3713,7 +3917,7 @@ static void analyze (flowctx_t *ctx, node_t n) {
       } else if (c->state == OS_RELEASED && !c->warned_p && diag_active_p (ctx)) {
         ow_report_uaf (ctx, POS (n), c);
         diag_mark_warned (ctx, c);
-      } else if ((c->state == OS_MAYBE_RELEASED || c->state == OS_MAYBE_FREED) && !c->warned_p && diag_active_p (ctx)) {
+      } else if (os_may_dangle_p (c->state) && !c->warned_p && diag_active_p (ctx)) {
         ow_report_maybe_uaf (ctx, POS (n), c);
         diag_mark_warned (ctx, c);
       } else if (c->state == OS_MOVED && !c->warned_p && diag_active_p (ctx)) {
@@ -3839,6 +4043,9 @@ typedef struct basic_block {
      the dataflow runner once it knows ncands; freed in cfg_destroy. */
   owstate_t          *state_in;
   owstate_t          *state_out;
+  /* Flow-sensitive alias root (candidate_t.cur_root) — parallel arrays. */
+  int                *root_in;
+  int                *root_out;
   /* Definite-assignment (da) state — parallel arrays to the owstate ones. */
   da_state_t         *da_state_in;
   da_state_t         *da_state_out;
@@ -4465,6 +4672,7 @@ static void cfg_apply_block (flowctx_t *ctx, basic_block_t *bb) {
   size_t ncands = VARR_LENGTH (candidate_t, ctx->cands);
   /* Load in_state into the candidate scratch slots. */
   for (size_t k = 0; k < ncands; k++) cands[k].state = bb->state_in[k];
+  for (size_t k = 0; k < ncands; k++) cands[k].cur_root = bb->root_in[k];
   for (size_t k = 0; k < ncands; k++) cands[k].da_state = bb->da_state_in[k];
   ctx->dead_p = 0;
   /* Run each effect's transfer.  The existing `analyze` dispatcher does the
@@ -4488,6 +4696,7 @@ static void cfg_apply_block (flowctx_t *ctx, basic_block_t *bb) {
   }
   /* Snapshot out_state for propagation to successors. */
   for (size_t k = 0; k < ncands; k++) bb->state_out[k] = cands[k].state;
+  for (size_t k = 0; k < ncands; k++) bb->root_out[k] = cands[k].cur_root;
   for (size_t k = 0; k < ncands; k++) bb->da_state_out[k] = cands[k].da_state;
 }
 
@@ -4498,10 +4707,11 @@ static int ow_delete_nulls_p (flowctx_t *ctx, int idx) {
   size_t n = VARR_LENGTH (candidate_t, ctx->cands);
   candidate_t *c = &a[idx];
   if (c->release_fn == NULL || strcmp (c->release_fn, "delete") != 0 || c->holder_p
-      || c->alias_root >= 0 || c->addr_taken_p || c->keeps_ptr_release_p)
+      || c->alias_root >= 0 || c->cur_root >= 0 || c->addr_taken_p || c->keeps_ptr_release_p)
     return 0;
   for (size_t i = 0; i < n; i++)
-    if ((int) i != idx && (a[i].alias_root == idx || (a[i].holder_p && a[i].holder_src == idx)))
+    if ((int) i != idx && (a[i].alias_root == idx || a[i].cur_root == idx
+                           || (a[i].holder_p && a[i].holder_src == idx)))
       return 0;
   return 1;
 }
@@ -4515,10 +4725,14 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
   for (size_t i = 0; i < nblocks; i++) {
     bbs[i].state_in  = (owstate_t *) calloc (ncands, sizeof (owstate_t));
     bbs[i].state_out = (owstate_t *) calloc (ncands, sizeof (owstate_t));
+    bbs[i].root_in   = (int *) malloc ((ncands > 0 ? ncands : 1) * sizeof (int));
+    bbs[i].root_out  = (int *) malloc ((ncands > 0 ? ncands : 1) * sizeof (int));
     bbs[i].da_state_in  = (da_state_t *) calloc (ncands, sizeof (da_state_t));
     bbs[i].da_state_out = (da_state_t *) calloc (ncands, sizeof (da_state_t));
-    for (size_t k = 0; k < ncands; k++)
+    for (size_t k = 0; k < ncands; k++) {
       bbs[i].da_state_in[k] = bbs[i].da_state_out[k] = DA_UNREACHED;
+      bbs[i].root_in[k] = bbs[i].root_out[k] = -1;
+    }
   }
 
   ctx->quiet_p = 1;
@@ -4529,9 +4743,13 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
      it later gives whatever the previously applied block left there, and the
      fixpoint never settles (it hit the 100-pass cap on 28 sqlite3 functions). */
   da_state_t *entry_da = (da_state_t *) malloc ((ncands > 0 ? ncands : 1) * sizeof (da_state_t));
+  int *entry_root = (int *) malloc ((ncands > 0 ? ncands : 1) * sizeof (int));
   {
     candidate_t *ca0 = VARR_ADDR (candidate_t, ctx->cands);
-    for (size_t k = 0; k < ncands; k++) entry_da[k] = ca0[k].da_state;
+    for (size_t k = 0; k < ncands; k++) {
+      entry_da[k] = ca0[k].da_state;
+      entry_root[k] = ca0[k].alias_root;
+    }
   }
 
   /* Scratch buffers for one block, allocated once per function. */
@@ -4539,6 +4757,9 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
   owstate_t *in_buf = (owstate_t *) malloc (nalloc * sizeof (owstate_t));
   owstate_t *r_buf = (owstate_t *) malloc (nalloc * sizeof (owstate_t));
   owstate_t *prev_buf = (owstate_t *) malloc (nalloc * sizeof (owstate_t));
+  int *in_root = (int *) malloc (nalloc * sizeof (int));
+  int *r_root = (int *) malloc (nalloc * sizeof (int));
+  int *prev_root = (int *) malloc (nalloc * sizeof (int));
   da_state_t *da_in_buf = (da_state_t *) malloc (nalloc * sizeof (da_state_t));
   da_state_t *prev_da_buf = (da_state_t *) malloc (nalloc * sizeof (da_state_t));
   /* Candidates declared with a *real* initializer (new / malloc / ... — not
@@ -4585,6 +4806,7 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
         int entry_p = (i == (size_t) cfg->entry_bb);
         for (size_t k = 0; k < ncands; k++) {
           in_buf[k] = (entry_p && ca[k].param_p) ? OS_OWNED : OS_UNOWNED;
+          in_root[k] = entry_p ? entry_root[k] : -1;
           da_in_buf[k] = entry_p ? entry_da[k] : DA_UNREACHED;
         }
       }
@@ -4595,6 +4817,7 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
         for (size_t pi = 0; pi < npreds; pi++) {
           basic_block_t *pred = &bbs[preds[pi]];
           memcpy (r_buf, pred->state_out, ncands * sizeof (owstate_t));
+          memcpy (r_root, pred->root_out, ncands * sizeof (int));
           /* Find the edge from pred -> bb and apply its narrowing. */
           cfg_edge_t *pred_succs = VARR_ADDR (cfg_edge_t, pred->succs);
           size_t npred_succs = VARR_LENGTH (cfg_edge_t, pred->succs);
@@ -4610,24 +4833,40 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
                  narrowing is redundant. */
               if (nidx >= 0
                   && (r_buf[nidx] == OS_OWNED || r_buf[nidx] == OS_LENT
-                      || ow_maybe_owned_p (r_buf[nidx])))
+                      || ow_maybe_owned_p (r_buf[nidx]))) {
+                /* Keep r_root[nidx]: a conditional null (`if (tmp) buf = tmp;`)
+                   is still an alias of its root on the non-null paths. */
                 r_buf[nidx] = pred_succs[s].narrow_state;
+                /* `T *info = (T *) i;` (never reassigned): `!info` implies
+                   `!i`, so narrow the root too (`if (info) free (info);`). */
+                candidate_t *nc = &VARR_ADDR (candidate_t, ctx->cands)[nidx];
+                if (nc->alias_exact_p && nc->cur_root >= 0) {
+                  int ri = nc->cur_root;
+                  if (r_buf[ri] == OS_OWNED || r_buf[ri] == OS_LENT
+                      || ow_maybe_owned_p (r_buf[ri]))
+                    r_buf[ri] = pred_succs[s].narrow_state;
+                }
+              }
               break;
             } else if (pred_succs[s].dst == (int) i && pred_succs[s].nonnull_decl != NULL) {
               int nidx = cand_lookup (ctx, pred_succs[s].nonnull_decl);
               if (nidx >= 0 && ow_delete_nulls_p (ctx, nidx)) {
                 /* freed only by `delete p`, which nulls p: non-null p is live */
-                if (r_buf[nidx] == OS_MAYBE_FREED || r_buf[nidx] == OS_MAYBE_RELEASED)
+                if (os_may_dangle_p (r_buf[nidx]))
                   r_buf[nidx] = OS_OWNED;
                 else if (r_buf[nidx] == OS_RELEASED)
                   r_buf[nidx] = OS_UNOWNED; /* p is null: this edge is never taken */
               }
               break;
             }
-          if (pi == 0) memcpy (in_buf, r_buf, ncands * sizeof (owstate_t));
-          else
-            for (size_t k = 0; k < ncands; k++)
+          if (pi == 0) {
+            memcpy (in_buf, r_buf, ncands * sizeof (owstate_t));
+            memcpy (in_root, r_root, ncands * sizeof (int));
+          } else
+            for (size_t k = 0; k < ncands; k++) {
               in_buf[k] = state_meet_c (&VARR_ADDR (candidate_t, ctx->cands)[k], in_buf[k], r_buf[k]);
+              if (in_root[k] != r_root[k]) in_root[k] = -1;
+            }
           /* Definite assignment has no edge narrowing. */
           da_state_t *po = pred->da_state_out;
           if (pi == 0) memcpy (da_in_buf, po, ncands * sizeof (da_state_t));
@@ -4637,14 +4876,17 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
         }
       }
       memcpy (bb->state_in, in_buf, ncands * sizeof (owstate_t));
+      memcpy (bb->root_in, in_root, ncands * sizeof (int));
       for (size_t k = 0; k < ncands; k++)
         bb->da_state_in[k] = real_init[k] ? DA_INIT : da_in_buf[k];
 
       /* Apply transfers to compute new out_state. */
       memcpy (prev_buf, bb->state_out, ncands * sizeof (owstate_t));
+      memcpy (prev_root, bb->root_out, ncands * sizeof (int));
       memcpy (prev_da_buf, bb->da_state_out, ncands * sizeof (da_state_t));
       cfg_apply_block (ctx, bb);
-      int out_diff = memcmp (prev_buf, bb->state_out, ncands * sizeof (owstate_t)) != 0;
+      int out_diff = memcmp (prev_buf, bb->state_out, ncands * sizeof (owstate_t)) != 0
+                     || memcmp (prev_root, bb->root_out, ncands * sizeof (int)) != 0;
       /* DA converges on its own lattice: an ownership-quiet pass may still
          be lowering a DA state.  DA only feeds diagnostics, so the silent
          inference passes (several per function) don't wait for it. */
@@ -4671,9 +4913,13 @@ static void cfg_dataflow (flowctx_t *ctx, cfg_t *cfg) {
   free (in_buf);
   free (r_buf);
   free (prev_buf);
+  free (in_root);
+  free (r_root);
+  free (prev_root);
   free (da_in_buf);
   free (prev_da_buf);
   free (entry_da);
+  free (entry_root);
   ctx->quiet_p = 0;
 }
 
@@ -4988,6 +5234,8 @@ static void cfg_destroy (cfg_t *cfg) {
   for (size_t i = 0; i < nblocks; i++) {
     if (bbs[i].state_in  != NULL) free (bbs[i].state_in);
     if (bbs[i].state_out != NULL) free (bbs[i].state_out);
+    if (bbs[i].root_in   != NULL) free (bbs[i].root_in);
+    if (bbs[i].root_out  != NULL) free (bbs[i].root_out);
     if (bbs[i].da_state_in  != NULL) free (bbs[i].da_state_in);
     if (bbs[i].da_state_out != NULL) free (bbs[i].da_state_out);
     VARR_DESTROY (node_t, bbs[i].effects);
@@ -5407,6 +5655,7 @@ static void compute_alias_groups (node_t body, VARR (candidate_t) *cands) {
         || sc[r].n_writes != (root->param_p ? 0 : 1) || rd == NULL || rd->scope == NULL)
       continue;
     a[i].alias_root = r;
+    a[i].alias_exact_p = !sc[i].bad && sc[i].n_writes == 1;
   }
   free (sc);
   for (size_t i = 0; i < n; i++)
@@ -5689,9 +5938,10 @@ static void collect_holders (c2m_ctx_t c2m_ctx, node_t body, VARR (candidate_t) 
 static void ow_release_aliases (flowctx_t *ctx, int idx, pos_t pos) {
   candidate_t *a = VARR_ADDR (candidate_t, ctx->cands);
   size_t n = VARR_LENGTH (candidate_t, ctx->cands);
-  int g = a[idx].alias_root >= 0 ? a[idx].alias_root : idx;
+  int g = a[idx].cur_root >= 0 ? a[idx].cur_root : idx;
   for (size_t j = 0; j < n; j++) {
-    if ((int) j == idx || ((int) j != g && a[j].alias_root != g)) continue;
+    if ((int) j == idx || ((int) j != g && a[j].alias_root != g && a[j].cur_root != g))
+      continue;
     if (a[j].state != OS_OWNED && a[j].state != OS_LENT && !ow_maybe_owned_p (a[j].state)
         && a[j].state != OS_DETACHED
         && a[j].state != OS_MAYBE_RELEASED)
