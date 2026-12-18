@@ -71,6 +71,11 @@ DEF_VARR (cold_trap_t);
 struct gen_ctx {
   op_t zero_op, one_op, minus_one_op;
   MIR_item_t curr_func;
+  /* Declarations of the enclosing for-in loop variables bound as views of a
+     collection's element (no reference of their own): `outer = v;` of one
+     takes a reference then (see N_FORIN). */
+  struct { const char *name; node_t body; } forin_views[64];
+  int forin_view_n;
   /* Entry ALLOCA of the current function plus the frame displacement of an
      8-byte scratch slot reserved past the regular frame (bit-punning for the
      fabs/fabsf lowering).  -1/NULL when not reserved yet. */
@@ -104,6 +109,15 @@ struct gen_ctx {
   /* `defer <stmt>` support: LIFO stack of pending statements for the current
      function, plus the stack depths to unwind to at `break`/`continue`. */
   VARR (node_t) * defer_stmts;
+  /* Auto-release nodes (decl->auto_release_call) that got an exception
+     shadow-stack entry (gen_auto_release_shadow_push): gen_run_defers
+     discards it when it replays one. */
+  VARR (node_t) * auto_release_shadow;
+  /* The variables those entries release, with the MIR register holding the
+     entry's index (cy_defer_push_ix): a write to the variable updates the
+     entry (gen_auto_release_track). */
+  struct { decl_t decl; MIR_reg_t ix; } auto_release_vars[64];
+  int auto_release_nvars;
   size_t defer_break_mark, defer_continue_mark;
   /* The item list of the block being generated (bugs/024: what follows a
      cleanup's registration in its scope). */
@@ -171,6 +185,7 @@ struct gen_ctx {
   MIR_item_t str_equals_proto, str_equals_item;
   MIR_item_t str_compare_proto, str_compare_item;
   MIR_item_t str_detach_proto, str_detach_item;
+  MIR_item_t str_detach_at_proto, str_detach_at_item; /* c2m_str_detach_at (mark, s) */
   MIR_item_t str_attach_proto, str_attach_item;
   MIR_item_t str_own_proto, str_own_item;     /* c2m_str_own  — object-owned copy */
   MIR_item_t str_drop_proto, str_drop_item;   /* c2m_str_drop — free owned field  */
@@ -179,6 +194,7 @@ struct gen_ctx {
   MIR_item_t str_coll_drop_proto, str_coll_drop_item;
   MIR_item_t str_coll_take_proto, str_coll_take_item;
   MIR_item_t rc_delete_proto, rc_delete_item; /* c2m_rc_delete (mark, d) */
+  MIR_item_t rc_return_proto, rc_return_item; /* c2m_rc_return (mark, d) */
   int rc_protocol_p; /* this function counts element references itself (__adopt ...) */
   /* The zeroed temporary a strict (T)d bind fills: destroyed before a
      missing-field throw, so the fields bound so far aren't leaked. */
@@ -263,6 +279,9 @@ struct gen_ctx {
   /* defer/owned cleanup thunk stack (cyexc.h) -- see the comment at
      exception_ensure_imports's rt_import calls for these. */
   MIR_item_t cy_defer_push_proto, cy_defer_push_item;   /* void cy_defer_push(fn,arg)     */
+  MIR_item_t cy_defer_push_ix_proto, cy_defer_push_ix_item; /* size_t cy_defer_push_ix(fn,arg) */
+  MIR_item_t cy_defer_set_proto, cy_defer_set_item;         /* void cy_defer_set(ix,arg)      */
+  MIR_item_t cy_defer_free_proto, cy_defer_free_item;       /* void cy_defer_free(p)          */
   MIR_item_t cy_defer_checkpoint_proto, cy_defer_checkpoint_item; /* size_t cy_defer_checkpoint(void) */
   MIR_item_t cy_defer_discard_one_proto, cy_defer_discard_one_item; /* void cy_defer_discard_one(void) */
   MIR_item_t cy_defer_release_to_proto, cy_defer_release_to_item; /* void cy_defer_release_to(mark) */
@@ -308,6 +327,8 @@ struct gen_ctx {
 #define one_op gen_ctx->one_op
 #define minus_one_op gen_ctx->minus_one_op
 #define curr_func gen_ctx->curr_func
+#define forin_views gen_ctx->forin_views
+#define forin_view_n gen_ctx->forin_view_n
 #define frame_alloca_insn gen_ctx->frame_alloca_insn
 #define frame_scratch_disp gen_ctx->frame_scratch_disp
 #define value_temp_ops gen_ctx->value_temp_ops
@@ -332,6 +353,9 @@ struct gen_ctx {
 #define free_proto gen_ctx->free_proto
 #define free_item gen_ctx->free_item
 #define defer_stmts gen_ctx->defer_stmts
+#define auto_release_shadow gen_ctx->auto_release_shadow
+#define auto_release_vars gen_ctx->auto_release_vars
+#define auto_release_nvars gen_ctx->auto_release_nvars
 #define cleanup_block_items gen_ctx->cleanup_block_items
 #define defer_break_mark gen_ctx->defer_break_mark
 #define defer_continue_mark gen_ctx->defer_continue_mark
@@ -424,6 +448,8 @@ struct gen_ctx {
 #define str_compare_item gen_ctx->str_compare_item
 #define str_detach_proto gen_ctx->str_detach_proto
 #define str_detach_item gen_ctx->str_detach_item
+#define str_detach_at_proto gen_ctx->str_detach_at_proto
+#define str_detach_at_item gen_ctx->str_detach_at_item
 #define str_coll_adopt_proto gen_ctx->str_coll_adopt_proto
 #define str_coll_adopt_item gen_ctx->str_coll_adopt_item
 #define str_coll_drop_proto gen_ctx->str_coll_drop_proto
@@ -432,6 +458,8 @@ struct gen_ctx {
 #define str_coll_take_item gen_ctx->str_coll_take_item
 #define str_coll_share_proto gen_ctx->str_coll_share_proto
 #define rc_delete_proto gen_ctx->rc_delete_proto
+#define rc_return_proto gen_ctx->rc_return_proto
+#define rc_return_item gen_ctx->rc_return_item
 #define rc_delete_item gen_ctx->rc_delete_item
 #define rc_protocol_p gen_ctx->rc_protocol_p
 #define str_coll_share_item gen_ctx->str_coll_share_item
@@ -509,6 +537,12 @@ struct gen_ctx {
 #define cy_exc_current_defer_mark_item gen_ctx->cy_exc_current_defer_mark_item
 #define cy_defer_push_proto gen_ctx->cy_defer_push_proto
 #define cy_defer_push_item gen_ctx->cy_defer_push_item
+#define cy_defer_push_ix_proto gen_ctx->cy_defer_push_ix_proto
+#define cy_defer_push_ix_item gen_ctx->cy_defer_push_ix_item
+#define cy_defer_set_proto gen_ctx->cy_defer_set_proto
+#define cy_defer_set_item gen_ctx->cy_defer_set_item
+#define cy_defer_free_proto gen_ctx->cy_defer_free_proto
+#define cy_defer_free_item gen_ctx->cy_defer_free_item
 #define cy_defer_checkpoint_proto gen_ctx->cy_defer_checkpoint_proto
 #define cy_defer_checkpoint_item gen_ctx->cy_defer_checkpoint_item
 #define cy_defer_discard_one_proto gen_ctx->cy_defer_discard_one_proto
@@ -2798,7 +2832,10 @@ static void gen_run_defers (c2m_ctx_t c2m_ctx, size_t from) {
          and the entries below it still unwind via cy_defer_release_to.  The
          item lookup is the exact condition under which the push was emitted
          (see gen_defer_shadow_push), so the two sets match by construction. */
-      if (defer_shadow_thunk_item (c2m_ctx, d) != NULL) {
+      int shadow_p = defer_shadow_thunk_item (c2m_ctx, d) != NULL;
+      for (size_t k = VARR_LENGTH (node_t, auto_release_shadow); !shadow_p && k > 0; k--)
+        shadow_p = VARR_GET (node_t, auto_release_shadow, k - 1) == d;
+      if (shadow_p) {
         exception_ensure_imports (c2m_ctx);
         gen_rt_call_void (c2m_ctx, cy_defer_discard_one_proto, cy_defer_discard_one_item, 0,
                           NULL);
@@ -3092,6 +3129,10 @@ static void exception_ensure_imports (c2m_ctx_t c2m_ctx) {
      pending cleanups a `throw`'s longjmp would otherwise skip. */
   rt_import (c2m_ctx, "cy_defer_push", NULL, &cy_defer_push_proto, &cy_defer_push_item, 0,
              "fn arg");
+  rt_import (c2m_ctx, "cy_defer_push_ix", NULL, &cy_defer_push_ix_proto, &cy_defer_push_ix_item,
+             1, "fn arg");
+  rt_import (c2m_ctx, "cy_defer_set", NULL, &cy_defer_set_proto, &cy_defer_set_item, 0, "ix arg");
+  rt_import (c2m_ctx, "cy_defer_free", NULL, &cy_defer_free_proto, &cy_defer_free_item, 0, "p");
   rt_import (c2m_ctx, "cy_defer_checkpoint", NULL, &cy_defer_checkpoint_proto,
              &cy_defer_checkpoint_item, 1, "");
   rt_import (c2m_ctx, "cy_defer_discard_one", NULL, &cy_defer_discard_one_proto,
@@ -3235,6 +3276,100 @@ static void gen_defer_shadow_push (c2m_ctx_t c2m_ctx, node_t delete_node) {
   push_args[0] = MIR_new_ref_op (ctx, thunk);
   push_args[1] = pv.mir_op;
   gen_rt_call_void (c2m_ctx, cy_defer_push_proto, cy_defer_push_item, 2, push_args);
+}
+
+/* The exception-path half of an `owned` local's scope-exit release
+   (DECL->auto_release_call D: `delete p;`, `free (p);`, `fclose (f);`):
+   push (thunk, pointer) so a throw that skips the scope still releases it.
+   The landing pad runs after the throw's longjmp has left this frame, so the
+   entry holds the pointer itself, not the variable's address; every write
+   to the variable (`move` nulling it, `delete`, an assignment) updates the
+   entry (gen_auto_release_track), so a conditional `move` before the throw
+   doesn't release the object twice.  Records D in auto_release_shadow so
+   gen_run_defers discards the entry when the scope exits normally. */
+static void gen_auto_release_shadow_push (c2m_ctx_t c2m_ctx, decl_t decl, node_t d) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  MIR_op_t args[2];
+  node_t ptr_expr;
+  struct expr *pe;
+
+  if (c2m_options == NULL || !c2m_options->exceptions_p || d == NULL) return;
+  if (d->code == N_DELETE) {
+    MIR_item_t thunk;
+    if (d->attr == (void *) (intptr_t) -1) return;
+    ptr_expr = NL_EL (d->u.ops, 1);
+    pe = ptr_expr != NULL ? ptr_expr->attr : NULL;
+    if (pe == NULL || pe->type == NULL || pe->type->mode != TM_PTR) return;
+    exception_ensure_imports (c2m_ctx);
+    if ((thunk = defer_shadow_thunk_item (c2m_ctx, d)) != NULL)
+      args[0] = MIR_new_ref_op (ctx, thunk);
+    else if (class_type_name (pe->type->u.ptr_type) == NULL)
+      args[0] = MIR_new_ref_op (ctx, cy_defer_free_item); /* `delete p` of a non-class */
+    else
+      return;
+  } else if (d->code == N_CALL) {
+    node_t f = NL_HEAD (d->u.ops), fargs = NL_NEXT (f);
+    struct expr *fe = f->attr;
+    op_t fv;
+    if (f->code != N_ID || fe == NULL || fe->type == NULL
+        || !(fe->type->mode == TM_FUNC
+             || (fe->type->mode == TM_PTR && fe->type->u.ptr_type != NULL
+                 && fe->type->u.ptr_type->mode == TM_FUNC))
+        || fargs == NULL || NL_HEAD (fargs->u.ops) == NULL
+        || NL_NEXT (NL_HEAD (fargs->u.ops)) != NULL)
+      return;
+    ptr_expr = NL_HEAD (fargs->u.ops);
+    exception_ensure_imports (c2m_ctx);
+    if (strcmp (f->u.s.s, "free") == 0) {
+      args[0] = MIR_new_ref_op (ctx, cy_defer_free_item);
+    } else {
+      fv = gen (c2m_ctx, f, NULL, NULL, TRUE, NULL, NULL);
+      if (fv.mir_op.mode != MIR_OP_REF) return;
+      args[0] = fv.mir_op; /* fclose (f) etc.: one pointer argument */
+    }
+  } else {
+    return;
+  }
+  while (ptr_expr != NULL && ptr_expr->code == N_CAST) ptr_expr = NL_EL (ptr_expr->u.ops, 1);
+  if (ptr_expr == NULL || ptr_expr->code != N_ID) return;
+  {
+    op_t pv = gen (c2m_ctx, ptr_expr, NULL, NULL, FALSE, NULL, NULL);
+    op_t ix = get_new_temp (c2m_ctx, MIR_T_I64);
+    pv = force_reg (c2m_ctx, force_val (c2m_ctx, pv, FALSE), MIR_T_I64);
+    args[1] = pv.mir_op;
+    emit_insn (c2m_ctx, MIR_new_call_insn (ctx, 5, MIR_new_ref_op (ctx, cy_defer_push_ix_proto),
+                                           MIR_new_ref_op (ctx, cy_defer_push_ix_item), ix.mir_op,
+                                           args[0], args[1]));
+    if (auto_release_nvars < (int) (sizeof (auto_release_vars) / sizeof (auto_release_vars[0]))) {
+      auto_release_vars[auto_release_nvars].decl = decl;
+      auto_release_vars[auto_release_nvars++].ix = ix.mir_op.u.reg;
+    }
+  }
+  VARR_PUSH (node_t, auto_release_shadow, d);
+}
+
+/* LV (an N_ID) was just assigned V (a register or immediate): if it is a
+   variable whose release has an exception shadow-stack entry, keep the
+   entry's pointer in step (cy_defer_set). */
+static void gen_auto_release_track (c2m_ctx_t c2m_ctx, node_t lv, MIR_op_t v) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_context_t ctx = c2m_ctx->ctx;
+  struct expr *e;
+  decl_t d;
+  if (auto_release_nvars == 0 || lv == NULL) return;
+  while (lv->code == N_CAST) lv = NL_EL (lv->u.ops, 1);
+  if (lv->code != N_ID || (e = lv->attr) == NULL || e->u.lvalue_node == NULL
+      || e->u.lvalue_node->code != N_SPEC_DECL || (d = e->u.lvalue_node->attr) == NULL)
+    return;
+  for (int i = auto_release_nvars - 1; i >= 0; i--)
+    if (auto_release_vars[i].decl == d) {
+      MIR_op_t a[2];
+      a[0] = MIR_new_reg_op (ctx, auto_release_vars[i].ix);
+      a[1] = v;
+      gen_rt_call_void (c2m_ctx, cy_defer_set_proto, cy_defer_set_item, 2, a);
+      return;
+    }
 }
 
 /* -ffibers go/await runtime (cyfiber.h, bound by the driver's import_resolver
@@ -4849,6 +4984,8 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   rt_import (c2m_ctx, "c2m_str_equals", NULL, &str_equals_proto, &str_equals_item, 1, "s other");
   rt_import (c2m_ctx, "c2m_str_compare", NULL, &str_compare_proto, &str_compare_item, 1, "s other");
   rt_import (c2m_ctx, "c2m_str_detach", NULL, &str_detach_proto, &str_detach_item, 1, "s");
+  rt_import (c2m_ctx, "c2m_str_detach_at", NULL, &str_detach_at_proto, &str_detach_at_item, 1,
+             "mark s");
   /* c2m_str_own: fresh untracked owned heap copy */
   rt_import (c2m_ctx, "c2m_str_own", NULL, &str_own_proto, &str_own_item, 1, "s");
   /* c2m_str_drop: free an object-owned String field */
@@ -4859,6 +4996,7 @@ static void string_ensure_imports (c2m_ctx_t c2m_ctx) {
   rt_import (c2m_ctx, "c2m_str_coll_take", NULL, &str_coll_take_proto, &str_coll_take_item, 0, "s");
   rt_import (c2m_ctx, "c2m_str_coll_share", NULL, &str_coll_share_proto, &str_coll_share_item, 1, "s");
   rt_import (c2m_ctx, "c2m_rc_delete", NULL, &rc_delete_proto, &rc_delete_item, 0, "mark d");
+  rt_import (c2m_ctx, "c2m_rc_return", NULL, &rc_return_proto, &rc_return_item, 0, "mark d");
   rt_import (c2m_ctx, "c2m_str_from", NULL, &str_from_proto, &str_from_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_dup", NULL, &str_dup_proto, &str_dup_item, 1, "s");
   rt_import (c2m_ctx, "c2m_str_checkpoint", NULL, &str_checkpoint_proto, &str_checkpoint_item, 1,
@@ -5785,7 +5923,9 @@ static const char *rc_api_import_name (const char *n) {
 }
 
 /* A dict expression whose value already has a reference in the current
-   scope: a literal, json(text) or new dict(N) (each tracked at birth). */
+   scope: a literal, json(text) or new dict(N) (each tracked at birth), or a
+   call to a function or method compiled here (its `return` hands exactly one
+   scope reference to the caller: c2m_rc_return). */
 static int dict_fresh_expr_p (node_t e) {
   while (e != NULL && e->code == N_CAST) e = NL_EL (e->u.ops, 1);
   if (e == NULL) return FALSE;
@@ -5793,6 +5933,11 @@ static int dict_fresh_expr_p (node_t e) {
   if (e->code == N_CALL) {
     node_t f = NL_HEAD (e->u.ops);
     struct expr *ce = e->attr;
+    struct expr *fe = f != NULL ? f->attr : NULL;
+    if (ce != NULL && ce->type != NULL && ce->type->mode == TM_DICT && !ce->builtin_call_p
+        && f != NULL && (f->code == N_ID || f->code == N_FIELD || f->code == N_DEREF_FIELD)
+        && fe != NULL && fe->def_node != NULL && fe->def_node->code == N_FUNC_DEF)
+      return TRUE;
     return (f != NULL && f->code == N_ID && strcmp (f->u.s.s, "json") == 0 && ce != NULL
             && ce->type != NULL && ce->type->mode == TM_DICT)
            || rc_api_ctor_call_p (e);
@@ -5811,6 +5956,19 @@ static void gen_rc_delete (c2m_ctx_t c2m_ctx, op_t v) {
   ops[0] = str_scope_mark.mir_op;
   ops[1] = force_reg (c2m_ctx, v, MIR_T_I64).mir_op;
   gen_rt_call_void (c2m_ctx, rc_delete_proto, rc_delete_item, 2, ops);
+}
+
+/* `detach s` / `s.Detach ()`: take over this function's own reference to S
+   (an entry at or above the function's mark), or add one when S belongs to
+   someone else (a borrowed parameter, the caller's scope). */
+static op_t gen_str_detach (c2m_ctx_t c2m_ctx, MIR_op_t s) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  MIR_op_t ops[2];
+  if (!str_scope_active) return gen_string_call (c2m_ctx, SM_DETACH, &s, 1);
+  string_ensure_imports (c2m_ctx);
+  ops[0] = str_scope_mark.mir_op;
+  ops[1] = s;
+  return gen_rt_call (c2m_ctx, str_detach_at_proto, str_detach_at_item, 2, ops);
 }
 
 static int class_string_member_store_p (node_t assign);
@@ -5861,14 +6019,21 @@ static int lvalue_through_pointer_p (node_t lv) {
    `*out = s`, `node->name = s` for a C struct): nothing would count that
    reference, so the value would either dangle when its scope ends or leak.
    An error, unless the function counts references itself (__adopt ...). */
+static int generic_specialization_mir_name_p (const char *nm);
 static void raw_rc_store_error (c2m_ctx_t c2m_ctx, node_t assign) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   node_t lhs = NL_HEAD (assign->u.ops);
   struct expr *le = lhs != NULL ? lhs->attr : NULL;
   node_t rhs = NL_EL (assign->u.ops, 1);
   while (rhs != NULL && rhs->code == N_CAST) rhs = NL_EL (rhs->u.ops, 1);
-  /* `*(data + j) = move tmp`: the reference moves with the value (an
-     in-place permutation such as Sort); no count changes. */
-  if (rhs != NULL && rhs->code == N_MOVE) return;
+  /* `*(data + j) = move tmp` in a library container: the reference moves
+     with the value (an in-place permutation such as Sort); no count changes.
+     Only there: `move` of a String/dict is a plain pass-through that neither
+     detaches nor counts, so in user code (`p->S = move s;`) it would store a
+     reference the caller's scope still releases. */
+  if (rhs != NULL && rhs->code == N_MOVE && curr_func != NULL
+      && generic_specialization_mir_name_p (curr_func->u.func->name))
+    return;
   const char *what = le != NULL && le->type != NULL && le->type->mode == TM_DICT ? "dict" : "String";
   error (c2m_ctx, POS (assign),
          "a %s stored through a raw pointer is never released: nothing counts this reference\n"
@@ -6040,6 +6205,11 @@ static int subtree_allocates_string_p (node_t n) {
   }
   /* N_CONCAT is the `String +` operator node -- always heap-allocates. */
   if (n->code == N_CONCAT) return TRUE;
+  /* `detach s` needs the function's mark (c2m_str_detach_at). */
+  if (n->code == N_DETACH) {
+    struct expr *de = (struct expr *) n->attr;
+    if (de != NULL && de->def_node == (node_t) (intptr_t) 1) return TRUE;
+  }
   /* Dict-to-String cast or dict-to-aggregate bind may allocate tracked Strings
      via c2m_str_from (gen_dict_unwrap_for / gen_dict_bind_into). */
   if (n->code == N_CAST) {
@@ -6189,12 +6359,34 @@ static int subtree_contains_node_p (node_t n, node_t x) {
 }
 
 static int global_string_store_p (c2m_ctx_t c2m_ctx, node_t assign);
+static int lvalue_through_pointer_p (node_t lv);
+/* `v.s`, `a[i].d`, `v.inner.s` of a local struct / array (no pointer on the
+   way): the N_ID of the variable it is part of, else NULL. */
+static node_t local_aggregate_base_id (node_t lv) {
+  if (lv == NULL || (lv->code != N_FIELD && lv->code != N_IND) || lvalue_through_pointer_p (lv))
+    return NULL;
+  while (lv != NULL && (lv->code == N_FIELD || lv->code == N_IND)) lv = NL_HEAD (lv->u.ops);
+  return lv != NULL && lv->code == N_ID ? lv : NULL;
+}
+
 static int subtree_assigns_tracked_id_in_p (c2m_ctx_t c2m_ctx, node_t body, node_t n) {
   if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
   if (n->code == N_ASSIGN && !global_string_store_p (c2m_ctx, n)) {
     /* (a String global or static takes its own reference: it doesn't pin
        the iteration's Strings) */
     node_t lhs = NL_HEAD (n->u.ops);
+    /* A String / dict stored into a field or element of a local struct or
+       array (`v.s = f"item{i}";`) is held by the scope like a plain local:
+       the same rule applies, by the variable it is part of. */
+    struct expr *ae = (struct expr *) n->attr;
+    node_t base = local_aggregate_base_id (lhs);
+    if (base != NULL && ae != NULL && rc_handle_type_p (ae->type)) {
+      struct expr *be = (struct expr *) base->attr;
+      if (be != NULL
+          && !(be->u.lvalue_node != NULL && be->u.lvalue_node->code == N_SPEC_DECL
+               && subtree_contains_node_p (body, be->u.lvalue_node)))
+        return TRUE;
+    }
     if (lhs != NULL && lhs->code == N_ID) {
       struct expr *le = (struct expr *) lhs->attr;
       /* A variable declared in the body itself (`String s; s = f (i);`)
@@ -6215,6 +6407,58 @@ static int subtree_assigns_tracked_id_in_p (c2m_ctx_t c2m_ctx, node_t body, node
 
 static int subtree_assigns_tracked_id_p (c2m_ctx_t c2m_ctx, node_t n) {
   return subtree_assigns_tracked_id_in_p (c2m_ctx, n, n);
+}
+
+/* N, without casts, is the for-in loop variable NAME of the loop with BODY
+   (the parser's `__forin_v_N`), or a variable declared in BODY from it (the
+   user's `s` in `for (String s in l)` is `String s = __forin_v_N;`).
+   Recognizing too much costs only an extra reference (a value that already
+   had one is shared once more); too little shares every element. */
+static int forin_var_ref_p (node_t n, const char *name, node_t body) {
+  struct expr *e;
+  for (int depth = 0; depth < 4; depth++) {
+    node_t lv, init;
+    while (n != NULL && n->code == N_CAST) n = NL_EL (n->u.ops, 1);
+    if (n == NULL || n->code != N_ID || name == NULL || (e = n->attr) == NULL) return FALSE;
+    lv = e->u.lvalue_node;
+    if (lv == NULL || !subtree_contains_node_p (body, lv)) return strcmp (n->u.s.s, name) == 0;
+    if (lv->code != N_SPEC_DECL) return FALSE;
+    init = SPEC_DECL_INIT (lv);
+    if (init == NULL || init->code == N_IGNORE) return FALSE;
+    n = init;
+  }
+  return FALSE;
+}
+
+/* subtree_assigns_tracked_id_p, not counting `x = v;` of a plain variable X
+   from the for-in loop variable KNAME / VNAME: those take their reference at
+   the assignment (forin_view_ref_p), only when it runs. */
+static int forin_body_keeps_other_p (c2m_ctx_t c2m_ctx, node_t body, node_t n, const char *kname,
+                                     const char *vname) {
+  if (n == NULL || node_is_leaf_p (n->code)) return FALSE;
+  if (n->code == N_ASSIGN) {
+    node_t lhs = NL_HEAD (n->u.ops), rhs = NL_EL (n->u.ops, 1);
+    if (lhs != NULL && lhs->code == N_ID
+        && (forin_var_ref_p (rhs, kname, body) || forin_var_ref_p (rhs, vname, body)))
+      return FALSE;
+    if (subtree_assigns_tracked_id_in_p (c2m_ctx, body, n)
+        && !subtree_assigns_tracked_id_in_p (c2m_ctx, body, lhs)
+        && !subtree_assigns_tracked_id_in_p (c2m_ctx, body, rhs))
+      return TRUE; /* this assignment itself */
+  }
+  for (node_t c = NL_HEAD (n->u.ops); c != NULL; c = NL_NEXT (c)) {
+    if (c->code == N_FUNC_DEF) continue;
+    if (forin_body_keeps_other_p (c2m_ctx, body, c, kname, vname)) return TRUE;
+  }
+  return FALSE;
+}
+
+/* N, without casts, is an enclosing for-in loop variable bound as a view. */
+static int forin_view_ref_p (c2m_ctx_t c2m_ctx, node_t n) {
+  gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
+  for (int i = forin_view_n - 1; i >= 0; i--)
+    if (forin_var_ref_p (n, forin_views[i].name, forin_views[i].body)) return TRUE;
+  return FALSE;
 }
 
 /* Does the subtree contain a `return` (not in a nested function)? */
@@ -9321,9 +9565,16 @@ static int func_uses_global_values_p (c2m_ctx_t c2m_ctx, node_t n) {
   if (n == NULL) return FALSE;
   if (n->code == N_ID && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
     node_t def = ((struct expr *) n->attr)->def_node;
+    decl_t gd;
+    /* By its type, not only global_value_decls: that list fills as globals
+       are generated, so a global defined after this function (used through
+       an `extern` declaration above it) isn't in it yet. */
     if (def != NULL && def != (node_t) (intptr_t) 1 && def != (node_t) (intptr_t) 2
         && def->code == N_SPEC_DECL && def->attr != NULL && def->attr != (void *) ((intptr_t) -1)
-        && global_value_decl_p (c2m_ctx, (decl_t) def->attr))
+        && (global_value_decl_p (c2m_ctx, gd = (decl_t) def->attr)
+            || ((gd->scope == top_scope || gd->decl_spec.static_p)
+                && !gd->decl_spec.thread_local_p && !gd->decl_spec.typedef_p
+                && global_value_type_p (c2m_ctx, gd->decl_spec.type))))
       return TRUE;
   }
   if (n->code == N_SPEC_DECL && n->attr != NULL && n->attr != (void *) ((intptr_t) -1)) {
@@ -10246,6 +10497,12 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          buffer.  This keeps the field pointing at a freeable heap buffer (or
          NULL), so the destructor's c2m_str_drop is always safe — strings live
          and die with the object, no GC. */
+      /* `best = s;` of a for-in loop variable bound as a view of the
+         collection's element: the variable takes its own reference, as the
+         loop would have for every element (N_FORIN). */
+      if (builtin_string_type_p (asg_t) && r->code == N_ASSIGN
+          && NL_HEAD (r->u.ops)->code == N_ID && forin_view_ref_p (c2m_ctx, NL_EL (r->u.ops, 1)))
+        val = gen_rc_share (c2m_ctx, val);
       if (((struct expr *) r->attr)->type->mode == TM_DICT && r->code == N_ASSIGN) {
         val = gen_rc_store (c2m_ctx, r, var, val, dict_fresh_expr_p (NL_EL (r->u.ops, 1)));
       } else if (builtin_string_type_p (((struct expr *) r->attr)->type) && r->code == N_ASSIGN
@@ -10283,6 +10540,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       } else {
         emit_scalar_assign (c2m_ctx, var, &val, t, FALSE);
       }
+      if (asg_t->mode == TM_PTR && r->code == N_ASSIGN && auto_release_nvars != 0)
+        gen_auto_release_track (c2m_ctx, NL_HEAD (r->u.ops),
+                                force_reg (c2m_ctx, val, MIR_T_I64).mir_op);
       if ((val_p || true_label != NULL) && r->code != N_POST_INC && r->code != N_POST_DEC)
         emit2_noopt (c2m_ctx, tp_mov (t), res.mir_op, val.mir_op);
     } else { /* block move */
@@ -12176,7 +12436,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
             res = gen_string_call (c2m_ctx, SM_CLONE, vals, 1);
             break;
           case SM_DETACH:
-            res = gen_string_call (c2m_ctx, SM_DETACH, vals, 1);
+            res = gen_str_detach (c2m_ctx, vals[0]);
             break;
           case SM_STARTS_WITH:
             vals[1] = val_gen (c2m_ctx, NL_HEAD (args->u.ops)).mir_op;
@@ -13062,11 +13322,9 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
            / `release(p);` node; routing it through defer_stmts makes it unwind
            at scope exit and on every return/break/continue. */
         if (decl->auto_release_call != NULL) {
-          /* -fexceptions: shadow-stack registration too (pointer captured by
-             value here), so a throw's longjmp can still run the release --
-             see gen_defer_shadow_push.  No-op for non-class `release(p);`
-             shapes. */
-          gen_defer_shadow_push (c2m_ctx, decl->auto_release_call);
+          /* -fexceptions: shadow-stack registration too, so a throw's
+             longjmp can still run the release (gen_auto_release_shadow_push). */
+          gen_auto_release_shadow_push (c2m_ctx, decl, decl->auto_release_call);
           VARR_PUSH (node_t, defer_stmts, decl->auto_release_call);
         }
         if (decl->u.item != NULL && decl->scope == top_scope && !decl->decl_spec.static_p) {
@@ -13316,6 +13574,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       /* (A String stored into a collection is the collection's own
          reference, so releasing the scope's at exit is safe.) */
       rc_protocol_p = subtree_rc_protocol_p (stmt);
+      VARR_TRUNC (node_t, auto_release_shadow, 0); /* (nodes of the function before) */
+      auto_release_nvars = 0;
       if (subtree_allocates_string_p (stmt)
           || (decl_type->u.func_type->ret_type != NULL
               && decl_type->u.func_type->ret_type->mode == TM_DICT)) {
@@ -13921,7 +14181,25 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
        collection's reference.  When the body can keep the element past the
        iteration (`outer = s;`, `return s;`), it takes its own reference, as
        Get does: otherwise freeing the collection dangles the copy. */
-    int forin_share_rc = subtree_assigns_tracked_id_p (c2m_ctx, body) || subtree_returns_p (body);
+    const char *forin_kname = key_id != NULL && key_id->code == N_ID ? key_id->u.s.s : NULL;
+    const char *forin_vname = val_id != NULL && val_id->code == N_ID ? val_id->u.s.s : NULL;
+    /* A plain `best = s;` doesn't count: it takes its reference when it
+       runs, so an element is pinned only if it is actually kept. */
+    int forin_share_rc = subtree_returns_p (body)
+                         || forin_body_keeps_other_p (c2m_ctx, body, body, forin_kname, forin_vname);
+    int saved_forin_view_n = forin_view_n;
+    if (!forin_share_rc && forin_view_n + 2 <= (int) (sizeof (forin_views) / sizeof (forin_views[0]))) {
+      if (forin_kname != NULL) {
+        forin_views[forin_view_n].name = forin_kname;
+        forin_views[forin_view_n++].body = body;
+      }
+      if (forin_vname != NULL) {
+        forin_views[forin_view_n].name = forin_vname;
+        forin_views[forin_view_n++].body = body;
+      }
+    } else if (!forin_share_rc) {
+      forin_share_rc = TRUE; /* (too deeply nested to track: share them all) */
+    }
 
     assert (false_label == NULL && true_label == NULL);
     emit_label (c2m_ctx, r);
@@ -14413,6 +14691,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     /* gen body */
     gen (c2m_ctx, body, NULL, NULL, FALSE, NULL, NULL);
     gen_byref_n = saved_byref_n; /* pop this loop's by-ref bindings */
+    forin_view_n = saved_forin_view_n;
     /* continue_label: i_reg++ */
     emit_label_insn_opt (c2m_ctx, continue_label);
     /* Release iteration's per-loop allocations before back-edge. */
@@ -14530,9 +14809,14 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       op_t fenv;
       if (ret_type->mode == TM_DICT) {
         /* A returned dict lives on in the caller's scope: take a reference
-           (it may be a view of a local tree released below) and keep it. */
-        op_t kept = gen_rc_share (c2m_ctx, val);
-        gen_str_release_keeping (c2m_ctx, str_scope_mark.mir_op, kept.mir_op);
+           (it may be a view of a local tree released below) and keep it:
+           exactly one entry leaves for the caller (c2m_rc_return), which is
+           why a call to a compiled function is fresh (dict_fresh_expr_p). */
+        MIR_op_t rops[2];
+        string_ensure_imports (c2m_ctx);
+        rops[0] = str_scope_mark.mir_op;
+        rops[1] = force_reg (c2m_ctx, val, MIR_T_I64).mir_op;
+        gen_rt_call_void (c2m_ctx, rc_return_proto, rc_return_item, 2, rops);
       } else if (builtin_string_type_p (ret_type))
         gen_str_release_keeping (c2m_ctx, str_scope_mark.mir_op, val.mir_op);
       else if (func_class_type_p (ret_type)
@@ -14607,15 +14891,27 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     assert (false_label == NULL && true_label == NULL);
     fiber_ensure_imports (c2m_ctx);
     aops[0] = MIR_new_ref_op (ctx, fd->u.item);
+    unsigned rcmask = 0;
     for (node_t a = NL_HEAD (args->u.ops); a != NULL; a = NL_NEXT (a)) {
+      struct expr *ae = a->attr;
       op_t av = gen (c2m_ctx, a, NULL, NULL, TRUE, NULL, NULL);
       av = force_val (c2m_ctx, av, FALSE);
       if (get_op_type (c2m_ctx, av) != MIR_T_I64)
         av = promote (c2m_ctx, av, MIR_T_I64, FALSE);
       av = force_reg (c2m_ctx, av, MIR_T_I64);
+      /* A String / dict argument: the fiber runs later, after the caller's
+         scope (or loop iteration) may have released its reference -- the
+         fiber holds one of its own, dropped when the function returns
+         (cy_go_tramp; the mask rides in NARGS bits 8..15). */
+      if (ae != NULL && rc_handle_type_p (ae->type) && nargs < 8) {
+        MIR_op_t ref = av.mir_op;
+        string_ensure_imports (c2m_ctx);
+        gen_rt_call_void (c2m_ctx, str_coll_adopt_proto, str_coll_adopt_item, 1, &ref);
+        rcmask |= 1u << nargs;
+      }
       aops[2 + nargs++] = av.mir_op;
     }
-    aops[1] = MIR_new_int_op (ctx, (mir_llong) nargs);
+    aops[1] = MIR_new_int_op (ctx, (mir_llong) (nargs | ((size_t) rcmask << 8)));
     for (size_t i = nargs; i < 8; i++) aops[2 + i] = MIR_new_int_op (ctx, 0);
     gen_rt_call_void (c2m_ctx, cy_spawn8_proto, cy_spawn8_item, 10, aops);
     break;
@@ -14803,6 +15099,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       /* Adjust mem type to I64 for the pointer-sized store. */
       if (lval_mir.mode == MIR_OP_MEM) lval_mir.u.mem.type = MIR_T_I64;
       emit2 (c2m_ctx, MIR_MOV, lval_mir, zero_op.mir_op);
+      gen_auto_release_track (c2m_ctx, expr, zero_op.mir_op);
     }
     break;
   }
@@ -14828,7 +15125,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
     arg = op1.mir_op;
     if (kind == 1) {
       /* c2m_str_detach(s) — returns the same pointer, now untracked. */
-      res = gen_string_call (c2m_ctx, SM_DETACH, &arg, 1);
+      res = gen_str_detach (c2m_ctx, arg);
     } else if (kind == 2) {
       /* c2m_obj_detach(p) — result equals the argument; we ignore the call's
          return value and reuse op1 directly so callers see the same MIR op. */
@@ -14931,6 +15228,7 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         MIR_op_t lm = lval.mir_op;
         if (lm.mode == MIR_OP_MEM) lm.u.mem.type = MIR_T_I64;
         emit2 (c2m_ctx, MIR_MOV, lm, zero_op.mir_op);
+        gen_auto_release_track (c2m_ctx, src, zero_op.mir_op);
       }
     }
     break;
@@ -15465,6 +15763,7 @@ static void gen_finish (c2m_ctx_t c2m_ctx) {
   if (init_els != NULL) VARR_DESTROY (init_el_t, init_els);
   if (node_stack != NULL) VARR_DESTROY (node_t, node_stack);
   if (defer_stmts != NULL) VARR_DESTROY (node_t, defer_stmts);
+  if (auto_release_shadow != NULL) VARR_DESTROY (node_t, auto_release_shadow);
   if (global_ctor_decls != NULL) VARR_DESTROY (decl_t, global_ctor_decls);
   if (value_temp_ops != NULL) VARR_DESTROY (MIR_op_t, value_temp_ops);
   if (value_temp_nodes != NULL) VARR_DESTROY (node_t, value_temp_nodes);
@@ -16029,6 +16328,7 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (init_el_t, init_els, alloc, 128);
   VARR_CREATE (node_t, node_stack, alloc, 8);
   VARR_CREATE (node_t, defer_stmts, alloc, 16);
+  VARR_CREATE (node_t, auto_release_shadow, alloc, 16);
   VARR_CREATE (decl_t, global_ctor_decls, alloc, 16);
   main_init_anchor = NULL;
   cleanup_block_items = NULL;

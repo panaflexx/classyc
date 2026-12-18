@@ -111,7 +111,9 @@ class List<T> {
     T*  data;
     int length;
     int capacity;
-    int _owns_ptrs;  /* ownership flag: 1 = delete pointer elements on dtor */
+    int _owns_ptrs;  /* ownership flag: delete pointer elements on dtor.
+                      * 1 = the deprecated .Owns() call; 2 = List<owned T*>
+                      * (so a List<T*>* view of it can tell: _view_write). */
 
     /* ═══════════════════════════ Constructors ═══════════════════════════ */
 
@@ -126,7 +128,7 @@ class List<T> {
         this->capacity = 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
+        this->_owns_ptrs = __owns(0) ? 2 : 0;   /* List<owned T*> */
     }
 
     /* Pre-sized: empty list with the given initial capacity. Non-owning.
@@ -136,17 +138,17 @@ class List<T> {
         this->capacity = initialCapacity > 0 ? initialCapacity : 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
+        this->_owns_ptrs = __owns(0) ? 2 : 0;   /* List<owned T*> */
     }
 
     /* Singleton: list pre-loaded with one element. Non-owning.
      * For T=int, the capacity constructor wins tie-breaking on integer literals. */
-    List(T firstItem) {
+    List(T firstItem __attribute__((owned_if(0)))) {
         this->length   = 0;
         this->capacity = 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
+        this->_owns_ptrs = __owns(0) ? 2 : 0;   /* List<owned T*> */
         *(this->data + 0) = move firstItem;
         __adopt(*(this->data + 0));
         this->length   = 1;
@@ -164,7 +166,7 @@ class List<T> {
         this->capacity = n > 0 ? n : 4;
         this->data     = (T*) malloc(sizeof(T) * this->capacity);
         if (this->data) memset((void*)this->data, 0, sizeof(T) * this->capacity);
-        this->_owns_ptrs = __owns(0);   /* List<owned T*> */
+        this->_owns_ptrs = __owns(0) ? 2 : 0;   /* List<owned T*> */
         for (int i = 0; i < n; i++) {
             *(this->data + i) = move *(items + i);
             __adopt(*(this->data + i));
@@ -215,6 +217,17 @@ class List<T> {
     List<T>* Owns() {
         this->_owns_ptrs = 1;
         return this;
+    }
+
+    /* A List<owned T*> converts to List<T*>* for code that only reads it
+     * (04-collections.md).  Adding or removing elements through such a view
+     * would hand the owning list pointers it doesn't own (Add: a double
+     * free) or delete elements behind the analyzer's back (Clear, RemoveAt):
+     * the non-owning methods refuse, at run time, since the callee can't
+     * see that its List<T*>* is a view. */
+    void _view_write() {
+        throw new InvalidOperationException(
+            "an owning List<owned T*> can't be changed through a List<T*>* view");
     }
 
     /* Get returns T by value.  Move-only T (nested List/Map/Set) is rewritten
@@ -336,9 +349,17 @@ class List<T> {
     /* ═══════════════════════════ Mutation ═════════════════════════====== */
 
     void Set(int index, T item __attribute__((owned_if(0)))) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (index < 0 || index >= this->length) {
             if (__owns(0)) delete item;   /* List<owned T*>: we took it, so release it */
             throw new OutOfBoundsException("Set oob");
+        }
+        /* l.Set(i, l.Get(i)): the element already in the slot.  Deleting it
+           first would store a dangling pointer back (an owning list then
+           deletes it twice). */
+        if (is_pointer<T>() && memcmp((void*)(this->data + index), (void*)&item, sizeof(T)) == 0) {
+            if (__owns(0)) move item;
+            return;
         }
         if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->data + index);
         else __destroy(*(this->data + index));
@@ -351,6 +372,7 @@ class List<T> {
      * call blocks MIR inlining, so keeping it off the common path matters
      * for fill loops (see GEN-OPT-RESEARCH.md R4/R6). */
     void Add(T item __attribute__((owned_if(0)))) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (this->length >= this->capacity)
             this->EnsureCapacity(this->length + 1);
         *(this->data + this->length) = move item;
@@ -375,6 +397,7 @@ class List<T> {
 
     /* Insert before index (clamped). Later elements shift right via memmove. */
     void Insert(int index, T item __attribute__((owned_if(0)))) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (index < 0)            index = 0;
         if (index > this->length) index = this->length;
         this->EnsureCapacity(this->length + 1);
@@ -390,6 +413,7 @@ class List<T> {
 
     /* Remove and return the last element. Ownership transfers to the caller. */
     T Pop() {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (this->length == 0) throw new OutOfBoundsException("Pop empty");
         this->length--;
         T item = move *(this->data + this->length);
@@ -401,6 +425,7 @@ class List<T> {
     /* Remove the element at index and hand it to the caller: an owning
        List<owned T*> doesn't delete it (Pop, at any position). */
     T TakeAt(int index) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (index < 0 || index >= this->length)
             throw new OutOfBoundsException("TakeAt oob");
         T item = move *(this->data + index);
@@ -415,6 +440,7 @@ class List<T> {
     }
 
     void RemoveAt(int index) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (index < 0 || index >= this->length)
             throw new OutOfBoundsException("RemoveAt oob");
         if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->data + index);
@@ -436,6 +462,7 @@ class List<T> {
     }
 
     void Clear() {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         for (int i = 0; i < this->length; i++) {
             if ((this->_owns_ptrs || __owns(0)) && is_pointer<T>()) delete *(this->data + i);
             else __destroy(*(this->data + i));
@@ -478,32 +505,62 @@ class List<T> {
         }
     }
 
+    /* Concat / AddRange / InsertRange into an owning list (List<owned T*>,
+     * or marked .Owns()): the elements are moved from an owning OTHER, not
+     * copied -- OTHER is left empty -- since two lists deleting the same
+     * objects is a double free.  A non-owning OTHER's pointers belong to
+     * someone else, and appending an owning list to itself can't move:
+     * both are refused.  (OTHER's static type is the plain List<T*>: an
+     * owning list converts to it, so ownership is read from the object.) */
+    int _range_moves(List<T>* other) {
+        if (!is_pointer<T>() || !(__owns(0) || this->_owns_ptrs)) return 0;
+        if ((void*)other == (void*)this)
+            throw new InvalidOperationException("an owning List can't be appended to itself");
+        if (!other->_owns_ptrs && other->length > 0)
+            throw new InvalidOperationException(
+                "an owning List can't take the borrowed elements of a non-owning List");
+        return 1;
+    }
+    void _range_moved(List<T>* other) {
+        if (other->data && other->length > 0)
+            memset((void*)other->data, 0, sizeof(T) * other->length);
+        other->length = 0;
+    }
+
     /* Append other onto this list; returns this for chaining (mutating).
      * Prefer Plus(other) when you need a new list (Python-style + semantics). */
     List<T>* Concat(List<T>* other) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (other) {
+            int xfer = this->_range_moves(other);
             int oc = other->Count();
             this->EnsureCapacity(this->length + oc);
             for (int i = 0; i < oc; i++) {
                 if (is_move_only<T>()) this->Add(other->Get(i));
                 else                   this->Add(*(other->data + i));
             }
+            if (xfer) this->_range_moved(other);
         }
         return this;
     }
 
     void AddRange(List<T>* other) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (!other) return;
+        int xfer = this->_range_moves(other);
         int oc = other->Count();
         this->EnsureCapacity(this->length + oc);
         for (int i = 0; i < oc; i++) {
             if (is_move_only<T>()) this->Add(other->Get(i));
             else                   this->Add(*(other->data + i));
         }
+        if (xfer) this->_range_moved(other);
     }
 
     void InsertRange(int index, List<T>* other) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (!other || other->Count() == 0) return;
+        int xfer = this->_range_moves(other);
         if (index < 0) index = 0;
         if (index > this->length) index = this->length;
         int oc = other->Count();
@@ -521,6 +578,7 @@ class List<T> {
             }
         }
         this->length += oc;
+        if (xfer) this->_range_moved(other);
     }
 
     /* Return a by-value list with [start, start+count). Clamps to valid range.

@@ -988,6 +988,7 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "c2m_str_split") == 0) return (void *) c2m_str_split;
     if (strcmp (name, "c2m_str_join") == 0) return (void *) c2m_str_join;
     if (strcmp (name, "c2m_str_detach") == 0) return (void *) c2m_str_detach;
+    if (strcmp (name, "c2m_str_detach_at") == 0) return (void *) c2m_str_detach_at;
     if (strcmp (name, "c2m_str_attach") == 0) return (void *) c2m_str_attach;
     if (strcmp (name, "c2m_str_own") == 0) return (void *) c2m_str_own;
     if (strcmp (name, "c2m_str_drop") == 0) return (void *) c2m_str_drop;
@@ -1012,6 +1013,7 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "c2m_str_release_to") == 0) return (void *) c2m_str_release_to;
     if (strcmp (name, "c2m_str_release_keeping") == 0) return (void *) c2m_str_release_keeping;
     if (strcmp (name, "c2m_rc_delete") == 0) return (void *) c2m_rc_delete;
+    if (strcmp (name, "c2m_rc_return") == 0) return (void *) c2m_rc_return;
     /* Object arena (Any<I> handles / arena-managed collections) */
     if (strcmp (name, "c2m_obj_track") == 0) return (void *) c2m_obj_track;
     if (strcmp (name, "c2m_obj_checkpoint") == 0) return (void *) c2m_obj_checkpoint;
@@ -1036,6 +1038,9 @@ static void *import_resolver (const char *name) {
     if (strcmp (name, "cy_exc_current_obj_mark") == 0) return (void *) cy_exc_current_obj_mark;
     if (strcmp (name, "cy_exc_current_defer_mark") == 0) return (void *) cy_exc_current_defer_mark;
     if (strcmp (name, "cy_defer_push") == 0) return (void *) cy_defer_push;
+    if (strcmp (name, "cy_defer_push_ix") == 0) return (void *) cy_defer_push_ix;
+    if (strcmp (name, "cy_defer_free") == 0) return (void *) cy_defer_free;
+    if (strcmp (name, "cy_defer_set") == 0) return (void *) cy_defer_set;
     if (strcmp (name, "cy_defer_checkpoint") == 0) return (void *) cy_defer_checkpoint;
     if (strcmp (name, "cy_defer_discard_one") == 0) return (void *) cy_defer_discard_one;
     if (strcmp (name, "cy_defer_release_to") == 0) return (void *) cy_defer_release_to;

@@ -131,7 +131,16 @@ static _Thread_local cy_exc_factory_t cy__exc_factory = NULL;
 #ifndef CY_EXC_MAX_HANDLERS
 #define CY_EXC_MAX_HANDLERS 256
 #endif
-typedef struct { void *obj; void (*free_fn) (void *); } cy__exc_handler_entry;
+/* MSG / FILE / LINE / ID: the handled exception's, for `throw;` (a catch
+   nested in the handler replaces cy__exc_current's, and frees the object
+   its msg pointed into). */
+typedef struct {
+  void *obj;
+  void (*free_fn) (void *);
+  const char *msg, *file;
+  int line;
+  unsigned int id;
+} cy__exc_handler_entry;
 static _Thread_local cy__exc_handler_entry cy__exc_handlers[CY_EXC_MAX_HANDLERS];
 static _Thread_local size_t cy__exc_handler_len = 0;
 static _Thread_local size_t cy__exc_handler_marks[CY_EXC_MAX_DEPTH];
@@ -185,6 +194,28 @@ C2M_EXC_API void cy_defer_push (cy_defer_fn_t fn, void *arg) {
   cy__defer_len++;
 }
 
+/* The scope-exit release of a local (an `owned` binding): like
+   cy_defer_push, returning the entry's index (or (size_t) -1 when the stack
+   is full) for cy_defer_set. */
+C2M_EXC_API size_t cy_defer_push_ix (cy_defer_fn_t fn, void *arg) {
+  if (cy__defer_len >= CY_DEFER_MAX_DEPTH) return (size_t) -1;
+  cy__defer_stack[cy__defer_len].fn = fn;
+  cy__defer_stack[cy__defer_len].arg = arg;
+  return cy__defer_len++;
+}
+
+/* The variable entry IX releases was assigned ARG: `move` nulled it, `delete`
+   released it, or it now holds another object.  The entry stays in step, so
+   a throw unwinding the scope releases what the variable holds then, not
+   what it held when it was declared (and nothing after a move). */
+C2M_EXC_API void cy_defer_set (size_t ix, void *arg) {
+  if (ix < cy__defer_len) cy__defer_stack[ix].arg = arg;
+}
+
+/* The unwind thunk of a `free (p);` / `delete p;` release of a non-class
+   pointer. */
+C2M_EXC_API void cy_defer_free (void *p) { free (p); }
+
 /* Opaque checkpoint of the current entry count. */
 C2M_EXC_API size_t cy_defer_checkpoint (void) { return cy__defer_len; }
 
@@ -202,7 +233,9 @@ C2M_EXC_API void cy_defer_release_to (size_t mark) {
   if (mark > cy__defer_len) return;
   while (cy__defer_len > mark) {
     cy__defer_len--;
-    cy__defer_stack[cy__defer_len].fn (cy__defer_stack[cy__defer_len].arg);
+    /* (null: nothing to release -- a moved-away `owned` local, cy_defer_set) */
+    if (cy__defer_stack[cy__defer_len].arg != NULL)
+      cy__defer_stack[cy__defer_len].fn (cy__defer_stack[cy__defer_len].arg);
   }
 }
 
@@ -235,6 +268,10 @@ C2M_EXC_API void *cy_exc_handler_enter (void) {
   if (cy__exc_handler_len < CY_EXC_MAX_HANDLERS) {
     cy__exc_handlers[cy__exc_handler_len].obj = obj;
     cy__exc_handlers[cy__exc_handler_len].free_fn = cy__exc_current.free_fn;
+    cy__exc_handlers[cy__exc_handler_len].msg = cy__exc_current.msg;
+    cy__exc_handlers[cy__exc_handler_len].file = cy__exc_current.file;
+    cy__exc_handlers[cy__exc_handler_len].line = cy__exc_current.line;
+    cy__exc_handlers[cy__exc_handler_len].id = cy__exc_current.id;
     cy__exc_handler_len++;
   }
   cy__exc_current.obj = NULL;
@@ -353,6 +390,9 @@ C2M_EXC_API void cy_exc_rethrow_handler (void) {
       cy__exc_current.obj = h->obj;
       cy__exc_current.type = t;
       cy__exc_current.free_fn = h->free_fn;
+      cy__exc_current.msg = h->msg;
+      cy__exc_current.file = h->file;
+      cy__exc_current.line = h->line;
       h->obj = NULL; /* the handler no longer owns it */
       h->free_fn = NULL;
     }
@@ -371,8 +411,8 @@ C2M_EXC_API void cy_exc_throw_obj (void *obj, const void *type, void (*free_fn) 
   /* Offsets of Message / File / Line / Inner (-1: absent), found by name
      once per type: the last type thrown is cached, since a program usually
      throws the same few types over and over. */
-  static const cy_typeinfo_t *off_type;
-  static long off_msg, off_file, off_line, off_inner;
+  static _Thread_local const cy_typeinfo_t *off_type; /* (per thread: no race) */
+  static _Thread_local long off_msg, off_file, off_line, off_inner;
   if (obj != NULL && t != NULL && t != off_type) {
     off_msg = off_file = off_line = off_inner = -1;
     for (int i = 0; i < t->NFields; i++) {
@@ -526,8 +566,7 @@ C2M_EXC_API void *cy_safe_alloc (uint64_t size) {
   void *p = malloc ((size_t) size);
 #ifdef C2M_CSTRING_H
   if (p != NULL) {
-    if (c2m__mem_on) __atomic_fetch_add (&c2m__obj_live, 1, __ATOMIC_RELAXED); /* CY_MEM_STATS */
-    if (c2m__mem_trace) c2m__mt_put (p, __builtin_return_address (0), 1);
+    c2m__obj_count (p, __builtin_return_address (0)); /* CY_MEM_STATS */
   }
 #endif
   return p;
@@ -539,8 +578,7 @@ C2M_EXC_API void *cy_safe_alloc (uint64_t size) {
 C2M_EXC_API void cy_new_unwind_free (void *ptr) {
   if (ptr == NULL) return;
 #ifdef C2M_CSTRING_H
-  if (c2m__mem_trace) c2m__mt_put (ptr, NULL, 0);
-  if (c2m__mem_on) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
+  c2m__obj_uncount (ptr);
 #endif
   free (ptr);
 }
@@ -551,12 +589,9 @@ C2M_EXC_API void cy_safe_free (void *ptr, long line) {
     return;
   }
 #ifdef C2M_CSTRING_H
-  if (c2m__mem_trace) c2m__mt_put (ptr, NULL, 0);
+  c2m__obj_uncount (ptr); /* (before free: the address may be reused at once) */
 #endif
   free (ptr);
-#ifdef C2M_CSTRING_H
-  if (c2m__mem_on) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
-#endif
 }
 
 /* CY_MEM_STATS=1: at exit, after sweeping the main thread's scope registry
@@ -734,8 +769,7 @@ C2M_EXC_API void cy_obj_note_free (void *ptr, long line) {
   cy__obj_tab[i].state = CY_OBJ_DEAD;
 #ifdef C2M_CSTRING_H
   /* CY_MEM_STATS: deleted as far as the program is concerned (quarantined). */
-  if (c2m__mem_trace) c2m__mt_put (ptr, NULL, 0);
-  if (c2m__mem_on) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
+  c2m__obj_uncount (ptr);
 #endif
 
   /* Quarantine ring: evict + really free the oldest when full. */

@@ -137,9 +137,14 @@ C2M_STR_API c2m__str_hdr_t *c2m__str_hdr (const void *s) {
 #endif
   return h;
 }
+/* (rc is read atomically too: another thread may be counting the same
+   String.  A count that ever reached C2M__STR_IMMORTAL -- 4G references --
+   stays there: the String then lives on, a leak rather than a free while
+   still referenced.) */
 C2M_STR_API void c2m__str_ref (const void *s) {
   c2m__str_hdr_t *h = c2m__str_hdr (s);
-  if (h != NULL && h->rc != C2M__STR_IMMORTAL) __atomic_fetch_add (&h->rc, 1, __ATOMIC_RELAXED);
+  if (h != NULL && __atomic_load_n (&h->rc, __ATOMIC_RELAXED) != C2M__STR_IMMORTAL)
+    __atomic_fetch_add (&h->rc, 1, __ATOMIC_RELAXED);
 }
 /* Heap Strings (and String-headed blocks) alive: CY_MEM_STATS (cyexc.h). */
 C2M_STR_API size_t c2m__str_live = 0;
@@ -156,8 +161,10 @@ static c2m__mt_ent *c2m__mt_tab;
 static size_t c2m__mt_cap, c2m__mt_n;
 static char c2m__mt_lock;
 #define C2M__MT_GONE ((void *) 1)
-static void c2m__mt_put (void *p, void *where, int add) {
+/* Returns, for a removal, whether P was in the map. */
+static int c2m__mt_put (void *p, void *where, int add) {
   size_t i, mask;
+  int found = 0;
   while (__atomic_test_and_set (&c2m__mt_lock, __ATOMIC_ACQUIRE)) ;
   if (add && (c2m__mt_n + 1) * 2 > c2m__mt_cap) {
     size_t ncap = c2m__mt_cap == 0 ? 1024 : c2m__mt_cap * 2, k;
@@ -186,16 +193,32 @@ static void c2m__mt_put (void *p, void *where, int add) {
       size_t probes = 0;
       while (c2m__mt_tab[i].p != NULL && c2m__mt_tab[i].p != p && probes++ < c2m__mt_cap)
         i = (i + 1) & mask;
-      if (c2m__mt_tab[i].p == p) { c2m__mt_tab[i].p = C2M__MT_GONE; c2m__mt_n--; }
+      if (c2m__mt_tab[i].p == p) { c2m__mt_tab[i].p = C2M__MT_GONE; c2m__mt_n--; found = 1; }
     }
   }
   __atomic_clear (&c2m__mt_lock, __ATOMIC_RELEASE);
+  return found;
+}
+
+/* CY_MEM_STATS: a `new` object (or a runtime-made one `delete` frees) came
+   to life / goes away.  Objects are kept in the map in every CY_MEM_STATS
+   mode, so a free counts only what was counted: `delete` of memory that
+   didn't come from a counted `new` (malloc, -fno-exceptions `new`) would
+   otherwise drive c2m__obj_live below zero. */
+static void c2m__obj_count (void *p, void *where) {
+  if (!c2m__mem_on || p == NULL) return;
+  c2m__mt_put (p, where, 1);
+  __atomic_fetch_add (&c2m__obj_live, 1, __ATOMIC_RELAXED);
+}
+static void c2m__obj_uncount (void *p) {
+  if (!c2m__mem_on || p == NULL) return;
+  if (c2m__mt_put (p, NULL, 0)) __atomic_fetch_sub (&c2m__obj_live, 1, __ATOMIC_RELAXED);
 }
 C2M_STR_API void c2m__env_each (void *e, int ref);
 C2M_STR_API void c2m__evt_each (void *b, int ref);
 C2M_STR_API void c2m__str_unref (void *p) {
   c2m__str_hdr_t *h = c2m__str_hdr (p);
-  if (h == NULL || h->rc == C2M__STR_IMMORTAL) return;
+  if (h == NULL || __atomic_load_n (&h->rc, __ATOMIC_RELAXED) == C2M__STR_IMMORTAL) return;
   if (__atomic_sub_fetch (&h->rc, 1, __ATOMIC_ACQ_REL) == 0) {
     if (h->magic == C2M__DICT_MAGIC) {
       if (c2m__str_dict_free != NULL) c2m__str_dict_free (p);
@@ -317,16 +340,43 @@ C2M_STR_API void *c2m_str_release_keeping (size_t mark, void *keep) {
   return keep;
 }
 
-/* `delete d;` of a dict local (or a String): D's reference goes away now if
-   the only one left is an entry of the current function's scope (at or
-   above MARK); otherwise something else still holds D (another variable's
-   entry, a dict slot, a field, a collection, the caller's scope for a
-   parameter) and it stays alive, as with Python's `del`.  The caller sets the
-   variable to null either way. */
+/* `return d;` of a dict: free every entry after MARK except one entry for
+   KEEP, which now belongs to the caller's scope.  KEEP leaves with exactly one
+   scope reference however many the function held (`dict b = d;` adds one per
+   name); when the function held none (a view, `return cfg.tags;`, or a
+   borrowed parameter), one is added first, before anything is released,
+   since the release may free the tree KEEP lives in. */
+C2M_STR_API void *c2m_rc_return (size_t mark, void *keep) {
+  size_t i, w;
+  int have = 0, kept = 0;
+  if (mark > c2m__str_reg_len) mark = c2m__str_reg_len;
+  if (keep != NULL)
+    for (i = mark; i < c2m__str_reg_len && !have; i++) have = c2m__str_registry[i] == keep;
+  if (keep != NULL && !have) c2m__str_ref (keep);
+  w = mark;
+  for (i = mark; i < c2m__str_reg_len; i++) {
+    if (keep != NULL && !kept && c2m__str_registry[i] == keep) {
+      c2m__str_registry[w++] = keep;
+      kept = 1;
+    } else
+      c2m__str_release_entry (c2m__str_registry[i]);
+  }
+  c2m__str_reg_len = w;
+  if (keep != NULL && !have) c2m__str_track (keep);
+  return keep;
+}
+
+/* `delete d;` of a dict local (or a String): the variable's reference -- an
+   entry of the current function's scope (at or above MARK) -- goes away now,
+   as with Python's `del`.  D itself is freed only if that was the last
+   reference; anything else holding it (another variable's entry, a dict
+   slot, a field, a collection) keeps it alive.  A borrowed parameter has no
+   entry at or above MARK (its reference is the caller's), so nothing
+   happens.  The caller sets the variable to null either way. */
 C2M_STR_API void c2m_rc_delete (size_t mark, void *d) {
   c2m__str_hdr_t *h = c2m__str_hdr (d);
   size_t i;
-  if (h == NULL || h->rc != 1 || mark > c2m__str_reg_len) return;
+  if (h == NULL || h->rc == C2M__STR_IMMORTAL || mark > c2m__str_reg_len) return;
   for (i = c2m__str_reg_len; i > mark; i--)
     if (c2m__str_registry[i - 1] == d) {
       /* Fill the hole with the newest entry: it moves to an older (outer)
@@ -743,6 +793,24 @@ C2M_STR_API char *c2m_str_detach (const char *s) {
   return (char *) s;
 }
 
+/* c2m_str_detach_at(mark, s): `detach s` / `s.Detach ()` in compiled code.
+   Like c2m_str_detach, but only an entry of the calling function's scope (at
+   or above MARK) is taken over: a String the function borrowed (a parameter,
+   an outer scope's value) gets a reference of its own instead, so the owner's
+   entry stays where it is. */
+C2M_STR_API char *c2m_str_detach_at (size_t mark, const char *s) {
+  size_t i;
+  if (s == NULL) return NULL;
+  if (mark <= c2m__str_reg_len)
+    for (i = c2m__str_reg_len; i > mark; i--)
+      if (c2m__str_registry[i - 1] == (void *) s) {
+        c2m__str_registry[i - 1] = c2m__str_registry[--c2m__str_reg_len];
+        return (char *) s;
+      }
+  c2m__str_ref (s);
+  return (char *) s;
+}
+
 /* c2m_str_attach(p): give the current scope a String made from P, a
    malloc'd char * (strdup, a C library result, .json ()'s buffer) that it
    now owns: P grows by a header in place (realloc + move) instead of being
@@ -1034,19 +1102,21 @@ typedef struct c2m__list_str {
   char **data;
   int length;
   int capacity;
+  int _owns_ptrs; /* (List<T>'s flag: 0 -- a String isn't a pointer element) */
 } c2m__list_str;
 
 /* Build an empty List<String> with room for `cap` (>=1) elements. */
 C2M_STR_API c2m__list_str *c2m__list_str_new (int cap) {
   c2m__list_str *lst = (c2m__list_str *) malloc (sizeof *lst);
   if (lst == NULL) return NULL;
-  if (c2m__mem_on) __atomic_fetch_add (&c2m__obj_live, 1, __ATOMIC_RELAXED); /* `delete` frees it */
-  if (c2m__mem_trace) c2m__mt_put (lst, __builtin_return_address (0), 1);
   if (cap < 1) cap = 1;
   lst->data = (char **) malloc (sizeof (char *) * (size_t) cap);
   lst->length = 0;
   lst->capacity = cap;
+  lst->_owns_ptrs = 0;
   if (lst->data == NULL) { free (lst); return NULL; }
+  /* counted once it exists (`delete` frees it) */
+  c2m__obj_count (lst, __builtin_return_address (0));
   return lst;
 }
 

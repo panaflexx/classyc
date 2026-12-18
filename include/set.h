@@ -92,7 +92,7 @@ class Set<T> {
     cy_hash_key _hkey;  /* this table's random SipHash key (cy_hash.h) */
     int  table_cap;   /* always a power of two */
     int  used;        /* live + tombstones */
-    int  _owns_ptrs;  /* ownership flag: 1 = delete pointer elements on dtor */
+    int  _owns_ptrs;  /* delete pointer elements on dtor: 1 = .Owns(), 2 = Set<owned T*> */
 
     /* ───────────────────── Internal helpers ───────────────────── */
 
@@ -174,7 +174,7 @@ class Set<T> {
         this->count    = 0;
         this->capacity = cap > 4 ? cap : 4;
         this->dense    = (T*)malloc(sizeof(T) * this->capacity);
-        this->_owns_ptrs = __owns(0);   /* Set<owned T*> */
+        this->_owns_ptrs = __owns(0) ? 2 : 0;   /* Set<owned T*> */
         this->top   = 0;
         this->holes = 0;
         this->dead  = (unsigned char*)calloc((size_t)this->capacity, 1);
@@ -236,6 +236,14 @@ class Set<T> {
         return this;
     }
 
+    /* Set<owned T*> converts to Set<T*>* for code that only reads it;
+     * adding or removing through that view would mix borrowed and owned
+     * pointers (see List._view_write). */
+    void _view_write() {
+        throw new InvalidOperationException(
+            "an owning Set<owned T*> can't be changed through a Set<T*>* view");
+    }
+
     int Contains(T item) const {
         if (this->table_cap == 0) return 0;
         int slot = this->find_slot(item);
@@ -244,6 +252,7 @@ class Set<T> {
 
     /* Returns 1 if newly inserted, 0 if already present. */
     int Add(T item __attribute__((owned_if(0)))) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         this->ensure_table();
 
         int slot = this->find_slot(item);
@@ -284,6 +293,7 @@ class Set<T> {
 
     /* Returns 1 if removed, 0 if not found. */
     int Remove(T item) {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         if (this->table_cap == 0) return 0;
         int slot = this->find_slot(item);
         int idx = this->table[slot];
@@ -321,6 +331,7 @@ class Set<T> {
     }
 
     void Clear() {
+        if (is_pointer<T>() && !__owns(0) && this->_owns_ptrs == 2) this->_view_write();
         for (int i = 0; i < this->top; i++)
             if (!*(this->dead + i)) this->destroy_at(i);
         if (this->dense && this->top > 0) memset((void*)this->dense, 0, sizeof(T) * this->top);

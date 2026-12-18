@@ -60,9 +60,14 @@ C2M_DICT_API size_t dict_arena_used(const DictArena *a) { return a ? a->used : 0
 /* Internal allocator helper */
 C2M_DICT_API void *dict_alloc(DictArena *arena, size_t sz) {
     if (!arena) return calloc(1, sz); /* zero-init so owned_arena starts NULL */
-    if (arena->used + sz > arena->size) return NULL; /* OOM in arena */
-    void *p = arena->buf + arena->used;
-    arena->used += sz;
+    /* Every block starts 8-aligned (the {magic, rc} header, doubles, int64s
+       and pointers in a node), whatever came before it -- a strdup'd key of
+       odd length -- and however the caller's buffer is aligned. */
+    size_t pad = (size_t) (-(uintptr_t) (arena->buf + arena->used)) & 7u;
+    if (pad > arena->size - arena->used || sz > arena->size - arena->used - pad)
+        return NULL; /* OOM in arena */
+    void *p = arena->buf + arena->used + pad;
+    arena->used += pad + sz;
     return p;
 }
 

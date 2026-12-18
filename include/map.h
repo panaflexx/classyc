@@ -157,8 +157,8 @@ class Map<K, V> {
     cy_hash_key _hkey;  /* this table's random SipHash key (cy_hash.h) */
     int  table_cap;   /* always a power of two */
     int  used;        /* live + tombstones */
-    int  _owns_keys;  /* 1 = delete pointer keys on dtor */
-    int  _owns_vals;  /* 1 = delete pointer values on dtor */
+    int  _owns_keys;  /* delete pointer keys on dtor: 1 = .OwnsKeys(), 2 = Map<owned K*, V> */
+    int  _owns_vals;  /* delete pointer values on dtor: 1 = .OwnsValues(), 2 = Map<K, owned V*> */
 
     /* ───────────────────── Internal helpers ───────────────────── */
 
@@ -266,8 +266,8 @@ class Map<K, V> {
         this->vals     = (V*)malloc(sizeof(V) * this->capacity);
         if (this->keys) memset((void*)this->keys, 0, sizeof(K) * this->capacity);
         if (this->vals) memset((void*)this->vals, 0, sizeof(V) * this->capacity);
-        this->_owns_keys = __owns(0);   /* Map<owned K*, V> */
-        this->_owns_vals = __owns(1);   /* Map<K, owned V*> */
+        this->_owns_keys = __owns(0) ? 2 : 0;   /* Map<owned K*, V> */
+        this->_owns_vals = __owns(1) ? 2 : 0;   /* Map<K, owned V*> */
         this->top   = 0;
         this->holes = 0;
         this->dead  = (unsigned char*)calloc((size_t)this->capacity, 1);
@@ -340,6 +340,14 @@ class Map<K, V> {
         this->_owns_keys = 1;
         this->_owns_vals = 1;
         return this;
+    }
+
+    /* A Map with owned keys or values converts to the plain Map<K, V>* for
+     * code that only reads it; adding or removing through that view would
+     * mix borrowed and owned pointers (see List._view_write). */
+    void _view_write() {
+        throw new InvalidOperationException(
+            "an owning Map can't be changed through a non-owning Map view");
     }
 
     /* True if `key` is present.  C# Dictionary vocabulary. */
@@ -481,6 +489,8 @@ class Map<K, V> {
      * 0 if an existing key's value was overwritten.  On overwrite the old
      * value is destroyed (by-value dtor or owned pointer delete). */
     int Set(K key __attribute__((owned_if(0))), V val __attribute__((owned_if(1)))) {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         this->ensure_table();
 
         int slot = this->find_slot(key);
@@ -489,6 +499,13 @@ class Map<K, V> {
             /* Map<owned K*, V>: keys match by identity, so `key` is the very
                object the map already owns: nothing to release. */
             if (__owns(0)) move key;
+            /* m.Set(k, m.Get(k)): the value already in the slot.  Destroying
+               it first would store a dangling pointer back (an owning map
+               then deletes it twice). */
+            if (is_pointer<V>() && memcmp((void*)(this->vals + idx), (void*)&val, sizeof(V)) == 0) {
+                if (__owns(1)) move val;
+                return 0;
+            }
             this->destroy_val_at(idx);
             *(this->vals + idx) = move val;
             __adopt(*(this->vals + idx));
@@ -501,9 +518,23 @@ class Map<K, V> {
      * key was already present (existing value left unchanged).
      * Single probe (was Contains + Set = two). */
     bool TryAdd(K key __attribute__((owned_if(0))), V val __attribute__((owned_if(1)))) {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         this->ensure_table();
         int slot = this->find_slot(key);
-        if (this->table[slot] >= 0) return false;
+        if (this->table[slot] >= 0) {
+            /* Not inserted: the map still took `key` and `val`.  An owned key
+               is the very object the map already holds (identity); an owned
+               value is released, unless it is the one already stored. */
+            if (__owns(0)) move key;
+            if (__owns(1)) {
+                if (memcmp((void*)(this->vals + this->table[slot]), (void*)&val, sizeof(V)) != 0)
+                    delete val;
+                else
+                    move val;
+            }
+            return false;
+        }
         this->insert_new_at(slot, key, move val);
         return true;
     }
@@ -511,6 +542,8 @@ class Map<K, V> {
     /* Remove `key`.  Returns 1 if removed, 0 if not present.  Destroys the
      * removed key and value (by-value / .ownsKeys/.ownsValues). */
     int Remove(K key) {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         if (this->table_cap == 0) return 0;
         int slot = this->find_slot(key);
         int idx  = this->table[slot];
@@ -539,6 +572,8 @@ class Map<K, V> {
 
     /* Drop all entries, destroying keys/values first. */
     void Clear() {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         for (int i = 0; i < this->top; i++) {
             if (*(this->dead + i)) { *(this->dead + i) = 0; continue; }
             this->destroy_key_at(i);
@@ -554,11 +589,24 @@ class Map<K, V> {
     /* ───────────────────── Accessors (extended) ───────────────────── */
     /* Value for `key`, inserting `fallback` when absent.  Single probe on
      * both hit and miss paths (was find_index + Set = two on miss). */
-    V GetOrAdd(K key, V fallback) __mirc_attribute__((da_ignore)) {
+    V GetOrAdd(K key __attribute__((owned_if(0))), V fallback __attribute__((owned_if(1))))
+        __mirc_attribute__((da_ignore)) {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         this->ensure_table();
         int slot = this->find_slot(key);
         int idx = this->table[slot];
-        if (idx >= 0) return __share(*(this->vals + (idx)));
+        if (idx >= 0) {
+            /* `fallback` isn't needed: an owning map releases it (as TryAdd) */
+            if (__owns(0)) move key;
+            if (__owns(1)) {
+                if (memcmp((void*)(this->vals + idx), (void*)&fallback, sizeof(V)) != 0)
+                    delete fallback;
+                else
+                    move fallback;
+            }
+            return __share(*(this->vals + (idx)));
+        }
         this->insert_new_at(slot, key, move fallback);
         return __share(*(this->vals + (this->top - 1)));
     }
@@ -570,19 +618,34 @@ class Map<K, V> {
             if (MAP_EQ(*(this->vals + (i)), val)) return true;
         return false;
     }
-    int AddOrUpdate(K key, V val, V(*updater)(V)) __mirc_attribute__((da_ignore)) {
+    int AddOrUpdate(K key __attribute__((owned_if(0))), V val __attribute__((owned_if(1))),
+                    V(*updater)(V)) __mirc_attribute__((da_ignore)) {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         int idx = this->find_index(key);
         if (idx >= 0) {
             /* idx is a raw entry index (holes included), so read it
              * directly; __share deep-copies a move-only V. */
             V cur = __share(*(this->vals + (idx)));
             V updated = updater(cur);
+            if (__owns(0)) move key;
+            if (__owns(1)) {          /* `val` isn't needed: released (TryAdd) */
+                if (memcmp((void*)(this->vals + idx), (void*)&val, sizeof(V)) != 0) delete val;
+                else move val;
+            }
+            /* An updater that changes the value in place returns the same
+               pointer: destroying it first would store a dangling pointer. */
+            if (is_pointer<V>()
+                && memcmp((void*)(this->vals + idx), (void*)&updated, sizeof(V)) == 0) {
+                if (__owns(1)) move updated;
+                return 0;
+            }
             this->destroy_val_at(idx);
             *(this->vals + (idx)) = move updated;
             __adopt(*(this->vals + (idx)));
             return 0;
         }
-        this->Set(key, val);
+        this->Set(move key, move val);
         return 1;
     }
 

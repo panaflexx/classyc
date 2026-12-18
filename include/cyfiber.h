@@ -78,6 +78,7 @@ void      cy_sleep_ms(int ms);          /* fiber-friendly sleep (yields) */
    resumed, 1 when it yields, 2 when it has finished (sweep and free). */
 typedef void (*cy_fiber_arena_fn)(void **state, int op);
 void      cy_fiber_set_arena_hook(cy_fiber_arena_fn fn);
+void      cy_fiber_set_rc_drop(void (*fn) (void *));
 
 /* ── Channels (thin typed-by-size wrapper over cchan) ─────────────────────
    capacity 0 = unbuffered rendezvous (Go: make(chan T)), >0 = buffered.
@@ -444,8 +445,13 @@ void cy_sched_shutdown (void) {
         g_cy_all_head = f->all_next;
         void *cx = mco_get_user_data (f->co);
         if (cx != NULL) free (cx);
-        if (g_cy_arena_hook != NULL && f->arena != NULL)
+        if (g_cy_arena_hook != NULL && f->arena != NULL) {
+            /* A parked fiber's registries are swapped out (the thread's are
+               in): swap them in first, so the sweep releases the fiber's
+               leftovers and not the caller's. */
+            g_cy_arena_hook (&f->arena, 0);
             g_cy_arena_hook (&f->arena, 2);
+        }
         mco_destroy (f->co);
         free (f);
     }
@@ -540,8 +546,14 @@ void cy_sleep_ms (int ms) {
 typedef struct {
     void *fn;
     long  nargs;
+    unsigned rcmask; /* args that are a String / dict reference the fiber holds */
     long  a[CY_GO_MAX_ARGS];
 } cy_go_pack;
+
+/* Drops a String / dict reference (c2m_str_coll_drop); installed by
+   cyfiber-arena.h with the String runtime. */
+static void (*g_cy_rc_drop) (void *) = NULL;
+void cy_fiber_set_rc_drop (void (*fn) (void *)) { g_cy_rc_drop = fn; }
 
 static void cy_go_tramp (void *vp) {
     cy_go_pack *pk = (cy_go_pack *) vp;
@@ -560,6 +572,10 @@ static void cy_go_tramp (void *vp) {
     default: ((void (*) (long, long, long, long, long, long, long, long)) pk->fn)
         (pk->a[0], pk->a[1], pk->a[2], pk->a[3], pk->a[4], pk->a[5], pk->a[6], pk->a[7]); break;
     }
+    /* The spawner took a reference for each String / dict argument (the
+       caller's scope may release its own before this fiber runs). */
+    for (int i = 0; i < CY_GO_MAX_ARGS && pk->rcmask != 0; i++)
+        if ((pk->rcmask >> i) & 1u && g_cy_rc_drop != NULL) g_cy_rc_drop ((void *) pk->a[i]);
     free (pk);
 }
 
@@ -569,7 +585,11 @@ void cy_spawn8 (void *fn, long nargs,
     cy_go_pack *pk = (cy_go_pack *) malloc (sizeof (cy_go_pack));
     if (pk == NULL) return;
     pk->fn = fn;
-    pk->nargs = nargs < 0 ? 0 : (nargs > CY_GO_MAX_ARGS ? CY_GO_MAX_ARGS : nargs);
+    /* NARGS bits 8..15: which arguments carry a reference to drop (`go`
+       with String / dict arguments, gen.c N_GO). */
+    pk->rcmask = (unsigned) ((nargs >> 8) & 0xff);
+    nargs &= 0xff;
+    pk->nargs = nargs > CY_GO_MAX_ARGS ? CY_GO_MAX_ARGS : nargs;
     pk->a[0] = a0; pk->a[1] = a1; pk->a[2] = a2; pk->a[3] = a3;
     pk->a[4] = a4; pk->a[5] = a5; pk->a[6] = a6; pk->a[7] = a7;
     if (cy_spawn (cy_go_tramp, pk) == NULL) free (pk);

@@ -13540,7 +13540,11 @@ static void warn_assign_arg (c2m_ctx_t c2m_ctx, node_t arg, node_t param_list) {
           }
           break;
         }
-        note_value_param_write (c2m_ctx, op1, PCW_ADDR);
+        /* Templates keep the old rule (as for `move`, below): the container
+           headers only take a parameter's address to compare its bytes
+           (MAP_EQ, memcmp identity guards), and a private copy there would be
+           adopted a second time by the container's store. */
+        if (!in_generic_code_p (c2m_ctx)) note_value_param_write (c2m_ctx, op1, PCW_ADDR);
         e = create_expr (c2m_ctx, r);
         if (op1->code == N_DEREF) {
           node_t deref_op = NL_HEAD (op1->u.ops);
@@ -18846,6 +18850,10 @@ if (base != NULL && base->code == N_ID) {
     if (builtin_string_type_p (it)
         || (it->mode == TM_ARR && it->pos_node != NULL && it->pos_node->code == N_STR)) {
       e->def_node = (node_t) (intptr_t) 1; /* string detach */
+    } else if (it->mode == TM_DICT) {
+      /* A dict has the String's {magic, rc} header and scope registry:
+         the same runtime takes the scope's reference over. */
+      e->def_node = (node_t) (intptr_t) 1;
     } else if (it->mode == TM_PTR) {
       e->def_node = (node_t) (intptr_t) 2; /* object detach */
     } else if (it->mode == TM_BASIC || it->mode == TM_STRUCT
@@ -18856,7 +18864,7 @@ if (base != NULL && base->code == N_ID) {
          on a scalar T still compiles. */
       warning (c2m_ctx, POS (r),
                "`detach` on a non-arena-tracked value is a no-op (only "
-               "`String` and pointer-to-class values are arena-managed)");
+               "`String`, `dict` and pointer-to-class values are arena-managed)");
       e->def_node = NULL;
     } else {
       e->def_node = NULL;

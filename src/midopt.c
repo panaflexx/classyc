@@ -4117,8 +4117,11 @@ static void midopt_keep_dtors_on_class (node_t class_tag) {
   for (node_t m = NL_HEAD (decl_list->u.ops); m != NULL; m = NL_NEXT (m)) {
     const char *nm;
     if (m->code == N_MEMBER && m->attr != NULL) {
-      /* `delete` runs the destructors of by-value class fields (gen) */
+      /* `delete` runs the destructors of by-value class fields (gen),
+         including each element of a fixed-array field (`C arr[2];`) */
       struct type *mt = ((decl_t) m->attr)->decl_spec.type;
+      while (mt != NULL && mt->mode == TM_ARR && mt->u.arr_type != NULL)
+        mt = mt->u.arr_type->el_type;
       if (mt != NULL && mt->mode == TM_CLASS && mt->u.tag_type != class_tag)
         midopt_keep_dtors_on_class (mt->u.tag_type);
       continue;
