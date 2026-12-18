@@ -1503,11 +1503,9 @@ int c2mir_compile (MIR_context_t ctx, struct c2mir_options *ops, int (*getc_func
         if (c2m_options->debug_p) print_node (c2m_ctx, c2m_options->message_file, r, 0, TRUE);
       } else {
         if (c2m_options->debug_p) print_node (c2m_ctx, c2m_options->message_file, r, 0, TRUE);
-        /* Ownership pass: runs between check and gen.  Today: observation
-           only — walks the AST, counts auto-defer candidates, and (under
-           -v) prints them.  Future: synthesizes `defer delete` for owned
-           bindings and emits leak / UAF / double-free diagnostics.  See
-           src/ownership.c for the planned state machine. */
+        /* Ownership pass: CFG ownership / UAF / double-free / leak analysis,
+           `owned` scope-exit release synthesis, alias-move facts, deref
+           guard stamps, and flexible-array bounds (see src/ownership.c). */
         n_error_before = n_errors;
         if (!c2m_options->no_ownership_p) {
           ownership_run (c2m_ctx, r);
@@ -1519,34 +1517,37 @@ int c2mir_compile (MIR_context_t ctx, struct c2mir_options *ops, int (*getc_func
             fprintf (c2m_options->message_file, "ownership - reduced (-fno-ownership)\n");
         }
         t_ownership = stage_time (&prev_time);
-        if (n_errors > n_error_before) {
-          if (c2m_options->verbose_p && c2m_options->message_file != NULL)
-            fprintf (c2m_options->message_file, "ownership - FAIL\n");
-          /* Fall through to gen_mir anyway today; once the pass emits real
-             errors we'll guard gen the same way `check` is guarded above. */
+        int ownership_ok_p = n_errors == n_error_before;
+        if (!ownership_ok_p && c2m_options->verbose_p && c2m_options->message_file != NULL)
+          fprintf (c2m_options->message_file, "ownership - FAIL\n");
+        /* Midopt still runs on ownership errors: the AST is fully typed, and
+           its definite-trap safety diagnostics (div0, null, OOB) should not
+           be masked by an ownership error elsewhere in the file.  Codegen is
+           skipped when ownership rejected the program. */
+        {
+          midopt_run (c2m_ctx, r);
+          t_midopt = stage_time (&prev_time);
         }
-        /* Midopt: dead class-method pruning + static safety elision stamps.
-           Runs after ownership so SAFE/CHECK attributes are available. */
-        midopt_run (c2m_ctx, r);
-        t_midopt = stage_time (&prev_time);
-        m = MIR_new_module (ctx, get_module_name (c2m_ctx));
-        gen_mir (c2m_ctx, r);
-        if (c2m_options->dump_mir_stats_p)
-          midopt_dump_mir_stats (c2m_ctx, m);
-        if ((c2m_options->asm_p || c2m_options->object_p) && n_errors == 0) {
-          if (strcmp (source_name, COMMAND_LINE_SOURCE_NAME) == 0) {
-            MIR_output_module (ctx, c2m_options->message_file, m);
-          } else if (output_file != NULL) {
-            (c2m_options->asm_p ? MIR_output_module : MIR_write_module) (ctx, output_file, m);
-            if (ferror (output_file) || fclose (output_file)) {
-              fprintf (c2m_options->message_file, "C2MIR error in writing mir for source file %s\n",
-                       source_name);
-              n_errors++;
+        if (ownership_ok_p) {
+          m = MIR_new_module (ctx, get_module_name (c2m_ctx));
+          gen_mir (c2m_ctx, r);
+          if (c2m_options->dump_mir_stats_p)
+            midopt_dump_mir_stats (c2m_ctx, m);
+          if ((c2m_options->asm_p || c2m_options->object_p) && n_errors == 0) {
+            if (strcmp (source_name, COMMAND_LINE_SOURCE_NAME) == 0) {
+              MIR_output_module (ctx, c2m_options->message_file, m);
+            } else if (output_file != NULL) {
+              (c2m_options->asm_p ? MIR_output_module : MIR_write_module) (ctx, output_file, m);
+              if (ferror (output_file) || fclose (output_file)) {
+                fprintf (c2m_options->message_file, "C2MIR error in writing mir for source file %s\n",
+                         source_name);
+                n_errors++;
+              }
             }
           }
+          MIR_finish_module (ctx);
+          t_gen = stage_time (&prev_time);
         }
-        MIR_finish_module (ctx);
-        t_gen = stage_time (&prev_time);
       }
     }
   }

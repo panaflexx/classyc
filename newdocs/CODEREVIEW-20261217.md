@@ -215,7 +215,9 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 > - `ow_moved_into_receiver` — **✅ Confirmed.** `l->Add(move b); delete l; return alias->V;` → `error -- use-after-free`; inserting `Box *first = l->Get(0);` before `delete l` makes the error disappear.
 > - `if (p)` after conditional `delete` — **✅ Confirmed.** `if (c) delete p; if (p) use(p);` warns "use after free ... deleted on some paths".
 
-> **PARTLY FIXED:** `func_might_return_owned_inline` (now `subtree_returns_acquire_p`), `defer { ... }` double-free (`defer_mark_releases`, `bugs/069-defer-block-release.cy`), `N_DELETE` operand recursion + uninitialized-`delete` warning, `ow_moved_into_receiver` (`ow_hands_out_p`), `if (p)` after conditional `delete` (`nonnull_decl` + `ow_delete_nulls_p`), and `try`/`catch` pre-statement throw edges (`ow_may_throw_p`), typed throw matching (`ow_catch_matches`), and removal of the unconditional `entry_bb → handler` edge. **Still open:** `catch_all_p` base-class matching, inner-block `defer` exit timing, and flow-sensitive FAM bounds.
+> **PARTLY FIXED:** `func_might_return_owned_inline` (now `subtree_returns_acquire_p`), `defer { ... }` double-free (`defer_mark_releases`, `bugs/069-defer-block-release.cy`), `N_DELETE` operand recursion + uninitialized-`delete` warning, `ow_moved_into_receiver` (`ow_hands_out_p`), `if (p)` after conditional `delete` (`nonnull_decl` + `ow_delete_nulls_p`), and `try`/`catch` pre-statement throw edges (`ow_may_throw_p`), typed throw matching (`ow_catch_matches`), and removal of the unconditional `entry_bb → handler` edge.
+>
+> **FIXED (third pass — all §2.6 leftovers).** Inner-block `defer delete p;` now keeps `p` valid inside the block and releases it at block end via a synthetic `N_DEFER` block-exit marker (`defer_pending_p` suppresses false leak warnings on early returns without hiding `overwrite_p`). `ow_catch_all_selector_p` recognizes user `Exception` subclasses as catch-all when every exception class in the TU derives from them (note: with `<exception-prelude>` present, `NullException` & co. don't derive from a user base, so `catch (AppErr)` correctly stays non-catch-all there). FAM bound recovery (`ow_fam_analyze_func`) now runs a flow-sensitive dataflow over the function CFG: bounds are used only when every reaching path agrees on the same constant allocation size, closing the conditional-`malloc` unsound elision. Regressions: `cy-validate/diag/ownership-leftovers.cy`, `bugs/072-ownership-leftovers.cy`.
 
 ---
 
@@ -265,6 +267,8 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 > - `owned` lookahead — **✅ Confirmed.** `void f(owned unsigned char *p)` and `List<owned int*>` are both syntax errors.
 > - Driver continues after ownership errors — **✅ Confirmed, lower impact.** `midopt_run`/`gen_mir` still run, but `-eg` doesn't execute and `-S`/`-c` don't write output when `n_errors > 0`, so the cost is wasted work (and a crash risk in gen on bad state), not wrong binaries. Stale "observation only" comment confirmed at `classyc.c:1506`.
 > - `-fno-ownership` `fp(move x)` — **not verified.**
+>
+> **FIXED (driver items, third pass).** `src/classyc.c` now skips `gen_mir` when `ownership_run` emits errors (and its stale "observation only" comment is rewritten), while still running `midopt_run` so definite-trap safety diagnostics elsewhere in the file aren't masked. `ow_lite_note_moves` under `-fno-ownership` now reads `owned` parameter attributes from function-pointer types (`fp (move x)` leaves `x` readable). Regression: `bugs/073-fno-ownership-indirect-move.cy`.
 
 ### MIR (`ext/mir`)
 No machine-code miscompilations found in the diff. Minor items:
@@ -296,6 +300,8 @@ No machine-code miscompilations found in the diff. Minor items:
   - `DOC/TYPE_KIND.md` still says `List<Owns>` with a releasing dtor is a compile error, predating `values.c`'s by-value deep-copy/move support.
 
 > **Verification (§5, spot-checked):** `owstate_name` has no `OS_MAYBE_RELEASED` case (enum at `ownership.c:716`) → prints `?`. `ow_warn_once_p`'s `static node_t seen[4096]` and `ow_alias_moves[4096]` have no reset anywhere in the file. `known-issues.md:3-7` still has the 2026-12-13 `oop` branch / "all 47 exit 0" text. Performance items and `TYPE_KIND.md` weren't checked.
+>
+> **FIXED (`ownership.c` items, third pass).** Rewrote the top-of-file source documentation (architecture, powerset lattice proof, alias/`=`/`delete` semantics, and editor gotchas); removed planning-phase types (`ownership_state_t`, `RP_*`, `ownership_resource_pair_t`) and unreachable structured-walker code (`analyze_if`, `analyze_loop_body`, `state_snapshot`/`restore`/`merge_from`, `state_widen_owned_to_maybe`, dead control-flow arms in `analyze`); `owstate_name` covers all states; `cand_lookup` is O(1) via a per-function `decl → idx` hash table; `ow_warn_once_p` is per-function and `ow_alias_moves` is a dynamically sized per-TU VARR (no 4096 cap or stale cross-TU pointers); `ow_out_store_src` and `ow_identity_call_arg` (`ow_returns_only_p`) are memoized per TU; `cfg_dataflow` logs under `-v` if it ever hits its pass cap; `bb_new` zeroes all state pointers. (`holder_callee_effect` depth-3 walks, `known-issues.md`, and `DOC/TYPE_KIND.md` prose remain as-is.)
 
 ---
 
@@ -310,11 +316,10 @@ No machine-code miscompilations found in the diff. Minor items:
 
 ---
 
-## Remaining after the 2026-12-17 fix pass
+## Remaining after the 2026-12-17 fix passes
 
-- **§2.1–2.3 (`ownership.c`):** fixed in the second pass (powerset lattice, CFG-tracked `cur_root`, borrowed-param / `PA_TAKES` checks; `cy-validate/diag/ownership-lattice.cy`, `bugs/071-ownership-alias-and-move.cy`).
-- **§2.6 leftovers:** `catch_all_p` for user `Exception` base classes, inner-block `defer` exit timing, flow-sensitive FAM bounds.
-- **§4:** `values.c` 64-pass cap + `try`/`goto` bailout; `parser.c` `_owned` mangling collision + `owned` primitive lookahead; `classyc.c` continuing after ownership errors + `-fno-ownership` indirect `move`; all five `ext/mir` minor items.
+- **All `ownership.c` items (§2.1–2.6, §5 code items) and the §4 driver items are fixed** across the second and third passes (powerset lattice, CFG-tracked `cur_root`, borrowed-param / `PA_TAKES` checks, block-end `defer` timing, flow-sensitive FAM bounds, dead-code removal + top-of-file docs, O(1) `cand_lookup`, per-TU/per-function caches, skipping `gen_mir` on ownership errors, indirect `-fno-ownership` `move`). Suites: `run-diag.sh` 19/19, `run-bugs.sh` 71/71, `run-validate.sh` 101/101.
+- **§4 (other files):** `values.c` 64-pass cap + `try`/`goto` bailout; `parser.c` `_owned` mangling collision + `owned` primitive lookahead; all five `ext/mir` minor items.
 - **§3:** `cy_hash.h` (seed race, aliasing/endianness, `NULL` vs `""`).
-- **Small edges in the new fixes:** `Map::AddOrUpdate` deletes `val` before checking whether `updated == val`; `Map::Merge` still copies borrowed pointers into an owning map; `global_best = s` in `for-in` shares twice; `cy_spawn8` failure path drops `pk` without releasing `rcmask` refs.
-- **Docs/counts:** `README.md` bug count (`55 / 55` → 69), diagnostic count (`16 / 16` → 18), `04-collections.md` read-only views / moving range ops, `known-issues.md` refresh.
+- **Small edges in the earlier fixes:** `Map::AddOrUpdate` deletes `val` before checking whether `updated == val`; `Map::Merge` still copies borrowed pointers into an owning map; `global_best = s` in `for-in` shares twice; `cy_spawn8` failure path drops `pk` without releasing `rcmask` refs.
+- **Docs/prose:** `04-collections.md` read-only views / moving range ops, `known-issues.md` refresh, `DOC/TYPE_KIND.md` by-value gate note (`README.md` counts updated to 19/19 diag and 71/71 bugs).
