@@ -49,7 +49,7 @@ static Room *load_room(String id, TomlValue *t) {
         if (notes != null) {
             for (int i = 0; i < notes.Count(); i++) {
                 TomlValue *nv = notes.At(i);
-                Note *n = new Note();
+                owned auto n = new Note();
                 n.When = nv.GetString("when", "");
                 n.Unless = nv.GetString("unless", "");
                 n.Text = nv.GetString("text", "");
@@ -132,7 +132,7 @@ Game *load_world(String path) {
         TomlValue *quips = doc.Key("quips");
         if (quips != null)
             for (auto key, v in quips.Fields) {
-                Quip *q = new Quip();
+                owned auto q = new Quip();
                 q.Key = key;
                 auto lines = quips.GetStrings(key);
                 for (String l in lines) q.Lines.Add(l);

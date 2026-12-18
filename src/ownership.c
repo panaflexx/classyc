@@ -161,9 +161,11 @@
  *      reads inside an inner block after `defer delete p;` are valid, and
  *      `p` becomes `OS_RELEASED` when the block exits (synthetic `N_DEFER`
  *      whose operand 1 is an `N_I` packing `(start << 20) | count` into
- *      `ctx->block_exits`).  `defer_pending_p` suppresses leak warnings on
- *      early `return`/`throw` through the block, except when `overwrite_p`
- *      already recorded a lost value.
+ *      `ctx->block_exits`).  `break`/`continue` emit the markers of the
+ *      blocks they exit on their jump edge (`builder->defer_scopes`);
+ *      `defer_pending_p` suppresses leak warnings on early `return`/`throw`
+ *      through the block, except when `overwrite_p` already recorded a lost
+ *      value.
  *   4. AST lists use intrusive `op_link`s: NEVER `op_append` an existing
  *      child node into a new list — it relinks the node out of its parent!
  *      Use side arrays (`ctx->block_exits`) or `copy_node`.
@@ -1479,18 +1481,20 @@ static void check_exit_state (flowctx_t *ctx, pos_t exit_pos, const char *exit_k
                  "potential leak: `%s` allocated by %s may be owned on "
                  "some path reaching %s (some branches `delete` or escape it, "
                  "others do not)\n"
-                 "  hint: add `delete %s;` on the branch that misses it, or mark "
-                 "the binding `unowned`",
-                 c->name, acq_desc, exit_kind, c->name);
+                 "  hint: declare it `owned` (freed automatically until `move`d), "
+                 "add `defer delete %s;` after the allocation, or `delete %s;` on "
+                 "every path that does not hand it off",
+                 c->name, acq_desc, exit_kind, c->name, c->name);
       else
         warning (ctx->c2m_ctx, c->acquire_pos,
                  "potential leak: `%s` allocated by `%s()` may be owned on "
                  "some path reaching %s (some branches `%s()` or escape it, "
                  "others do not)\n"
-                 "  hint: add `%s(%s);` on the branch that misses it, or mark "
-                 "the binding `unowned`",
+                 "  hint: declare it `owned` (freed automatically until `move`d), "
+                 "add `defer %s(%s);` after the allocation, or `%s(%s);` on "
+                 "every path that does not hand it off",
                  c->name, c->acquire_fn, exit_kind, c->release_fn,
-                 c->release_fn, c->name);
+                 c->release_fn, c->name, c->release_fn, c->name);
       diag_mark_leak_warned (ctx, c);
     }
   }
@@ -3476,7 +3480,11 @@ static void defer_apply_target (flowctx_t *ctx, node_t defer_n, node_t target_de
       a[i].state = OS_RELEASED;
       a[i].released_p = 1;
       a[i].keeps_ptr_release_p = !nulls_ptr;
-      a[i].defer_pending_p = 0;
+      /* Do NOT clear defer_pending_p here: it is a sticky per-function flag,
+         and clearing it on one path (e.g. a loop `break` or normal iteration
+         end) would clobber a sibling path still unwinding through the `defer`
+         into a `catch` handler's `throw;`.  The release itself is already
+         flow-sensitive in `state` (OS_RELEASED). */
       ow_release_aliases (ctx, (int) i, POS (defer_n));
       a[i].cur_root = -1;
     }
@@ -4070,6 +4078,15 @@ typedef struct cfg_builder {
   VARR (node_t)  *try_handler_sels; /* each handler's class selector (N_ID), or NULL */
   VARR (node_t)  *caught_throws; /* see flowctx_t */
   VARR (node_t)  *block_exits;   /* see flowctx_t */
+  /* Enclosing blocks that own `defer`s, innermost last (each entry is that
+     block's `start` index into block_exits).  `break` / `continue` leave
+     every block opened since their loop/switch entry, so they record the
+     defer_scopes depth at entry and emit the block-end release markers on
+     their exit edge (otherwise the fall-through-only marker misses `break`
+     and reports a false leak after the loop). */
+  VARR (int)     *defer_scopes;
+  VARR (int)     *break_defer_depth; /* parallel to loop_breaks */
+  VARR (int)     *cont_defer_depth;  /* parallel to loop_continues */
 } cfg_builder_t;
 
 /* Allocate a fresh BB.  All internal VARRs are created here; state arrays
@@ -4288,6 +4305,20 @@ static void bb_emit (cfg_builder_t *b, node_t n) {
   bb_emit_to (b, b->curr_bb, n);
 }
 
+/* Emit the block-end release markers for every `defer` scope opened since
+   DEFER_SCOPES[DEPTH] (one contiguous range in block_exits).  Used on
+   `break` / `continue` edges, which jump past the block's fall-through end. */
+static void cfg_emit_defers_from (cfg_builder_t *b, size_t depth, node_t at) {
+  c2m_ctx_t c2m_ctx = b->c2m_ctx; /* for POS() */
+  if (VARR_LENGTH (int, b->defer_scopes) <= depth) return;
+  size_t start = (size_t) VARR_GET (int, b->defer_scopes, depth);
+  size_t count = VARR_LENGTH (node_t, b->block_exits) - start;
+  if (count == 0 || count > 0xfffffu) return;
+  bb_emit (b, new_pos_node2 (c2m_ctx, N_DEFER, POS (at),
+                             new_node (c2m_ctx, N_LIST),
+                             new_i_node (c2m_ctx, (long) ((start << 20) | count), POS (at))));
+}
+
 static int ow_const_ull (node_t n, mir_ullong *out) {
   struct expr *e;
   if (n == NULL || n->attr == NULL) return 0;
@@ -4370,13 +4401,17 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
         if (c != NULL && c->code == N_DEFER)
           VARR_PUSH (node_t, b->block_exits, c);
     size_t count = VARR_LENGTH (node_t, b->block_exits) - start;
+    if (count > 0) VARR_PUSH (int, b->defer_scopes, (int) start);
     cfg_build_node (b, items);
-    if (count > 0 && b->curr_bb >= 0) {
-      node_t marker = new_pos_node2 (b->c2m_ctx, N_DEFER, POS (n),
-                                     new_node (b->c2m_ctx, N_LIST),
-                                     new_i_node (b->c2m_ctx,
-                                                 (long) ((start << 20) | count), POS (n)));
-      bb_emit (b, marker);
+    if (count > 0) {
+      VARR_POP (int, b->defer_scopes);
+      if (b->curr_bb >= 0) {
+        node_t marker = new_pos_node2 (b->c2m_ctx, N_DEFER, POS (n),
+                                       new_node (b->c2m_ctx, N_LIST),
+                                       new_i_node (b->c2m_ctx,
+                                                   (long) ((start << 20) | count), POS (n)));
+        bb_emit (b, marker);
+      }
     }
     return;
   }
@@ -4450,11 +4485,15 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     bb_link (b, header_bb, exit_bb, EDGE_FALSE);
     VARR_PUSH (int, b->loop_continues, header_bb);
     VARR_PUSH (int, b->loop_breaks, exit_bb);
+    VARR_PUSH (int, b->cont_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
+    VARR_PUSH (int, b->break_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
     b->curr_bb = body_bb;
     cfg_build_node (b, NL_EL (n->u.ops, 2));
     if (b->curr_bb >= 0) bb_link (b, b->curr_bb, header_bb, EDGE_BACK);
     VARR_POP (int, b->loop_continues);
     VARR_POP (int, b->loop_breaks);
+    VARR_POP (int, b->cont_defer_depth);
+    VARR_POP (int, b->break_defer_depth);
     b->curr_bb = exit_bb;
     return;
   }
@@ -4466,6 +4505,8 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     if (b->curr_bb >= 0) bb_link (b, b->curr_bb, body_bb, EDGE_FALL);
     VARR_PUSH (int, b->loop_continues, cond_bb);
     VARR_PUSH (int, b->loop_breaks, exit_bb);
+    VARR_PUSH (int, b->cont_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
+    VARR_PUSH (int, b->break_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
     b->curr_bb = body_bb;
     cfg_build_node (b, NL_EL (n->u.ops, 1));
     if (b->curr_bb >= 0) bb_link (b, b->curr_bb, cond_bb, EDGE_FALL);
@@ -4474,6 +4515,8 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     bb_link (b, cond_bb, exit_bb, EDGE_FALSE);
     VARR_POP (int, b->loop_continues);
     VARR_POP (int, b->loop_breaks);
+    VARR_POP (int, b->cont_defer_depth);
+    VARR_POP (int, b->break_defer_depth);
     b->curr_bb = exit_bb;
     return;
   }
@@ -4491,6 +4534,8 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     bb_link (b, header_bb, exit_bb, EDGE_FALSE);
     VARR_PUSH (int, b->loop_continues, iter_bb);
     VARR_PUSH (int, b->loop_breaks, exit_bb);
+    VARR_PUSH (int, b->cont_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
+    VARR_PUSH (int, b->break_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
     b->curr_bb = body_bb;
     cfg_build_node (b, NL_EL (n->u.ops, 4));
     if (b->curr_bb >= 0) bb_link (b, b->curr_bb, iter_bb, EDGE_FALL);
@@ -4499,6 +4544,8 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     bb_link (b, iter_bb, header_bb, EDGE_BACK);
     VARR_POP (int, b->loop_continues);
     VARR_POP (int, b->loop_breaks);
+    VARR_POP (int, b->cont_defer_depth);
+    VARR_POP (int, b->break_defer_depth);
     b->curr_bb = exit_bb;
     return;
   }
@@ -4513,11 +4560,15 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     bb_link (b, header_bb, exit_bb, EDGE_FALSE);
     VARR_PUSH (int, b->loop_continues, header_bb);
     VARR_PUSH (int, b->loop_breaks, exit_bb);
+    VARR_PUSH (int, b->cont_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
+    VARR_PUSH (int, b->break_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
     b->curr_bb = body_bb;
     cfg_build_node (b, NL_EL (n->u.ops, 4));
     if (b->curr_bb >= 0) bb_link (b, b->curr_bb, header_bb, EDGE_BACK);
     VARR_POP (int, b->loop_continues);
     VARR_POP (int, b->loop_breaks);
+    VARR_POP (int, b->cont_defer_depth);
+    VARR_POP (int, b->break_defer_depth);
     b->curr_bb = exit_bb;
     return;
   }
@@ -4525,6 +4576,7 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     if (b->curr_bb >= 0 && VARR_LENGTH (int, b->loop_breaks) > 0) {
       int target = VARR_GET (int, b->loop_breaks,
                              VARR_LENGTH (int, b->loop_breaks) - 1);
+      cfg_emit_defers_from (b, (size_t) VARR_LAST (int, b->break_defer_depth), n);
       bb_link (b, b->curr_bb, target, EDGE_FALL);
     }
     b->curr_bb = -1;
@@ -4533,6 +4585,7 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     if (b->curr_bb >= 0 && VARR_LENGTH (int, b->loop_continues) > 0) {
       int target = VARR_GET (int, b->loop_continues,
                              VARR_LENGTH (int, b->loop_continues) - 1);
+      cfg_emit_defers_from (b, (size_t) VARR_LAST (int, b->cont_defer_depth), n);
       bb_link (b, b->curr_bb, target, EDGE_BACK);
     }
     b->curr_bb = -1;
@@ -4654,6 +4707,7 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     int exit_bb = bb_new (b);
     bb_emit_to (b, head_bb, NL_EL (n->u.ops, 1));
     VARR_PUSH (int, b->loop_breaks, exit_bb);
+    VARR_PUSH (int, b->break_defer_depth, (int) VARR_LENGTH (int, b->defer_scopes));
     VARR_PUSH (int, b->switch_heads, head_bb);
     VARR_PUSH (int, b->switch_dflts, 0);
     b->curr_bb = -1; /* code before the first label is unreachable */
@@ -4663,6 +4717,7 @@ static void cfg_build_node (cfg_builder_t *b, node_t n) {
     VARR_POP (int, b->switch_dflts);
     VARR_POP (int, b->switch_heads);
     VARR_POP (int, b->loop_breaks);
+    VARR_POP (int, b->break_defer_depth);
     b->curr_bb = exit_bb;
     return;
   }
@@ -6346,6 +6401,9 @@ static void build_function_cfg (c2m_ctx_t c2m_ctx, node_t func_def, MIR_alloc_t 
   VARR_CREATE (node_t, builder->try_handler_sels, alloc, 4);
   VARR_CREATE (node_t, builder->caught_throws, alloc, 4);
   VARR_CREATE (node_t, builder->block_exits, alloc, 4);
+  VARR_CREATE (int, builder->defer_scopes, alloc, 8);
+  VARR_CREATE (int, builder->break_defer_depth, alloc, 4);
+  VARR_CREATE (int, builder->cont_defer_depth, alloc, 4);
   /* Entry first, then exit (so exit_bb id is stable for early returns). */
   cfg->entry_bb = bb_new (builder);
   cfg->exit_bb  = bb_new (builder);
@@ -6485,6 +6543,9 @@ static void analyze_function (c2m_ctx_t c2m_ctx, node_t func_def) {
   cfg_destroy (&cfg);
   VARR_DESTROY (node_t, builder.caught_throws);
   VARR_DESTROY (node_t, builder.block_exits);
+  VARR_DESTROY (int, builder.defer_scopes);
+  VARR_DESTROY (int, builder.break_defer_depth);
+  VARR_DESTROY (int, builder.cont_defer_depth);
   VARR_DESTROY (node_t, ctx.warn_once);
   HTAB_DESTROY (ow_fidx_t, ctx.cand_tab);
   VARR_DESTROY (candidate_t, cands);
@@ -6827,6 +6888,9 @@ static void ow_fam_analyze_func (c2m_ctx_t c2m_ctx, node_t func_def) {
   free (cur);
   VARR_DESTROY (node_t, builder.caught_throws);
   VARR_DESTROY (node_t, builder.block_exits);
+  VARR_DESTROY (int, builder.defer_scopes);
+  VARR_DESTROY (int, builder.break_defer_depth);
+  VARR_DESTROY (int, builder.cont_defer_depth);
   cfg_destroy (&cfg);
   VARR_DESTROY (ow_fam_alloc_t, allocs);
 }
