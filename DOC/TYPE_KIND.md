@@ -21,6 +21,12 @@ This is not `nameof` / `typeof` (string identity). It answers:
 | **POINTER** | raw pointer type | n/a (element is `T*`) | yes when owning |
 | **OPAQUE** | cannot prove quiet vs unique | ❌ | conservative |
 
+The collection-element gate is separate from `values.c`'s by-value class
+support. Locals, fields, parameters, and returns use deep copies with
+last-use move elision. `List` / `Set` / `Map` storage still bitwise-copies
+elements during operations such as `Add`, `Sort`, `Where`, and `Copy`, so
+`UNIQUE_RESOURCE` and `OPAQUE` remain invalid as by-value collection elements.
+
 Attribute:
 
 ```c

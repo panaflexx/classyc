@@ -1,24 +1,22 @@
-# Status — 2026-12-13
+# Status — 2026-12-18
 
-`oop` branch, aarch64 Linux, classyc built unoptimized (the
-default `CMAKE_BUILD_TYPE`, on purpose for debugging), so benchmark times
-are for comparison between rows, not absolute.
+`new-memmodel` branch. Suite counts were re-verified on x86-64 Linux.
+Benchmark timings below remain from 2026-12-13 on aarch64 Linux with classyc
+built unoptimized, so they are for comparison between rows, not absolute.
 
 | suite | result |
 |---|---|
-| `cy-validate/run-validate.sh` | **98 / 98** files pass, 0 failed, 0 crashed (`val-056` and `val-073` fixed) |
-| `cy-validate/run-diag.sh` | **10 / 10** pass, including `string-char-cmp.cy`, `string-cast.cy`, `string-switch.cy`, `method-without-call.cy` |
-| `examples/run-examples.sh` | **111 / 111** matched expectation, 8 skipped by design (servers/interactive/multi-TU), **0 problems** (re-run after `IndexOf`) |
-| `cy-bench/run-bench.sh` | all 10 runs complete (`bench-vec.cy` added), every bench prints OK. Not re-run after `IndexOf` |
-| `bugs/run-bugs.sh` | **47 / 47** exit 0 (`034-fstring-macros.cy` fixed; `032` exits 0 and its child exits 1 on the uncaught exception naming the throw line; `007` and `015` are diag tests) |
-| `newdocs/check.sh` | **38 / 38** snippets match (`strings-basics`, `strings-pitfalls`, and the `port = 9000` warning in `defaults-errors`) |
+| `cy-validate/run-validate.sh` | **101 / 101** files pass, 0 failed, 0 crashed, 0 leaked |
+| `cy-validate/run-diag.sh` | **18 / 18** pass |
+| `examples/run-examples.sh` | **111 / 111** matched expectation, 8 skipped by design (servers/interactive/multi-TU), **0 problems** |
+| `cy-bench/run-bench.sh` | all 10 runs complete (`bench-vec.cy` added), every bench prints OK. Not re-run on 2026-12-18 |
+| `bugs/run-bugs.sh` | **59 / 59** exit 0, 0 crashed, 0 leaked |
+| `newdocs/check.sh` | **38 / 38** snippets match |
 
-Recent fixes verified across JIT and AOT (`b2obj` / `classyc-aot.sh`): file-scope
-and function-local `static` default constructors (after global `dict`
-initializers), per-element live tracking for uninitialized local `T arr[N]`,
-`String` vs `char *` address-comparison warning, and scoped `#define` macro
-expansion inside f-string `{...}` braces. `sketch/issues-check/run.sh` matches
-every probe's EXPECT.
+The 2026-12-18 code-review fix pass was also verified with the MIR C tests and
+a `-g` AOT build/run. It covers the remaining ownership-runtime edges, safe
+`values.c` convergence, owned generic parsing/mangling, thread-safe and
+aliasing-safe hashing, and MIR binary/debug handling.
 
 ## Benchmarks (ns per operation)
 

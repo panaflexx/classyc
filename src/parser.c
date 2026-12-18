@@ -2845,7 +2845,7 @@ static const char *mangle_generic_name (c2m_ctx_t c2m_ctx,
     node_t a = args[i];
     if (owned_targ_p (c2m_ctx, a)) {
       owned_mask |= 1 << i;
-      add_to_temp_string (c2m_ctx, "owned");
+      add_to_temp_string (c2m_ctx, "Owned_");
     }
     /* Count and strip pointer wrappers: int* -> "intP", int** -> "intPP" */
     int ptr_depth = 0;
@@ -3468,8 +3468,8 @@ static node_t specialize_node (c2m_ctx_t c2m_ctx, node_t n,
             node_t _res = NULL;
             int _depth = 0;
             /* `owned` argument (List<owned T*> inside a template body). */
-            int _owned_seg = strncmp (_cur, "owned", 5) == 0;
-            if (_owned_seg) _cur += 5;
+            int _owned_seg = strncmp (_cur, "Owned_", 6) == 0;
+            if (_owned_seg) _cur += 6;
 
             /* Nested generic placeholder as a single type arg. */
             if (strncmp (_cur, "__generic_", 10) == 0) {
@@ -3781,7 +3781,10 @@ static node_t parse_generic_type_arg (c2m_ctx_t c2m_ctx) {
   if (C_SOFT ("owned")) {
     size_t mark = record_start (c2m_ctx);
     M_SOFT ("owned");
-    if (curr_token->code == T_ID || curr_token->code == T_CHAR || curr_token->code == T_VOID) {
+    if (curr_token->code == T_ID || curr_token->code == T_STRING || curr_token->code == T_INT
+        || curr_token->code == T_DOUBLE || curr_token->code == T_FLOAT || curr_token->code == T_CHAR
+        || curr_token->code == T_LONG || curr_token->code == T_SHORT || curr_token->code == T_UNSIGNED
+        || curr_token->code == T_VOID || curr_token->code == T_DICT || curr_token->code == T_BOOL) {
       record_stop (c2m_ctx, mark, FALSE);
       owned_p = TRUE;
     } else {
@@ -8580,7 +8583,9 @@ D (param_type_list) {
       M_SOFT ("owned");
       if (curr_token->code == T_ID || curr_token->code == T_STRUCT || curr_token->code == T_CLASS
           || curr_token->code == T_VOID || curr_token->code == T_CHAR || curr_token->code == T_CONST
-          || curr_token->code == T_UNION || curr_token->code == T_INT || curr_token->code == T_LONG) {
+          || curr_token->code == T_UNION || curr_token->code == T_INT || curr_token->code == T_LONG
+          || curr_token->code == T_SHORT || curr_token->code == T_UNSIGNED || curr_token->code == T_SIGNED
+          || curr_token->code == T_FLOAT || curr_token->code == T_DOUBLE) {
         record_stop (c2m_ctx, mark, FALSE);
         owned_param_p = TRUE;
       } else {

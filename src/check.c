@@ -3436,9 +3436,9 @@ static int owned_view_p (c2m_ctx_t c2m_ctx, struct type *to, struct type *from) 
   fn = class_type_name (from);
   if (tn == NULL || fn == NULL || owned_spec_mask (c2m_ctx, fn) == 0) return FALSE;
   for (const char *p = fn; *p != '\0' && k + 1 < sizeof (buf);) {
-    if (p[0] == '_' && strncmp (p + 1, "owned", 5) == 0) {
+    if (p[0] == '_' && strncmp (p + 1, "Owned_", 6) == 0) {
       buf[k++] = '_';
-      p += 6;
+      p += 7;
     } else {
       buf[k++] = *p++;
     }

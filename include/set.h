@@ -64,8 +64,9 @@ static inline int set_eq_strkey(const void* a, const void* b, size_t n) {
     (void)n;
     const char* x = *(const char* const*)a;
     const char* y = *(const char* const*)b;
-    if (x == y)               return 1;
-    if (x == NULL || y == NULL) return 0;
+    if (x == y) return 1;
+    if (x == NULL) x = "";
+    if (y == NULL) y = "";
     return strcmp(x, y) == 0;
 }
 

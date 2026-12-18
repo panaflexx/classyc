@@ -522,8 +522,8 @@ compiled, run, and diffed against recorded output by `sh newdocs/check.sh`.
 
 ```bash
 sh cy-validate/run-validate.sh     # 101 / 101 validation programs
-sh cy-validate/run-diag.sh         # 19 / 19 diagnostic suites
-sh bugs/run-bugs.sh                # 71 / 71 self-checking bug regressions
+sh cy-validate/run-diag.sh         # 18 / 18 diagnostic suites
+sh bugs/run-bugs.sh                # 59 / 59 self-checking bug regressions
 sh newdocs/check.sh                # 38 / 38 documented snippets
 ./examples/run-examples.sh         # 111 / 111 example checks
 sh sketch/cyborg/test-cyborg.sh    # cyborg end to end (builds, deps, libs, platforms)
@@ -556,9 +556,8 @@ Full list in [`newdocs/known-issues.md`](newdocs/known-issues.md):
   `new T(...)` (`f(port = 1)` is a C assignment and warns).
 - **Initialization & destruction edges**: local `T arr[N];` does not run `T()`
   on each element (destructors run only on slots written to); `thread_local`
-  class objects are not constructed; global/static destructors do not run at
-  process exit; file-scope constructors currently run only in the translation
-  unit defining `main`.
+  class objects are not constructed; file-scope constructors currently run
+  only in the translation unit defining `main`.
 - **Unwind & safety gaps**: a `goto` in a function disables throw-time cleanup
   for that function (with a warning); a read through a pointer alias after
   `delete` is not caught statically yet (addressed in the planned

@@ -10501,7 +10501,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
          collection's element: the variable takes its own reference, as the
          loop would have for every element (N_FORIN). */
       if (builtin_string_type_p (asg_t) && r->code == N_ASSIGN
-          && NL_HEAD (r->u.ops)->code == N_ID && forin_view_ref_p (c2m_ctx, NL_EL (r->u.ops, 1)))
+          && NL_HEAD (r->u.ops)->code == N_ID && !global_string_store_p (c2m_ctx, r)
+          && forin_view_ref_p (c2m_ctx, NL_EL (r->u.ops, 1)))
         val = gen_rc_share (c2m_ctx, val);
       if (((struct expr *) r->attr)->type->mode == TM_DICT && r->code == N_ASSIGN) {
         val = gen_rc_store (c2m_ctx, r, var, val, dict_fresh_expr_p (NL_EL (r->u.ops, 1)));
@@ -14901,8 +14902,8 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       av = force_reg (c2m_ctx, av, MIR_T_I64);
       /* A String / dict argument: the fiber runs later, after the caller's
          scope (or loop iteration) may have released its reference -- the
-         fiber holds one of its own, dropped when the function returns
-         (cy_go_tramp; the mask rides in NARGS bits 8..15). */
+         fiber holds one of its own, dropped when the function returns or the
+         scheduler destroys it (cy_fiber_entry; the mask rides in NARGS bits 8..15). */
       if (ae != NULL && rc_handle_type_p (ae->type) && nargs < 8) {
         MIR_op_t ref = av.mir_op;
         string_ensure_imports (c2m_ctx);

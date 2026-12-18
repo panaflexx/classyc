@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include <stdatomic.h>
 
 int getentropy (void *buf, size_t len);
 
@@ -39,9 +40,19 @@ typedef struct { uint64_t k0, k1; } cy_hash_key;
     v2 += v1; v1 = CY_ROTL (v1, 17); v1 ^= v2; v2 = CY_ROTL (v2, 32); \
   } while (0)
 
-/* SipHash-c-d of DATA[0..LEN) under (K0, K1).  Little-endian word loads, as
-   the reference; on a big-endian host the values differ but stay consistent,
-   which is all a hash table needs. */
+/* A little-endian 64-bit word at P.  Byte loads avoid alignment and strict
+   aliasing requirements and give the same SipHash input on every host. */
+static inline uint64_t cy_hash_load64 (const unsigned char *p) {
+  return (uint64_t) p[0] | (uint64_t) p[1] << 8 | (uint64_t) p[2] << 16 | (uint64_t) p[3] << 24
+         | (uint64_t) p[4] << 32 | (uint64_t) p[5] << 40 | (uint64_t) p[6] << 48 | (uint64_t) p[7] << 56;
+}
+
+static inline uint32_t cy_hash_load32 (const unsigned char *p) {
+  return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+}
+
+/* SipHash-c-d of DATA[0..LEN) under (K0, K1), using the reference's
+   little-endian word loads on every host. */
 static inline uint64_t cy_siphash (uint64_t k0, uint64_t k1, const void *data, size_t len,
                                    int c_rounds, int d_rounds) {
   const unsigned char *p = (const unsigned char *) data;
@@ -51,7 +62,7 @@ static inline uint64_t cy_siphash (uint64_t k0, uint64_t k1, const void *data, s
   size_t i, full = len & ~(size_t) 7;
   int r;
   for (i = 0; i < full; i += 8) {
-    memcpy (&m, p + i, 8);
+    m = cy_hash_load64 (p + i);
     v3 ^= m;
     for (r = 0; r < c_rounds; r++) CY_SIPROUND (v0, v1, v2, v3);
     v0 ^= m;
@@ -81,14 +92,6 @@ static inline uint64_t cy_siphash (uint64_t k0, uint64_t k1, const void *data, s
   CY_SIPROUND (v0, v1, v2, v3);                                                \
   return v0 ^ v1 ^ v2 ^ v3
 
-/* A little-endian 64-bit word at P.  memcpy would be a real call under the
-   JIT, so aligned words are loaded directly and others assembled. */
-static inline uint64_t cy_hash_load64 (const unsigned char *p) {
-  if (((uintptr_t) p & 7) == 0) return *(const uint64_t *) p;
-  return (uint64_t) p[0] | (uint64_t) p[1] << 8 | (uint64_t) p[2] << 16 | (uint64_t) p[3] << 24
-         | (uint64_t) p[4] << 32 | (uint64_t) p[5] << 40 | (uint64_t) p[6] << 48 | (uint64_t) p[7] << 56;
-}
-
 /* SipHash-1-3 of one 8-byte word M (the hash of those 8 bytes). */
 static inline uint64_t cy_hash_u64 (const cy_hash_key *k, uint64_t m) {
   CY_SIP_INIT (k);
@@ -109,7 +112,7 @@ static inline uint64_t cy_hash_bytes (const cy_hash_key *k, const void *data, si
   uint64_t m, b = (uint64_t) len << 56;
   size_t i;
   if (len == 8) return cy_hash_u64 (k, cy_hash_load64 (p));
-  if (len == 4 && ((uintptr_t) p & 3) == 0) return cy_hash_short (k, b | *(const uint32_t *) p);
+  if (len == 4) return cy_hash_short (k, b | cy_hash_load32 (p));
   {
     CY_SIP_INIT (k);
     for (i = 0; i + 8 <= len; i += 8) {
@@ -131,14 +134,14 @@ static inline uint64_t cy_hash_bytes (const cy_hash_key *k, const void *data, si
   }
 }
 static inline uint64_t cy_hash_str (const cy_hash_key *k, const char *s) {
-  return s != NULL ? cy_hash_bytes (k, s, strlen (s)) : 0;
+  return cy_hash_bytes (k, s != NULL ? s : "", s != NULL ? strlen (s) : 0);
 }
 
 /* A fresh random key for a new table.  splitmix64 over a counter seeded
-   once per file; two threads racing here can at worst draw the same key,
-   which is still secret. */
+   once per file; initialization and counter advances are serialized. */
 static uint64_t cy_hash_state;
 static int cy_hash_seeded;
+static atomic_int cy_hash_lock;
 
 static inline uint64_t cy_hash_next (void) {
   uint64_t z = (cy_hash_state += 0x9E3779B97F4A7C15ULL);
@@ -149,6 +152,7 @@ static inline uint64_t cy_hash_next (void) {
 
 static inline cy_hash_key cy_hash_new_key (void) {
   cy_hash_key k;
+  while (atomic_exchange (&cy_hash_lock, 1)) {}
   if (!cy_hash_seeded) {
     uint64_t s = 0;
     if (getentropy (&s, sizeof s) != 0 || s == 0)
@@ -158,6 +162,7 @@ static inline cy_hash_key cy_hash_new_key (void) {
   }
   k.k0 = cy_hash_next ();
   k.k1 = cy_hash_next ();
+  atomic_store (&cy_hash_lock, 0);
   return k;
 }
 

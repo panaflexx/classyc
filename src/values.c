@@ -23,7 +23,8 @@
  *
  * Loops: the whole function is walked repeatedly, keeping a set per loop
  * head, until no set changes; then a final walk reports errors and marks
- * moves.  Functions with goto, user labels or try/catch are left alone
+ * moves.  If 64 passes don't converge, the final walk is skipped too.
+ * Functions with goto, user labels or try/catch are left alone
  * (moved_p is still set, so they get drop flags), and so are templates
  * (List<T> etc. move and __adopt by hand).
  */
@@ -701,10 +702,15 @@ static void v_warn_copies (vctx_t *v, node_t n, int analyzed) {
                "copies %s (a %s: %s): its address is taken or it is used in a defer / lambda, "
                "so the compiler doesn't move it; write `move %s` if it isn't needed afterwards",
                v->names[i], tn, cost, v->names[i]);
-    else if (i >= 0 && analyzed)
+    else if (i >= 0 && analyzed > 0)
       warning (c2m_ctx, POS (n),
                "copies %s (a %s: %s): it is used again afterwards; write `move %s` if it doesn't need "
                "its value then",
+               v->names[i], tn, cost, v->names[i]);
+    else if (i >= 0 && analyzed < 0)
+      warning (c2m_ctx, POS (n),
+               "copies %s (a %s: %s): last-use analysis did not converge, so the compiler doesn't "
+               "move it; write `move %s` if it isn't needed afterwards",
                v->names[i], tn, cost, v->names[i]);
     else if (i >= 0)
       warning (c2m_ctx, POS (n),
@@ -775,6 +781,7 @@ static void v_func (c2m_ctx_t c2m_ctx, node_t f) {
   struct type *ft = fd->decl_spec.type;
   node_t body = FUNC_DEF_BLOCK (f);
   int generic_p = v_generic_func_p (f);
+  int analyzed = FALSE;
 
   if (body == NULL || ft == NULL || ft->mode != TM_FUNC) return;
   v = calloc (1, sizeof (vctx_t));
@@ -785,6 +792,7 @@ static void v_func (c2m_ctx_t c2m_ctx, node_t f) {
         v_add_decl (v, p, p->attr);
   v_scan (v, NL_EL (body->u.ops, 1), body, FALSE);
   if (v->n > 0 && !v->bail && !generic_p) {
+    int converged = FALSE;
     for (int pass = 0; pass < 64; pass++) {
       vfs_t s;
       vset_t live;
@@ -797,12 +805,16 @@ static void v_func (c2m_ctx_t c2m_ctx, node_t f) {
       vs_clear (&live);
       v->jump = NULL;
       v_bwd_stmt (v, body, &live);
-      if (!v->changed) break;
+      if (!v->changed) {
+        converged = TRUE;
+        break;
+      }
     }
-    if (!v->bail) {
+    if (converged) {
       vfs_t s;
       vset_t live;
       v->final_p = TRUE;
+      analyzed = TRUE;
       memset (&s, 0, sizeof (s));
       s.reach = TRUE;
       v->jump = NULL;
@@ -810,10 +822,12 @@ static void v_func (c2m_ctx_t c2m_ctx, node_t f) {
       vs_clear (&live);
       v->jump = NULL;
       v_bwd_stmt (v, body, &live);
+    } else {
+      analyzed = -1;
     }
   }
   if (c2m_options->warn_copy_p && !generic_p) {
-    v_warn_copies (v, NL_EL (body->u.ops, 1), v->n > 0 && !v->bail);
+    v_warn_copies (v, NL_EL (body->u.ops, 1), analyzed);
     v_warn_param_copies (v);
   }
   for (int i = 0; i < v->n; i++) v->decls[i]->value_idx = 0;

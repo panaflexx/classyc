@@ -43,8 +43,18 @@ Shape *s = scene.TakeAt(0);                  // taken out: yours to delete
 ```
 
 `List<owned T*>*` converts to `List<T*>*`, so a function that only reads
-the elements takes the plain type. Filter, Slice, Copy and the other views
-of an owning list are plain (non-owning) lists over the same objects.
+the elements takes the plain type. The conversion is a read-only view:
+trying to add, remove, clear, or otherwise mutate the owning collection
+through it throws `InvalidOperationException`. Filter, Slice, Copy and the
+other views of an owning list are plain (non-owning) lists over the same
+objects.
+
+`Concat`, `AddRange`, and `InsertRange` on an owning list move elements out
+of an owning source and leave that source empty. A non-owning source and an
+owning list appended to itself are rejected with `InvalidOperationException`.
+`Map.Merge` follows the same rule when the destination owns pointer keys or
+values: source and destination ownership must match, the entries move, and
+the source is left empty. Non-owning maps copy entries as before.
 
 The analyzer warns when a `new` object goes into a collection that doesn't
 own it ("this `new` object is lent to a method that doesn't take

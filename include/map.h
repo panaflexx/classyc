@@ -109,8 +109,9 @@ static inline int map_eq_strkey(const void* a, const void* b, size_t n) {
     (void)n;
     const char* x = *(const char* const*)a;
     const char* y = *(const char* const*)b;
-    if (x == y)                 return 1;
-    if (x == NULL || y == NULL) return 0;
+    if (x == y) return 1;
+    if (x == NULL) x = "";
+    if (y == NULL) y = "";
     return strcmp(x, y) == 0;
 }
 
@@ -629,8 +630,9 @@ class Map<K, V> {
             V cur = __share(*(this->vals + (idx)));
             V updated = updater(cur);
             if (__owns(0)) move key;
-            if (__owns(1)) {          /* `val` isn't needed: released (TryAdd) */
-                if (memcmp((void*)(this->vals + idx), (void*)&val, sizeof(V)) != 0) delete val;
+            if (__owns(1)) {          /* `val` isn't needed unless the updater returned it */
+                if (memcmp((void*)(this->vals + idx), (void*)&val, sizeof(V)) != 0
+                    && memcmp((void*)&updated, (void*)&val, sizeof(V)) != 0) delete val;
                 else move val;
             }
             /* An updater that changes the value in place returns the same
@@ -651,12 +653,49 @@ class Map<K, V> {
 
     /* ───────────────────── Bulk / functional ───────────────────── */
 
+    /* Owning maps move entries from a source with the same runtime ownership,
+     * leaving it empty.  Borrowed pointers and mismatched ownership are refused
+     * instead of creating two owners. */
+    int _merge_moves(Map<K, V>* other, int *move_keys, int *move_vals) {
+        *move_keys = is_pointer<K>() && (__owns(0) || this->_owns_keys);
+        *move_vals = is_pointer<V>() && (__owns(1) || this->_owns_vals);
+        if (!*move_keys && !*move_vals) return 0;
+        if ((void*)other == (void*)this)
+            throw new InvalidOperationException("an owning Map can't be merged with itself");
+        int source_keys = is_pointer<K>() && other->_owns_keys;
+        int source_vals = is_pointer<V>() && other->_owns_vals;
+        if (other->Count() > 0 && (source_keys != *move_keys || source_vals != *move_vals))
+            throw new InvalidOperationException(
+                "an owning Map can't take borrowed or differently-owned entries from another Map");
+        return 1;
+    }
+    void _merge_moved(Map<K, V>* other, int move_keys, int move_vals) {
+        for (int i = 0; i < other->top; i++) {
+            if (*(other->dead + i)) { *(other->dead + i) = 0; continue; }
+            if (!move_keys) other->destroy_key_at(i);
+            if (!move_vals) other->destroy_val_at(i);
+            memset((void*)(other->keys + i), 0, sizeof(K));
+            memset((void*)(other->vals + i), 0, sizeof(V));
+            *(other->dead + i) = 0;
+        }
+        other->count = 0;
+        other->top = 0;
+        other->holes = 0;
+        other->used = 0;
+        for (int i = 0; i < other->table_cap; i++) other->table[i] = -1;
+    }
+
     /* Copy all entries of `other` into this map (overwriting on key clash).
      * Returns this for chaining.  NULL `other` is a no-op. */
     Map<K, V>* Merge(Map<K, V>* other) {
+        if ((is_pointer<K>() && !__owns(0) && this->_owns_keys == 2)
+            || (is_pointer<V>() && !__owns(1) && this->_owns_vals == 2)) this->_view_write();
         if (!other) return this;
+        int move_keys, move_vals;
+        int xfer = this->_merge_moves(other, &move_keys, &move_vals);
         for (int i = 0; i < other->Count(); i++)
             this->Set(other->KeyAt(i), other->ValAt(i));
+        if (xfer) this->_merge_moved(other, move_keys, move_vals);
         return this;
     }
 

@@ -250,7 +250,7 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 
 > **Verification of §3 lower severity (all 🔍 code-only, all match the code):** `c2m__list_str` is `{char**, int, int}` (16 bytes) vs `List<T>`'s extra `_owns_ptrs` (24 bytes), and the OOM path at `cstring.h:1049` frees `lst` after bumping `c2m__obj_live`/`mt_put`. `cy_obj_note_free` decrements `c2m__obj_live` for untracked pointers ("track it even if it wasn't seen at alloc"). `mir-bridge.c:19-20` includes `dict.h` before `cstring.h`, so `DICT__COUNTING` is `0` there. `c2m__str_ref`/`unref` read `h->rc` non-atomically before the atomic RMW. `N_GO` (`gen.c:14595`) passes args as raw I64 with no share, and `check.c:11678` explicitly allows `TM_DICT`/String. `cy__fiber_arena_hook(op=2)` runs `c2m_obj_cleanup`/`c2m_str_cleanup` *before* `cy__fiber_arena_xchg`. `cy_hash.h` items not checked.
 
-> **FIXED (all except `cy_hash.h`).** 24-byte `c2m__list_str_new` (+ OOM count fix); `c2m__obj_count`/`uncount` prevents `c2m__obj_live` underflow; `mir-bridge.c` includes `cstring.h` before `dict.h`; atomic `rc` loads; `go` String/`dict` args hold a reference via `rcmask` (`bugs/066-go-string-dict-args.cy`); `cy_sched_shutdown` swaps the fiber arena in before sweeping. **Still open:** the `cy_hash.h` items.
+> **FIXED.** 24-byte `c2m__list_str_new` (+ OOM count fix); `c2m__obj_count`/`uncount` prevents `c2m__obj_live` underflow; `mir-bridge.c` includes `cstring.h` before `dict.h`; atomic `rc` loads; `go` String/`dict` args hold a reference via `rcmask`; `cy_sched_shutdown` swaps the fiber arena in before sweeping. On 2026-12-18, `cy_hash.h` also gained serialized key generation, aliasing-safe little-endian loads, and equal hashing of `NULL` / `""`; `Map` and `Set` key equality now follows the same rule (`bugs/077-hash-null-empty-and-threads.cy`).
 
 ---
 
@@ -269,6 +269,8 @@ These are the highest-confidence runtime bugs because they don't depend on analy
 > - `-fno-ownership` `fp(move x)` — **not verified.**
 >
 > **FIXED (driver items, third pass).** `src/classyc.c` now skips `gen_mir` when `ownership_run` emits errors (and its stale "observation only" comment is rewritten), while still running `midopt_run` so definite-trap safety diagnostics elsewhere in the file aren't masked. `ow_lite_note_moves` under `-fno-ownership` now reads `owned` parameter attributes from function-pointer types (`fp (move x)` leaves `x` readable). Regression: `bugs/073-fno-ownership-indirect-move.cy`.
+>
+> **FIXED (2026-12-18).** `values.c` runs its final move-elision pass only after convergence; hitting the 64-pass cap now conservatively keeps copies and gives a specific `-Wcopy` explanation. Generic ownership uses the distinct `Owned_` mangled prefix (including demangling and view conversion), and `owned` lookahead accepts the primitive types supported by the grammar (`bugs/076-owned-parser-and-mangling.cy`). The `try`/`goto` analysis bailout remains the conservative behavior specified for the future strict-memory work.
 
 ### MIR (`ext/mir`)
 No machine-code miscompilations found in the diff. Minor items:
@@ -279,6 +281,8 @@ No machine-code miscompilations found in the diff. Minor items:
 - The new x86-64 `rotl64`/`rotl32` patterns (`mir-gen-x86_64.c:1711-1714`) look correct by inspection but still need a hardware/CI run on x86-64 (including `r8`–`r15`).
 
 > **Verification (MIR):** spot-checked two items, both **🔍 confirmed**: `combine_rotate` has `c1 + c2 != width` (`mir-gen.c:8275`), and `read_insn_code_compat` (`mir.c:5603`) adds 2 and casts to the enum with no bounds or `version < 1` check. The other MIR items weren't verified. Note the host here is x86-64 and the full test suite runs on it, so the rotate patterns are getting exercised on hardware.
+>
+> **FIXED (2026-12-18).** Rotate validation uses `c2 != width - c1`; binary reads reject versions outside 1–3 and out-of-range instruction codes before conversion; source-register lookups are cached per function; dead-store debug handling respects later live stores and variable extents. The x86-64 C test suite and a `-g` AOT round trip pass.
 
 ---
 
@@ -301,7 +305,7 @@ No machine-code miscompilations found in the diff. Minor items:
 
 > **Verification (§5, spot-checked):** `owstate_name` has no `OS_MAYBE_RELEASED` case (enum at `ownership.c:716`) → prints `?`. `ow_warn_once_p`'s `static node_t seen[4096]` and `ow_alias_moves[4096]` have no reset anywhere in the file. `known-issues.md:3-7` still has the 2026-12-13 `oop` branch / "all 47 exit 0" text. Performance items and `TYPE_KIND.md` weren't checked.
 >
-> **FIXED (`ownership.c` items, third pass).** Rewrote the top-of-file source documentation (architecture, powerset lattice proof, alias/`=`/`delete` semantics, and editor gotchas); removed planning-phase types (`ownership_state_t`, `RP_*`, `ownership_resource_pair_t`) and unreachable structured-walker code (`analyze_if`, `analyze_loop_body`, `state_snapshot`/`restore`/`merge_from`, `state_widen_owned_to_maybe`, dead control-flow arms in `analyze`); `owstate_name` covers all states; `cand_lookup` is O(1) via a per-function `decl → idx` hash table; `ow_warn_once_p` is per-function and `ow_alias_moves` is a dynamically sized per-TU VARR (no 4096 cap or stale cross-TU pointers); `ow_out_store_src` and `ow_identity_call_arg` (`ow_returns_only_p`) are memoized per TU; `cfg_dataflow` logs under `-v` if it ever hits its pass cap; `bb_new` zeroes all state pointers. (`holder_callee_effect` depth-3 walks, `known-issues.md`, and `DOC/TYPE_KIND.md` prose remain as-is.)
+> **FIXED (`ownership.c` items, third pass).** Rewrote the top-of-file source documentation (architecture, powerset lattice proof, alias/`=`/`delete` semantics, and editor gotchas); removed planning-phase types (`ownership_state_t`, `RP_*`, `ownership_resource_pair_t`) and unreachable structured-walker code (`analyze_if`, `analyze_loop_body`, `state_snapshot`/`restore`/`merge_from`, `state_widen_owned_to_maybe`, dead control-flow arms in `analyze`); `owstate_name` covers all states; `cand_lookup` is O(1) via a per-function `decl → idx` hash table; `ow_warn_once_p` is per-function and `ow_alias_moves` is a dynamically sized per-TU VARR (no 4096 cap or stale cross-TU pointers); `ow_out_store_src` and `ow_identity_call_arg` (`ow_returns_only_p`) are memoized per TU; `cfg_dataflow` logs under `-v` if it ever hits its pass cap; `bb_new` zeroes all state pointers. `holder_callee_effect` retains its bounded depth-3 walks. The collection, known-issues, and `TYPE_KIND.md` prose was refreshed on 2026-12-18.
 
 ---
 
@@ -316,10 +320,8 @@ No machine-code miscompilations found in the diff. Minor items:
 
 ---
 
-## Remaining after the 2026-12-17 fix passes
+## Remaining after the 2026-12-18 fix pass
 
-- **All `ownership.c` items (§2.1–2.6, §5 code items) and the §4 driver items are fixed** across the second and third passes (powerset lattice, CFG-tracked `cur_root`, borrowed-param / `PA_TAKES` checks, block-end `defer` timing, flow-sensitive FAM bounds, dead-code removal + top-of-file docs, O(1) `cand_lookup`, per-TU/per-function caches, skipping `gen_mir` on ownership errors, indirect `-fno-ownership` `move`). Suites: `run-diag.sh` 19/19, `run-bugs.sh` 71/71, `run-validate.sh` 101/101.
-- **§4 (other files):** `values.c` 64-pass cap + `try`/`goto` bailout; `parser.c` `_owned` mangling collision + `owned` primitive lookahead; all five `ext/mir` minor items.
-- **§3:** `cy_hash.h` (seed race, aliasing/endianness, `NULL` vs `""`).
-- **Small edges in the earlier fixes:** `Map::AddOrUpdate` deletes `val` before checking whether `updated == val`; `Map::Merge` still copies borrowed pointers into an owning map; `global_best = s` in `for-in` shares twice; `cy_spawn8` failure path drops `pk` without releasing `rcmask` refs.
-- **Docs/prose:** `04-collections.md` read-only views / moving range ops, `known-issues.md` refresh, `DOC/TYPE_KIND.md` by-value gate note (`README.md` counts updated to 19/19 diag and 71/71 bugs).
+All concrete correctness findings in this review are fixed. The final pass covered the `values.c` convergence cap, owned generic parsing/mangling, `cy_hash.h`, all five MIR minor items, `Map::AddOrUpdate` self-replacement, ownership-transferring `Map::Merge`, the extra global `for-in` String share, and `go` argument-reference cleanup on spawn failure, normal completion, and scheduler shutdown (including parked fibers). Regressions: `bugs/074-map-owned-update-merge.cy`, `bugs/075-forin-global-single-share.cy`, `bugs/076-owned-parser-and-mangling.cy`, and `bugs/077-hash-null-empty-and-threads.cy`. Fiber exit paths were also exercised with allocator-failure injection under ASan/UBSan.
+
+The conservative `values.c` bailout for functions with `try`/`goto` remains as specified in `strict-memory-design.md`; closing it is part of that future feature work. `holder_callee_effect` also retains its bounded depth-3 summary walks.

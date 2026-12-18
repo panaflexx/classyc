@@ -1,10 +1,9 @@
 # Known issues
 
-Rechecked on 2026-12-13 (`oop` branch, commit `2238be4`) with the programs
-in [`sketch/issues-check/`](../sketch/issues-check/). The fixes described
-below are in the working tree after that recheck. Bugs with a
-self-checking program are in [`bugs/`](../bugs/); each exits 0 once fixed
-(`sh bugs/run-bugs.sh`: all 47 exit 0).
+Rechecked on 2026-12-18 (`new-memmodel` branch, commit `d8c92ed` plus the
+current fixes). The fixes described below are in the working tree after that
+recheck. Bugs with a self-checking program are in [`bugs/`](../bugs/); each
+exits 0 once fixed (`sh bugs/run-bugs.sh`: all 59 exit 0).
 
 ## Compiler and runtime bugs
 

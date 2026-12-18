@@ -279,14 +279,15 @@ static void cy_fiber_run (cy_fiber *f) {
 typedef struct {
     cy_fiber_fn fn;
     void       *arg;
+    void      (*drop) (void *arg);
 } cy_entry_ctx;
 
 static void cy_fiber_entry (mco_coro *co) {
     cy_entry_ctx *cx = (cy_entry_ctx *) mco_get_user_data (co);
-    cy_fiber_fn fn = cx->fn;
-    void *arg = cx->arg;
+    cx->fn (cx->arg);
+    if (cx->drop != NULL) cx->drop (cx->arg);
     free (cx);
-    fn (arg);
+    co->user_data = NULL;
 }
 
 /* ── Worker loop (pthread mode): per-worker ready queue + condvar sleep ─── */
@@ -443,8 +444,12 @@ void cy_sched_shutdown (void) {
     while (g_cy_all_head != NULL) {
         cy_fiber *f = g_cy_all_head;
         g_cy_all_head = f->all_next;
-        void *cx = mco_get_user_data (f->co);
-        if (cx != NULL) free (cx);
+        cy_entry_ctx *cx = (cy_entry_ctx *) mco_get_user_data (f->co);
+        if (cx != NULL) {
+            if (cx->drop != NULL) cx->drop (cx->arg);
+            free (cx);
+            f->co->user_data = NULL;
+        }
         if (g_cy_arena_hook != NULL && f->arena != NULL) {
             /* A parked fiber's registries are swapped out (the thread's are
                in): swap them in first, so the sweep releases the fiber's
@@ -471,7 +476,7 @@ void add_scheduler (int threads) {
 void add_schedular (int threads) { add_scheduler (threads); }
 
 /* ── Fibers ─────────────────────────────────────────────────────────────── */
-cy_fiber *cy_spawn (cy_fiber_fn fn, void *arg) {
+static cy_fiber *cy_spawn_entry (cy_fiber_fn fn, void *arg, void (*drop) (void *)) {
     cy_entry_ctx *cx;
     cy_fiber *f;
     mco_desc desc;
@@ -482,6 +487,7 @@ cy_fiber *cy_spawn (cy_fiber_fn fn, void *arg) {
     if (cx == NULL || f == NULL) { free (cx); free (f); return NULL; }
     cx->fn = fn;
     cx->arg = arg;
+    cx->drop = drop;
     desc = mco_desc_init (cy_fiber_entry, CY_FIBER_STACK);
     desc.user_data = cx;
     if (mco_create (&f->co, &desc) != MCO_SUCCESS) {
@@ -505,6 +511,8 @@ cy_fiber *cy_spawn (cy_fiber_fn fn, void *arg) {
     cy_worker_enqueue (f);
     return f;
 }
+
+cy_fiber *cy_spawn (cy_fiber_fn fn, void *arg) { return cy_spawn_entry (fn, arg, NULL); }
 
 void cy_yield (void) {
     mco_coro *co = mco_running ();
@@ -555,6 +563,17 @@ typedef struct {
 static void (*g_cy_rc_drop) (void *) = NULL;
 void cy_fiber_set_rc_drop (void (*fn) (void *)) { g_cy_rc_drop = fn; }
 
+static void cy_go_release_refs (unsigned rcmask, const long *args) {
+    for (int i = 0; i < CY_GO_MAX_ARGS && rcmask != 0; i++)
+        if ((rcmask >> i) & 1u && g_cy_rc_drop != NULL) g_cy_rc_drop ((void *) args[i]);
+}
+
+static void cy_go_pack_destroy (void *vp) {
+    cy_go_pack *pk = (cy_go_pack *) vp;
+    cy_go_release_refs (pk->rcmask, pk->a);
+    free (pk);
+}
+
 static void cy_go_tramp (void *vp) {
     cy_go_pack *pk = (cy_go_pack *) vp;
     switch (pk->nargs) {
@@ -572,27 +591,27 @@ static void cy_go_tramp (void *vp) {
     default: ((void (*) (long, long, long, long, long, long, long, long)) pk->fn)
         (pk->a[0], pk->a[1], pk->a[2], pk->a[3], pk->a[4], pk->a[5], pk->a[6], pk->a[7]); break;
     }
-    /* The spawner took a reference for each String / dict argument (the
-       caller's scope may release its own before this fiber runs). */
-    for (int i = 0; i < CY_GO_MAX_ARGS && pk->rcmask != 0; i++)
-        if ((pk->rcmask >> i) & 1u && g_cy_rc_drop != NULL) g_cy_rc_drop ((void *) pk->a[i]);
-    free (pk);
 }
 
 void cy_spawn8 (void *fn, long nargs,
                 long a0, long a1, long a2, long a3,
                 long a4, long a5, long a6, long a7) {
     cy_go_pack *pk = (cy_go_pack *) malloc (sizeof (cy_go_pack));
-    if (pk == NULL) return;
+    unsigned rcmask = (unsigned) ((nargs >> 8) & 0xff);
+    long args[CY_GO_MAX_ARGS] = {a0, a1, a2, a3, a4, a5, a6, a7};
+    if (pk == NULL) {
+        cy_go_release_refs (rcmask, args);
+        return;
+    }
     pk->fn = fn;
     /* NARGS bits 8..15: which arguments carry a reference to drop (`go`
        with String / dict arguments, gen.c N_GO). */
-    pk->rcmask = (unsigned) ((nargs >> 8) & 0xff);
+    pk->rcmask = rcmask;
     nargs &= 0xff;
     pk->nargs = nargs > CY_GO_MAX_ARGS ? CY_GO_MAX_ARGS : nargs;
     pk->a[0] = a0; pk->a[1] = a1; pk->a[2] = a2; pk->a[3] = a3;
     pk->a[4] = a4; pk->a[5] = a5; pk->a[6] = a6; pk->a[7] = a7;
-    if (cy_spawn (cy_go_tramp, pk) == NULL) free (pk);
+    if (cy_spawn_entry (cy_go_tramp, pk, cy_go_pack_destroy) == NULL) cy_go_pack_destroy (pk);
 }
 
 /* ── Channels: unified ring buffer + intrusive waiter queues ─────────────── */
