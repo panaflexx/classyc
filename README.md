@@ -521,7 +521,7 @@ compiled, run, and diffed against recorded output by `sh newdocs/check.sh`.
 ### Test suites
 
 ```bash
-sh cy-validate/run-validate.sh     # 102 / 102 validation programs
+sh cy-validate/run-validate.sh     # 103 / 103 validation programs
 sh cy-validate/run-diag.sh         # 19 / 19 diagnostic suites
 sh bugs/run-bugs.sh                # 76 / 76 self-checking bug regressions
 sh newdocs/check.sh                # 38 / 38 documented snippets

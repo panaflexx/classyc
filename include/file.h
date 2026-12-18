@@ -1,26 +1,29 @@
 /* file.h — files, directories and paths for ClassyC (header-only)
  *
  *   String text = File.ReadText("config.toml");   // null when unreadable
- *   File.WriteText("out.txt", text);              // 0, or -1 on error
+ *   File.WriteText("out.txt", text);              // 0, or -1 on error (null data -> -1, file untouched)
  *   File.IsFile(p)  File.IsDir(p)  File.Exists(p)  File.SizeOf(p)  File.ModTime(p)
  *
- *   File *f = File.Open("data.txt", "r");         // always an object: check f.Ok()
- *   defer delete f;                               // closes
+ *   owned auto f = File.Open("data.txt");         // mode defaults to "r"; check f.IsOpen / f.Ok()
+ *   owned auto g = File.OpenOrThrow("in.bin", "rb"); // throws IOException on failure
  *   String line;
- *   while ((line = f.ReadLine()) != null) ...     // null at the end
+ *   while ((line = f.ReadLine()) != null) ...     // null at the end or on read error
+ *   f.SeekStart(0);  f.SeekEnd(0);                // or f.Seek(off, SEEK_SET / SEEK_CUR / SEEK_END)
  *
  *   Dir.CreateAll("build/debug");                 // mkdir -p
- *   auto names = Dir.Entries("src");              // sorted, no . and ..
- *   Dir.RemoveAll("build");                       // rm -r (doesn't follow links)
+ *   auto names = Dir.Entries("src");              // sorted, no . and .. (empty on error)
+ *   Dir.RemoveAll("build");                       // rm -r (doesn't follow links; refuses / . ..)
  *
  *   Path.Join("src", "main.cy")                   // "src/main.cy"
  *   Path.DirName("a/b/c.cy")  Path.BaseName(..)  Path.Extension(..) // "a/b" "c.cy" ".cy"
+ *   Path.ChangeExtension("a/b.cy", "o")          // "a/b.o" (leading dot optional)
  *   Path.Normalize("a/./b/../c")                  // "a/c"
- *   auto hits = Path.Glob(".", "src/**\/*.cy");     // sorted, relative to the base
+ *   auto hits = Path.Glob(".", "src/**\/*.cy");     // sorted, relative to the base; ** skips dot-dirs
  *
  * Results are Strings: nothing to free.  Every method takes a String (a
- * char * converts).  Methods that can fail return 0 for success and -1 for
- * failure, with errno set, as the C calls they wrap.
+ * char * converts; null paths fail safely with EINVAL instead of crashing).
+ * Methods that can fail return 0 for success and -1 for failure, with errno
+ * set, as the C calls they wrap.
  */
 
 #ifndef FILE_H
@@ -45,17 +48,25 @@ class FileBuf {
     long Cap;
     FileBuf() { Data = null; Len = 0; Cap = 0; }
     ~FileBuf() { free(Data); }
+    /* Throws on overflow or OOM (like TomlBuf) rather than silently
+       truncating lines in ReadLine / EachLine. */
     bool Reserve(long extra) {
-        if (Len + extra + 1 <= Cap) return true;
+        if (extra < 0 || Len > LONG_MAX - extra - 1)
+            throw new RuntimeException("file too large");
+        long need = Len + extra + 1;
+        if (need <= Cap) return true;
         long c = Cap == 0 ? 256 : Cap;
-        while (Len + extra + 1 > c) c = c * 2;
+        while (need > c) {
+            if (c > LONG_MAX / 2) { c = need; break; }
+            c = c * 2;
+        }
         char *p = (char *) realloc(Data, (size_t) c);
-        if (!p) return false;
+        if (!p) throw new RuntimeException("out of memory");
         Data = p;
         Cap = c;
         return true;
     }
-    void Push(char ch) { if (Reserve(1)) { Data[Len++] = ch; Data[Len] = 0; } }
+    void Push(char ch) { Reserve(1); Data[Len++] = ch; Data[Len] = 0; }
     String ToString() { return String.Copy(Data ? Data : "", (int) Len); }
 };
 
@@ -77,22 +88,33 @@ class File {
 
     /* ---- whole files ---- */
 
-    /* Open PATH with an fopen MODE ("r", "w", "a", "rb", "r+", ...).  Always
-       returns an object: Ok() says whether the open worked. */
-    static File *Open(String path, String mode) {
+    /* Open PATH with an fopen MODE (default "r").  Always returns an
+       object: Ok() / IsOpen says whether the open worked. */
+    static File *Open(String path, String mode = "r") {
+        if (!path.HasValue || !mode.HasValue) return new File(null, EINVAL);
         FILE *fp = fopen(path, mode);
         return new File(fp, fp ? 0 : errno);
     }
 
+    /* Like Open, but throws IOException on failure. */
+    static File *OpenOrThrow(String path, String mode = "r") {
+        if (!path.HasValue || !mode.HasValue)
+            throw new IOException("open: invalid path or mode");
+        FILE *fp = fopen(path, mode);
+        if (!fp) throw new IOException(f"open '{path}': {strerror(errno)}");
+        return new File(fp, 0);
+    }
+
     /* The whole file as a String, or null when it can't be read. */
     static String ReadText(String path) {
+        if (!path.HasValue) { errno = EINVAL; return null; }
         FILE *fp = fopen(path, "rb");
         if (!fp) return null;
         FileBuf b;
         char chunk[16384];
         size_t n;
         while ((n = fread(chunk, 1, sizeof chunk, fp)) > 0) {
-            if (!b.Reserve((long) n)) { fclose(fp); return null; }
+            b.Reserve((long) n);
             memcpy(b.Data + b.Len, chunk, n);
             b.Len += (long) n;
             b.Data[b.Len] = 0;
@@ -103,11 +125,13 @@ class File {
         return b.ToString();
     }
 
-    /* Write DATA to PATH, creating or replacing it.  0, or -1 on error. */
+    /* Write DATA to PATH, creating or replacing it.  0, or -1 on error.
+       A null PATH or DATA fails with EINVAL *before* truncating PATH. */
     static int WriteText(String path, String data) {
+        if (!path.HasValue || !data.HasValue) { errno = EINVAL; return -1; }
         FILE *fp = fopen(path, "wb");
         if (!fp) return -1;
-        size_t n = data ? strlen(data) : 0;
+        size_t n = strlen(data);
         int bad = n > 0 && fwrite((const char *) data, 1, n, fp) != n;
         if (fclose(fp) != 0) bad = 1;
         return bad ? -1 : 0;
@@ -115,9 +139,10 @@ class File {
 
     /* Append DATA to PATH, creating it.  0, or -1 on error. */
     static int AppendText(String path, String data) {
+        if (!path.HasValue || !data.HasValue) { errno = EINVAL; return -1; }
         FILE *fp = fopen(path, "ab");
         if (!fp) return -1;
-        size_t n = data ? strlen(data) : 0;
+        size_t n = strlen(data);
         int bad = n > 0 && fwrite((const char *) data, 1, n, fp) != n;
         if (fclose(fp) != 0) bad = 1;
         return bad ? -1 : 0;
@@ -125,24 +150,28 @@ class File {
 
     /* 1 when PATH names anything (file, directory, ...), 0 otherwise. */
     static int Exists(String path) {
+        if (!path.HasValue) return 0;
         struct stat st;
         return stat(path, &st) == 0;
     }
 
     /* 1 when PATH is a regular file (links followed). */
     static int IsFile(String path) {
+        if (!path.HasValue) return 0;
         struct stat st;
         return stat(path, &st) == 0 && S_ISREG(st.st_mode);
     }
 
     /* 1 when PATH is a directory (links followed). */
     static int IsDir(String path) {
+        if (!path.HasValue) return 0;
         struct stat st;
         return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
     }
 
     /* Size of PATH in bytes, or -1. */
     static long SizeOf(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
         struct stat st;
         if (stat(path, &st) != 0) return -1;
         return (long) st.st_size;
@@ -151,6 +180,7 @@ class File {
     /* Last modification of PATH in nanoseconds since the epoch, or 0 when
        it doesn't exist. */
     static long ModTime(String path) {
+        if (!path.HasValue) return 0;
         struct stat st;
         if (stat(path, &st) != 0) return 0;
 #if defined(__APPLE__)
@@ -161,63 +191,95 @@ class File {
     }
 
     /* Delete the file PATH.  0, or -1. */
-    static int RemoveFile(String path) { return unlink(path) == 0 ? 0 : -1; }
+    static int RemoveFile(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
+        return unlink(path) == 0 ? 0 : -1;
+    }
 
     /* Rename (move) FROM to TO, replacing TO.  0, or -1. */
-    static int Rename(String from, String to) { return rename(from, to) == 0 ? 0 : -1; }
+    static int Rename(String from, String to) {
+        if (!from.HasValue || !to.HasValue) { errno = EINVAL; return -1; }
+        return rename(from, to) == 0 ? 0 : -1;
+    }
 
     /* Copy the file FROM to TO (replacing it), keeping FROM's permission
-       bits.  0, or -1. */
+       bits.  Refuses to copy a file onto itself (EINVAL, without truncating
+       it), and removes a partial TO on write/close failure.  0, or -1. */
     static int Copy(String from, String to) {
+        if (!from.HasValue || !to.HasValue) { errno = EINVAL; return -1; }
+        struct stat st;
+        if (stat(from, &st) != 0) return -1;
+        struct stat dst;
+        if (stat(to, &dst) == 0 && st.st_dev == dst.st_dev && st.st_ino == dst.st_ino) {
+            errno = EINVAL;
+            return -1;
+        }
         FILE *in = fopen(from, "rb");
         if (!in) return -1;
         FILE *out = fopen(to, "wb");
-        if (!out) { fclose(in); return -1; }
+        if (!out) { int e = errno; fclose(in); errno = e; return -1; }
         char chunk[65536];
         size_t n;
-        int bad = 0;
+        int bad = 0, saved = 0;
         while ((n = fread(chunk, 1, sizeof chunk, in)) > 0)
-            if (fwrite(chunk, 1, n, out) != n) { bad = 1; break; }
-        if (ferror(in)) bad = 1;
+            if (fwrite(chunk, 1, n, out) != n) { bad = 1; saved = errno; break; }
+        if (ferror(in)) { bad = 1; saved = errno; }
         fclose(in);
-        if (fclose(out) != 0) bad = 1;
-        struct stat st;
-        if (!bad && stat(from, &st) == 0) chmod(to, st.st_mode & 07777);
-        return bad ? -1 : 0;
+        if (fclose(out) != 0) { bad = 1; saved = errno; }
+        if (bad) {
+            unlink(to);
+            errno = saved != 0 ? saved : EIO;
+            return -1;
+        }
+        chmod(to, st.st_mode & 07777);
+        return 0;
     }
 
     /* ---- an open file ---- */
 
     /* 1 when the file is open. */
     int Ok() { return Handle != null && Error == 0; }
+    bool IsOpen => Handle != null && Error == 0;
+    int ErrNo => Error;
 
-    /* 1 at (or past) the end, or when not open. */
+    /* 1 at (or past) the end, or when not open.  Non-seekable streams
+       (pipes) return feof() without disturbing the stream. */
     int Eof() {
         if (Handle == null) return 1;
         if (feof(Handle)) return 1;
         long cur = ftell(Handle);
         if (cur < 0) return 0;
-        fseek(Handle, 0, SEEK_END);
+        if (fseek(Handle, 0, SEEK_END) != 0) return 0;
         long end = ftell(Handle);
-        fseek(Handle, cur, SEEK_SET);
-        return cur >= end;
+        if (fseek(Handle, cur, SEEK_SET) != 0) return 0;
+        return end >= 0 && cur >= end;
     }
 
-    /* Size in bytes, or -1; the position is kept. */
+    /* Size in bytes, or -1; the position is kept.  Non-seekable streams
+       return -1 without seeking. */
     long Size() {
         if (!Handle) return -1;
         long saved = ftell(Handle);
-        fseek(Handle, 0, SEEK_END);
+        if (saved < 0) return -1;
+        if (fseek(Handle, 0, SEEK_END) != 0) return -1;
         long sz = ftell(Handle);
-        fseek(Handle, saved, SEEK_SET);
+        if (fseek(Handle, saved, SEEK_SET) != 0) return -1;
         return sz;
     }
 
     /* Current byte offset, or -1. */
     long Pos() { return Handle ? ftell(Handle) : -1; }
 
-    /* Seek: WHENCE 0 = start, 1 = current, 2 = end.  0, or -1. */
-    int Seek(long offset, int whence) { return Handle ? fseek(Handle, offset, whence) : -1; }
+    /* Seek: WHENCE 0 = start, 1 = current, 2 = end (SEEK_SET/CUR/END).  0, or -1. */
+    int Seek(long offset, int whence) {
+        if (!Handle) return -1;
+        int rc = fseek(Handle, offset, whence);
+        if (rc != 0) Error = errno;
+        return rc;
+    }
+
+    int SeekStart(long offset) { return Seek(offset, SEEK_SET); }
+    int SeekEnd(long offset) { return Seek(offset, SEEK_END); }
 
     /* Close now (the destructor also closes). */
     void Close() {
@@ -229,22 +291,24 @@ class File {
 
     void Flush() { if (Handle) fflush(Handle); }
 
-    /* From the current position to the end, or null when not open. */
+    /* From the current position to the end, or null on error / when not open. */
     String ReadAll() {
         if (!Handle) return null;
         FileBuf b;
         char chunk[16384];
         size_t n;
         while ((n = fread(chunk, 1, sizeof chunk, Handle)) > 0) {
-            if (!b.Reserve((long) n)) return null;
+            b.Reserve((long) n);
             memcpy(b.Data + b.Len, chunk, n);
             b.Len += (long) n;
             b.Data[b.Len] = 0;
         }
+        if (ferror(Handle)) return null;
         return b.ToString();
     }
 
-    /* The next line without its line end (\n or \r\n), or null at the end. */
+    /* The next line without its line end (\n or \r\n), or null at the end
+       or on a read error. */
     String ReadLine() {
         if (!Handle) return null;
         FileBuf b;
@@ -255,6 +319,7 @@ class File {
             if (c == '\n') break;
             b.Push((char) c);
         }
+        if (ferror(Handle)) return null;
         if (!any) return null;
         if (b.Len > 0 && b.Data[b.Len - 1] == '\r') b.Data[--b.Len] = 0;
         return b.ToString();
@@ -277,8 +342,8 @@ class File {
        0 from cb to stop.  LINE is a buffer that lives only during the call;
        line numbers start at 1; line ends (\n, \r\n) are removed. */
     void EachLine(int (*cb)(char *, int, void *), void *ctx) {
-        if (!Handle) return;
-        fseek(Handle, 0, SEEK_SET);
+        if (!Handle || cb == null) return;
+        if (fseek(Handle, 0, SEEK_SET) != 0) return;
         FileBuf b;
         int lineno = 0;
         int c;
@@ -286,7 +351,7 @@ class File {
         while ((c = fgetc(Handle)) != EOF) {
             if (c == '\n') {
                 if (b.Len > 0 && b.Data[b.Len - 1] == '\r') b.Len--;
-                if (!b.Reserve(0)) return;
+                b.Reserve(0);
                 b.Data[b.Len] = 0;
                 int go = cb(b.Data, ++lineno, ctx);
                 b.Len = 0;
@@ -297,6 +362,7 @@ class File {
             b.Push((char) c);
             open_line = 1;
         }
+        if (ferror(Handle)) return;
         if (open_line) {
             if (b.Len > 0 && b.Data[b.Len - 1] == '\r') b.Data[--b.Len] = 0;
             cb(b.Data, ++lineno, ctx);
@@ -306,7 +372,7 @@ class File {
     /* Call cb(chunk, bytes, ctx) for each CHUNK_SIZE piece from the start;
        return 0 from cb to stop.  CHUNK lives only during the call. */
     void EachChunk(int (*cb)(char *, int, void *), void *ctx, int chunk_size) {
-        if (!Handle || chunk_size <= 0) return;
+        if (!Handle || cb == null || chunk_size <= 0) return;
         fseek(Handle, 0, SEEK_SET);
         unowned char *buf = (char *) malloc((size_t) chunk_size + 1);
         if (!buf) return;
@@ -376,12 +442,18 @@ class Path {
         return String.Copy(s, (int) (dot - s));
     }
 
-    /* P with its extension replaced by EXT (".o", or "" to remove it). */
+    /* P with its extension replaced by EXT (".o" or "o", or "" to remove
+       it).  A missing leading dot on EXT is added automatically. */
     static String ChangeExtension(String p, String ext) {
+        if (!p.HasValue) return null;
         String e = Extension(p);
         const char *s = p;
         int n = (int) strlen(s) - (int) strlen(e);
-        return String.Copy(s, n) + ext;
+        String stem = String.Copy(s, n);
+        if (!ext.HasValue || ext.Empty()) return stem;
+        const char *es = ext;
+        if (es[0] == '.') return stem + ext;
+        return stem + "." + ext;
     }
 
     static bool IsAbsolute(String p) {
@@ -453,9 +525,17 @@ class Path {
         while (pi < pat.Count()) {
             String seg = pat.Get(pi);
             if (seg == "**") {
-                if (pi + 1 == pat.Count()) return true;
-                for (int k = si; k <= parts.Count(); k++)
+                if (pi + 1 == pat.Count()) {
+                    for (int k = si; k < parts.Count(); k++)
+                        if (parts.Get(k).StartsWith(".")) return false;
+                    return true;
+                }
+                for (int k = si; k <= parts.Count(); k++) {
+                    /* ** never crosses hidden directories (matches GlobWalk);
+                       an explicit ".name" pattern segment still matches one. */
+                    if (k > si && parts.Get(k - 1).StartsWith(".")) break;
                     if (MatchParts(pat, pi + 1, parts, k)) return true;
+                }
                 return false;
             }
             if (si >= parts.Count()) return false;
@@ -467,11 +547,33 @@ class Path {
     }
 
     static bool Match(String pattern, String path) {
+        if (!pattern.HasValue || !path.HasValue) return false;
         auto pat = pattern.Split("/");
         auto parts = Normalize(path).Split("/");
         defer delete pat;
         defer delete parts;
         return MatchParts(pat, 0, parts, 0);
+    }
+
+    /* Trailing `**`: collect every non-hidden entry under DIR (files and
+       directories, recursively). */
+    static void GlobAll(String full_dir, String rel, List<String> *out) {
+        DIR *d = opendir(full_dir);
+        if (!d) return;
+        struct dirent *e;
+        auto subdirs = List<String>();
+        while ((e = readdir(d)) != null) {
+            if (e->d_name[0] == '.') continue;
+            String name = e->d_name;
+            String sub = rel.Empty() ? name : rel + "/" + name;
+            out.Add(sub);
+            if (File.IsDir(Path.Join(full_dir, name))) subdirs.Add(sub);
+        }
+        closedir(d);
+        for (String sub in subdirs) {
+            String name = Path.BaseName(sub);
+            GlobAll(Path.Join(full_dir, name), sub, out);
+        }
     }
 
     /* Collect into OUT the paths under BASE/REL that match PAT from PI on.
@@ -482,8 +584,11 @@ class Path {
         bool last = pi + 1 == pat.Count();
         String dir = rel.Empty() ? base : Path.Join(base, rel);
         if (seg == "**") {
+            if (last) {
+                GlobAll(dir, rel, out);
+                return;
+            }
             /* zero directories ... */
-            if (last) return;
             GlobWalk(base, rel, pat, pi + 1, out);
             /* ... or one more, staying on ** */
             DIR *d = opendir(dir);
@@ -533,6 +638,7 @@ class Path {
        directory; an absolute PATTERN ignores BASE. */
     static List<String> Glob(String base, String pattern) {
         auto out = List<String>();
+        if (!pattern.HasValue) return out;
         String root = (base == null || base.Empty()) ? "." : base;
         String pat = pattern;
         if (IsAbsolute(pattern)) {
@@ -556,12 +662,14 @@ class Dir {
 
     /* Make one directory.  0 (also when it already exists), or -1. */
     static int Create(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
         if (mkdir(path, 0777) == 0) return 0;
         return errno == EEXIST && File.IsDir(path) ? 0 : -1;
     }
 
     /* Make PATH and any missing parents (mkdir -p).  0, or -1. */
     static int CreateAll(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
         String p = Path.Normalize(path);
         if (File.IsDir(p)) return 0;
         String parent = Path.DirName(p);
@@ -570,11 +678,15 @@ class Dir {
     }
 
     /* Remove an empty directory.  0, or -1. */
-    static int Remove(String path) { return rmdir(path) == 0 ? 0 : -1; }
+    static int Remove(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
+        return rmdir(path) == 0 ? 0 : -1;
+    }
 
-    /* The names in directory PATH, sorted, without "." and "..". */
-    static List<String> Entries(String path) {
+    static List<String> _entries(String path, int *ok) {
         auto out = List<String>();
+        if (ok != null) *ok = 0;
+        if (!path.HasValue) { errno = EINVAL; return out; }
         DIR *d = opendir(path);
         if (!d) return out;
         struct dirent *e;
@@ -584,16 +696,32 @@ class Dir {
         }
         closedir(d);
         out.Sort((String a, String b) => strcmp(a, b));
+        if (ok != null) *ok = 1;
         return out;
     }
 
+    /* The names in directory PATH, sorted, without "." and ".." (empty on
+       error). */
+    static List<String> Entries(String path) { return _entries(path, null); }
+
     /* Remove PATH and everything under it (rm -r).  Symbolic links are
-       removed, not followed.  A missing PATH is not an error.  0, or -1. */
+       removed, not followed.  A missing PATH is not an error.  Refuses "/",
+       ".", ".." (and paths ending in "/." or "/..", like rm --preserve-root).
+       0, or -1. */
     static int RemoveAll(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
+        String norm = Path.Normalize(path);
+        String last = Path.BaseName(path);
+        if (path.Empty() || norm == "/" || last == "." || last == "..") {
+            errno = EINVAL;
+            return -1;
+        }
         struct stat st;
         if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
         if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 ? 0 : -1;
-        auto names = Entries(path);
+        int ok = 0;
+        auto names = _entries(path, &ok);
+        if (!ok) return -1;
         int bad = 0;
         for (String name in names)
             if (RemoveAll(Path.Join(path, name)) != 0) bad = 1;
@@ -601,15 +729,18 @@ class Dir {
         return bad ? -1 : 0;
     }
 
-    /* The current directory. */
+    /* The current directory, or null when it can't be determined. */
     static String Current() {
         char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd)) return ".";
+        if (!getcwd(cwd, sizeof cwd)) return null;
         return (String) cwd;
     }
 
     /* Change the current directory.  0, or -1. */
-    static int Change(String path) { return chdir(path) == 0 ? 0 : -1; }
+    static int Change(String path) {
+        if (!path.HasValue) { errno = EINVAL; return -1; }
+        return chdir(path) == 0 ? 0 : -1;
+    }
 };
 
 #endif /* FILE_H */
