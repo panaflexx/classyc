@@ -186,7 +186,7 @@ that isn't `kind = "lib"`, is an error. Then:
   the dependent's include path, and their headers count for the dependent's
   rebuild checks.
 - `cyborg build` builds each dependency (once, dependencies first) in its own
-  `.cyborg/build/<profile>/`, then links the libraries, dependents before
+  `build/<profile>/`, then links the libraries, dependents before
   dependencies, with their `[link]` settings.
 - `cyborg run` (JIT) compiles the dependencies' sources along with the
   program's.
@@ -323,7 +323,7 @@ cyborg build [opts]             Incremental AOT build (`classyc` -> `b2obj` -> l
 cyborg test [filter]            Build & run test targets (or tests/**/*.cy)
 cyborg fetch [--allow-net]      Download & verify all [fetch.*] resources
 cyborg update [name]            Re-fetch URL resources and update cyborg.lock
-cyborg clean [--all]            Remove .cyborg/build/ (--all also cleans fetched files)
+cyborg clean [--all]            Remove build/ (--all also cleans .cyborg/ cache)
 cyborg info                     Print resolved sources, flags, libs, and targets
 cyborg platform [--flags]       The platform files chosen and what they say
   --platform NAME               (any command) use platforms/NAME.toml
@@ -344,7 +344,7 @@ fetched headers:
 
 ## 6. Build pipeline & incremental caching
 
-All build artifacts live under `.cyborg/` (gitignored):
+Build artifacts live under `build/` (gitignored):
 
 ```text
 .cyborg/
@@ -368,7 +368,7 @@ All build artifacts live under `.cyborg/` (gitignored):
    - Note: if `cc_sources` are present, JIT automatically falls back to AOT (or
      links a temporary `.so`) and tells the user.
 2. **AOT (`cyborg build`)**:
-   - Precompiles `mir-aot-runtime.o` and `mir-tls.o` once into `.cyborg/build/`
+   - Precompiles `mir-aot-runtime.o` and `mir-tls.o` once into `build/`
      instead of recompiling them on every build (saving ~150–300 ms per build
      compared to `classyc-aot.sh`).
    - For each `.cy`/`.c` source whose source file, included headers, or compiler

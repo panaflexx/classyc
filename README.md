@@ -110,7 +110,7 @@ and builds `[deps]` libraries first.
 
 cyborg init hello && cyborg run          # JIT: no build step
 cyborg run --aot -- arg1 arg2            # native build, then run
-cyborg build --release                   # .cyborg/build/release/hello
+cyborg build --release                   # build/release/hello
 cyborg run script.cy                     # single file: no manifest needed
 ```
 

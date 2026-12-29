@@ -9,7 +9,7 @@ somewhere underground.
 cd examples/dungeon
 ../../bin/cyborg run                     # play it in the JIT
 ../../bin/cyborg run -- --ascii          # options go after --
-../../bin/cyborg build --release         # native: .cyborg/build/release/dungeon
+../../bin/cyborg build --release         # native: build/release/dungeon
 ./test.sh                                # the walkthrough, JIT and native
 ```
 
@@ -137,5 +137,5 @@ a table, and it appears on the map at its `pos`. The puzzles that need code
 
 The game finds `data/world.toml` in the current directory, beside the
 executable, or up to four directories above it, so the native binary in
-`.cyborg/build/release/` finds the source tree's copy. `--world` or
+`build/release/` finds the source tree's copy. `--world` or
 `$LANTERN_WORLD` names another file.

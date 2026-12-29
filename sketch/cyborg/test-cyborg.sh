@@ -14,7 +14,7 @@ expect () { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 cd "$W" && mkdir demo && cd demo
 "$C" init demo > /dev/null
-expect "init writes a manifest" '[ -f cyproj.toml ] && [ -f src/main.cy ] && grep -q .cyborg .gitignore'
+expect "init writes a manifest" '[ -f cyproj.toml ] && [ -f src/main.cy ] && grep -q build/ .gitignore'
 printf '#ifndef U_H\n#define U_H\nint twice(int x);\n#endif\n' > src/util.h
 printf '#include "util.h"\nint twice(int x) { return 2 * x; }\n' > src/util.cy
 printf '#include <stdio.h>\n#include "util.h"\nint main(int c, char **v) { printf("%%d %%d\\n", twice(21), c - 1); return 0; }\n' > src/main.cy
@@ -22,7 +22,7 @@ printf '#include <stdio.h>\n#include "util.h"\nint main(int c, char **v) { print
 expect "run (JIT) passes arguments" '[ "$("$C" run -- a "b c")" = "42 2" ]'
 out=$("$C" build 2>&1)
 expect "build compiles both units" 'echo "$out" | grep -q "compile   src/main.cy" && echo "$out" | grep -q "compile   src/util.cy"'
-expect "built binary runs" '[ "$(.cyborg/build/debug/demo x)" = "42 1" ]'
+expect "built binary runs" '[ "$(build/debug/demo x)" = "42 1" ]'
 expect "second build is up to date" '"$C" build 2>&1 | grep -q "up to date"'
 sleep 0.02; touch src/util.cy
 out=$("$C" build 2>&1)
@@ -32,18 +32,18 @@ out=$("$C" build 2>&1)
 expect "touching a header rebuilds its includers" 'echo "$out" | grep -q "compile   src/main.cy" && echo "$out" | grep -q "compile   src/util.cy"'
 sed -i 's/^\[compiler\]/[compiler]\nopt = 1/' cyproj.toml
 expect "changed flags rebuild" '"$C" build 2>&1 | grep -q "compile   src/main.cy"'
-expect "release profile builds separately" '"$C" build --release > /dev/null && [ -x .cyborg/build/release/demo ]'
+expect "release profile builds separately" '"$C" build --release > /dev/null && [ -x build/release/demo ]'
 expect "run --aot" '[ "$("$C" run --aot p q)" = "42 2" ]'
 expect "-o names the output" '"$C" build -o out.bin > /dev/null && [ "$(./out.bin)" = "42 0" ]'
 expect "unknown profile fails" '! "$C" build --profile nope 2> /dev/null'
-expect "clean removes the build" '"$C" clean > /dev/null && [ ! -d .cyborg/build ]'
+expect "clean removes the build" '"$C" clean > /dev/null && [ ! -d build ]'
 
 cd "$W" && mkdir bad && cd bad
 printf 'name = "bad\n' > cyproj.toml
 expect "TOML error names file:line:col" '"$C" info 2>&1 | grep -q "cyproj.toml:1:12: unterminated string"'
 printf 'name = "bad"\n' > cyproj.toml; printf 'int main() { return x; }\n' > main.cy
 expect "compile error fails the build" '! "$C" build > /dev/null 2>&1'
-expect "failed unit gets no .deps" '[ ! -f .cyborg/build/debug/main.deps ]'
+expect "failed unit gets no .deps" '[ ! -f build/debug/main.deps ]'
 
 cd "$W"
 printf '#include <stdio.h>\nint main(int c, char **v) { printf("single %%d\\n", c); return 5; }\n' > tool.cy
@@ -103,23 +103,23 @@ printf 'name = "core"\nkind = "lib"\nincludes = ["include"]\n[link]\nlibs = ["m"
 printf 'name = "mid"\nkind = "lib"\n[deps]\ncore = { path = "../core" }\n' > mid/cyproj.toml
 printf 'name = "app"\n[deps]\nmid = { path = "../mid" }\ncore = "../core"\n' > app/cyproj.toml
 cd core
-expect "lib builds a static archive" '"$C" build > /dev/null 2>&1 && [ -f .cyborg/build/debug/libcore.a ]'
+expect "lib builds a static archive" '"$C" build > /dev/null 2>&1 && [ -f build/debug/libcore.a ]'
 expect "a lib can't be run" '! "$C" run > /dev/null 2>&1'
 expect "info says lib, static" '"$C" info | grep -q "(lib, static)"'
 cd ../app
-expect "app links its deps (diamond)" '"$C" build > /dev/null 2>&1 && [ "$(.cyborg/build/debug/app)" = "s0,s1 7" ]'
+expect "app links its deps (diamond)" '"$C" build > /dev/null 2>&1 && [ "$(build/debug/app)" = "s0,s1 7" ]'
 expect "app runs its deps' sources in the JIT" '[ "$("$C" run)" = "s0,s1 7" ]'
-expect "deps up to date" '"$C" build 2>&1 | grep -q "up to date .cyborg/build/debug/app"'
+expect "deps up to date" '"$C" build 2>&1 | grep -q "up to date build/debug/app"'
 sleep 0.02; touch ../core/include/shape.h
 out=$("$C" build 2>&1)
 expect "lib header change rebuilds lib, its dependents and app" 'echo "$out" | grep -q "compile   src/core.cy" && echo "$out" | grep -q "compile   src/mid.cy" && echo "$out" | grep -q "compile   src/main.cy"'
 expect "each dep built once" '[ "$(echo "$out" | grep -c "building core")" = 1 ]'
 sed -i 's/kind = "lib"/kind = "lib"\nlib_type = "shared"/' ../core/cyproj.toml
-expect "shared lib dependency" '"$C" build > /dev/null 2>&1 && [ -f ../core/.cyborg/build/debug/libcore.so ] && [ "$(.cyborg/build/debug/app)" = "s0,s1 7" ]'
-expect "shared lib is loaded at run time" 'ldd .cyborg/build/debug/app | grep -q libcore.so'
-expect "shared lib is copied next to the exe" '[ -f .cyborg/build/debug/libcore.so ]'
-expect "rpath is relative to the exe" 'readelf -d .cyborg/build/debug/app | grep -q "R.*PATH.*\$ORIGIN"'
-mkdir -p "$W/moved" && cp .cyborg/build/debug/app .cyborg/build/debug/libcore.so "$W/moved/"
+expect "shared lib dependency" '"$C" build > /dev/null 2>&1 && [ -f ../core/build/debug/libcore.so ] && [ "$(build/debug/app)" = "s0,s1 7" ]'
+expect "shared lib is loaded at run time" 'ldd build/debug/app | grep -q libcore.so'
+expect "shared lib is copied next to the exe" '[ -f build/debug/libcore.so ]'
+expect "rpath is relative to the exe" 'readelf -d build/debug/app | grep -q "R.*PATH.*\$ORIGIN"'
+mkdir -p "$W/moved" && cp build/debug/app build/debug/libcore.so "$W/moved/"
 expect "exe and shared lib can move together" '(cd / && [ "$("$W/moved/app")" = "s0,s1 7" ])'
 cd ..
 printf 'name = "a"\nkind = "lib"\n[deps]\nb = "../b"\n' > a.cyproj; mkdir -p cyc/a cyc/b; mv a.cyproj cyc/a/cyproj.toml
@@ -146,7 +146,7 @@ expect "info: a library in lib_dirs" 'echo "$out" | grep -q "foo → $W/plat/ven
 expect "info: only a versioned file" 'echo "$out" | grep -q "bar → $W/plat/vendor2/libbar.so.1 (no libbar link"'
 expect "info: libm is built in" 'echo "$out" | grep -q "m (built in: -lm)"'
 expect "JIT loads libraries by path" '[ "$("$C" run)" = 42 ]'
-expect "AOT links a versioned-only library" '"$C" build > /dev/null 2>&1 && [ "$(LD_LIBRARY_PATH=vendor:vendor2 .cyborg/build/debug/plat)" = 42 ]'
+expect "AOT links a versioned-only library" '"$C" build > /dev/null 2>&1 && [ "$(LD_LIBRARY_PATH=vendor:vendor2 build/debug/plat)" = 42 ]'
 expect "--platform picks a file" '"$C" platform --platform linux-debian | grep -q "chain .*linux-debian < linux < unix"'
 expect "unknown platform name" '"$C" platform --platform nope 2>&1 | grep -q "no platform file nope.toml"'
 printf 'name = "plat"\n[link]\nlibs = ["nopelib"]\n' > cyproj.toml

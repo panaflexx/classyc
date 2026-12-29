@@ -4,7 +4,7 @@
      cyborg run [opts] [file.cy] [-- args]   run with the JIT (--aot: build, then run)
      cyborg build [opts] [-o path]      incremental AOT build
      cyborg info [opts]                 the resolved project
-     cyborg clean [--all]               remove .cyborg/build (--all: .cyborg)
+     cyborg clean [--all]               remove build/ (--all: also .cyborg/)
      cyborg platform [--flags]          the platform files chosen and their values
 
    opts: --release, --profile NAME, -p MANIFEST, -v/--verbose, -j N, --force,
@@ -66,7 +66,7 @@ void usage(FILE *to) {
         "      --aot                    build a native binary, then run it\n"
         "  build [-o path]              incremental native build\n"
         "  info                         print the resolved project\n"
-        "  clean [--all]                remove .cyborg/build (--all: all of .cyborg)\n"
+        "  clean [--all]                remove build/ (--all: also .cyborg/)\n"
         "  platform [--flags]           the platform files chosen and what they say\n"
         "                               (--flags: classyc options, for @file)\n"
         "\n"
@@ -163,11 +163,11 @@ int cmd_init(Options *o) {
         printf("  created   src/main.cy\n");
     }
     if (!File.Exists(".gitignore")) {
-        File.WriteText(".gitignore", ".cyborg/\n");
+        File.WriteText(".gitignore", "build/\n");
         printf("  created   .gitignore\n");
     } else {
         String gi = File.ReadText(".gitignore");
-        if (gi != null && !gi.Contains(".cyborg")) File.AppendText(".gitignore", gi.EndsWith("\n") || gi.Empty() ? ".cyborg/\n" : "\n.cyborg/\n");
+        if (gi != null && !gi.Contains("build/")) File.AppendText(".gitignore", gi.EndsWith("\n") || gi.Empty() ? "build/\n" : "\nbuild/\n");
     }
     printf("next: cyborg run\n");
     return 0;
@@ -336,10 +336,20 @@ int cmd_platform(Options *o, Toolchain *tools, Platform *pl) {
 int cmd_clean(Options *o) {
     String path = o.Manifest.Empty() ? Project.Find(".") : o.Manifest;
     String root = path.Empty() ? Dir.Current() : Path.DirName(Path.Absolute(path));
-    String target = Path.Join(root, o.All ? ".cyborg" : ".cyborg/build");
-    if (!File.Exists(target)) return 0;
-    printf("  remove    %s\n", (const char *) target);
-    return Dir.RemoveAll(target) == 0 ? 0 : 1;
+    int rc = 0;
+    String bdir = Path.Join(root, "build");
+    if (File.Exists(bdir)) {
+        printf("  remove    %s\n", (const char *) bdir);
+        if (Dir.RemoveAll(bdir) != 0) rc = 1;
+    }
+    if (o.All) {
+        String cdir = Path.Join(root, ".cyborg");
+        if (File.Exists(cdir)) {
+            printf("  remove    %s\n", (const char *) cdir);
+            if (Dir.RemoveAll(cdir) != 0) rc = 1;
+        }
+    }
+    return rc;
 }
 
 int main(int argc, char **argv) {

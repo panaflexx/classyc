@@ -1,6 +1,6 @@
 /* build.h — the incremental AOT build (design section 6):
 
-     .cyborg/build/<profile>/
+     build/<profile>/
        mir-aot-runtime.o, mir-tls.o, runtime.stamp   once per toolchain
        <tu>.bmir, <tu>.o, <tu>.deps                  per source
        link.stamp, <name>                            the executable

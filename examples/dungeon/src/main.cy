@@ -3,7 +3,7 @@
      cyborg run                         play (JIT)
      cyborg run -- --no-color           options go after --
      cyborg run < walkthrough.txt       play a script
-     cyborg build --release             a native binary in .cyborg/build/release/
+     cyborg build --release             a native binary in build/release/
 
    Options: --no-color, --color, --ascii (plain map lines), --world FILE,
    --save FILE, --llm URL (a llama-server or other OpenAI-style chat API, for

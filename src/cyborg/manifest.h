@@ -485,8 +485,8 @@ class Project {
         return f;
     }
 
-    /* .cyborg/build/<profile> under the root. */
-    String BuildDir() { return Path.Join(Root, ".cyborg/build/" + Profile); }
+    /* build/<profile> under the root. */
+    String BuildDir() { return Path.Join(Root, "build/" + Profile); }
 
     bool IsLib() { return Kind == "lib"; }
     bool IsShared() { return Kind == "lib" && LibType == "shared"; }
