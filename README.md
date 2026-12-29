@@ -39,6 +39,7 @@ real program, not a sketch.
 - **Exceptions & safety traps on by default**
 - **Fibers & channels**
 - **JIT, tiny AOT binaries & tooling**
+- **Project runner & incremental build tool (`cyborg`)**
 
 ---
 
@@ -52,11 +53,12 @@ cmake -B build -S .
 cmake --build build -j
 ```
 
-In-tree `cmake . && make` also works; binaries land in `bin/`. Hosts: Linux
+In-tree `cmake . && make` also works (`build/bin/` out-of-tree, `bin/` in-tree)
+and builds `classyc`, `cyborg`, `b2obj`, `nmb`, and `classyc-lsp`. Hosts: Linux
 x86_64 and aarch64, macOS x86_64 (10.12+) and Apple Silicon.
 
-To install onto `PATH` (with auto-discovered headers so `-I include` is no
-longer needed):
+To install `classyc`, `cyborg`, and the rest onto `PATH` (with auto-discovered
+headers and platform configs so `-I include` is no longer needed):
 
 ```bash
 ./install.sh          # /usr/local/{bin,include/classyc,lib,share/classyc}
@@ -96,21 +98,25 @@ longer needed):
 | `-l name` / `-L dir` / `-framework name` | link/load C libraries and macOS frameworks in JIT and AOT (`-l/path/libfoo.so.1` loads a file) |
 | `-isystem dir` / `-nostdinc` / `@file` | add a system header directory, drop the built-in ones, read options from a file |
 
-### Projects with `cyborg`
+---
+
+## Projects with `cyborg`
 
 `cyborg` is the project runner and build tool, written in ClassyC. A project
 is a `cyproj.toml` plus sources; `cyborg` builds it incrementally and in
 parallel (`classyc -c` → `b2obj` → `cc`), tracks `#include` dependencies,
-and builds `[deps]` libraries first.
+runs `[steps]` hooks, and builds `[deps]` libraries first.
 
 ```bash
-# The CMake build makes bin/cyborg (turn off with -DCLASSYC_BUILD_CYBORG=OFF);
+# Built automatically by CMake (disable with -DCLASSYC_BUILD_CYBORG=OFF);
 # by hand it is:
 ./classyc-aot.sh -I include -I src/cyborg src/cyborg/cyborg.cy -o bin/cyborg
 
-cyborg init hello && cyborg run          # JIT: no build step
+cyborg init hello && cyborg run          # scaffold cyproj.toml + run in JIT
 cyborg run --aot -- arg1 arg2            # native build, then run
 cyborg build --release                   # build/release/hello
+cyborg info                              # resolved sources, deps, libraries
+cyborg clean                             # remove build/ (--all: also .cyborg/)
 cyborg run script.cy                     # single file: no manifest needed
 ```
 
@@ -127,6 +133,9 @@ libs = ["sqlite3"]
 
 [deps]
 geom = "../geom"              # a kind = "lib" project, built and linked first
+
+[steps]
+pre_build = ["sh gen.sh"]     # optional hooks run before building
 ```
 
 Where headers and libraries live and how to link comes from
@@ -136,9 +145,29 @@ chosen by detection and overridable per machine or per project:
 library was found. Details:
 [`newdocs/cyborg-design.md`](newdocs/cyborg-design.md).
 
-For a whole project built this way, see
-[`examples/dungeon`](examples/dungeon/README.md): *The Lantern Below*, a
-text adventure with a parser, a drawn map, and its world in TOML.
+Real projects built with `cyborg`:
+- [`examples/dungeon`](examples/dungeon/README.md) — *The Lantern Below*, a
+  multi-file text adventure with a parser, drawn map, and TOML world data.
+- [`examples/nanogui-cpp-interop`](examples/nanogui-cpp-interop/README.md) —
+  live C++17 NanoGUI2 desktop app using [`src/cpp2classyc`](src/cpp2classyc/README.md)
+  to generate bindings via `[steps] pre_build`.
+
+### C++ interop with `cpp2classyc`
+
+[`src/cpp2classyc`](src/cpp2classyc/README.md) is a `libclang`-powered
+C++→ClassyC binding generator, written in ClassyC and built with `cyborg`.
+Point it at a C++ header and it emits a thin `extern "C"` shim (`<out>_shim.cpp`)
+plus an idiomatic ClassyC header (`<out>.cyh`) covering RAII destructors,
+inheritance/CRTP upcasts, public-field properties, default arguments,
+`std::string` ↔ `String`, `std::function` ↔ lambdas, and `std::exception` →
+`CppException`.
+
+```bash
+bash src/cpp2classyc/run-demo.sh         # build + end-to-end JIT & AOT demo
+```
+
+See [`examples/nanogui-cpp-interop`](examples/nanogui-cpp-interop/README.md)
+for a full C++17 library bound and run in both JIT and AOT.
 
 ---
 
@@ -439,8 +468,12 @@ on-demand OpenSSL), `httpserve.h`, and `sqlite.h` (`-l sqlite3`). Details:
   with work-stealing pthread schedulers.
 - **JIT, tiny AOT binaries & tooling** — `bin/classyc`, `bin/b2obj`
   (ELF / Mach-O), `classyc-aot.sh` (~200 KB stripped native binaries with no VM
-  or GC), DWARF v4 debug info, `bin/nmb`, `bin/classyc-lsp`, and the
-  `bin/jitrunner` hot-reload / DAP runner, plus the `cyborg` project build tool.
+  or GC), DWARF v4 debug info, `bin/nmb`, `bin/classyc-lsp`, the `bin/jitrunner`
+  hot-reload / DAP runner, and [`src/cpp2classyc`](src/cpp2classyc/README.md)
+  for `libclang`-based C++ bindings.
+- **Project runner & incremental build tool (`cyborg`)** — `cyproj.toml`
+  manifests, parallel incremental AOT builds, `#include` dependency tracking,
+  workspace `[deps]`, `[steps]` hooks, and `platforms/*.toml` library discovery.
 
 ---
 
@@ -514,6 +547,8 @@ compiled, run, and diffed against recorded output by `sh newdocs/check.sh`.
 | [`examples/classy-go-chan.cy`](examples/classy-go-chan.cy) | `-ffibers`, `go`, `Chan<T>`, pthread workers |
 | [`examples/classy-fetch.cy`](examples/classy-fetch.cy) | HTTPS client + JSON `dict` |
 | [`examples/classy-restful.cy`](examples/classy-restful.cy) | SQLite REST wrapper (`-l sqlite3`) |
+| [`examples/dungeon/`](examples/dungeon/README.md) | `cyborg` multi-file text adventure with parser, map & TOML world |
+| [`examples/nanogui-cpp-interop/`](examples/nanogui-cpp-interop/README.md) | `cyborg` + `cpp2classyc` live C++17 NanoGUI2 interop (JIT & AOT) |
 | [`examples/http_crud/`](examples/http_crud/) | Multi-file HTTP CRUD server |
 | [`examples/spaceway3k/`](examples/spaceway3k/) | 3D/NanoVG game demo |
 | [`examples/beyond-demo/`](examples/beyond-demo/) | Multi-file database engine & stress benchmark |
