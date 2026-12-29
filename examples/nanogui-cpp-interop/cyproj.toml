@@ -1,0 +1,25 @@
+# Build & run with cyborg (dogfooding cyborg + cpp2classyc):
+#   cd examples/nanogui-cpp-interop
+#   ../../bin/cyborg run                    # interactive NanoGUI window (JIT)
+#   ../../bin/cyborg run --aot              # interactive NanoGUI window (native AOT)
+#   ../../bin/cyborg run -- --smoke         # headless JIT smoke test
+#   ../../bin/cyborg run --aot -- --smoke   # headless AOT smoke test
+#   ../../bin/cyborg build --release        # optimized native binary
+name = "nanogui-cpp-interop"
+version = "0.1.0"
+sources = ["app.cy"]
+includes = ["build/cpp"]
+
+[link]
+lib_dirs = ["build/cpp"]
+libs = ["nanogui_shim"]
+
+[link.linux]
+extra_flags = ["-Wl,-rpath,$ORIGIN/../cpp"]
+
+[steps]
+pre_build = ["sh gen-bindings.sh"]
+
+[profile.release]
+opt = 2
+debug = false
