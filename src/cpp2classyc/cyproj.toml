@@ -1,0 +1,14 @@
+# Build & run with cyborg (dogfood):
+#   cd src/cpp2classyc && ../../bin/cyborg build --release
+#   cd src/cpp2classyc && ../../bin/cyborg run -- demo/widget.hpp -o /tmp/widget
+name = "cpp2classyc"
+version = "0.1.0"
+sources = ["cpp2classyc.cy"]
+includes = ["../../include", "."]
+
+[link]
+libs = ["clang"]
+
+[profile.release]
+opt = 2
+debug = false
