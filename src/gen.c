@@ -135,13 +135,11 @@ struct gen_ctx {
   MIR_item_t global_dtors_fwd;  /* forward to __cy_greg, once a function calls it */
   MIR_item_t global_reg_proto;
   int dict_init_func_count;
-  /* File-scope class values whose default constructor runs at the start of
-     main.  Filled while their storage is generated; the calls are emitted
-     after the module, so a global that appears after main is included. */
+  /* File-scope class values whose default constructor runs before main
+     (via .init_array / __mod_init_func in AOT, or pre-main scan in JIT).
+     Filled while their storage is generated; the calls are emitted after
+     the module, so a global declared anywhere in any TU is included. */
   VARR (decl_t) * global_ctor_decls;
-  /* Last prologue instruction in main (after frame/params/dict_init_funcs,
-     before body/checkpoints) so global ctors run after dict initializers. */
-  MIR_insn_t main_init_anchor;
   MIR_item_t dict_create_object_proto, dict_create_object_item;
   MIR_item_t dict_create_bool_proto, dict_create_bool_item;
   MIR_item_t dict_create_int64_proto, dict_create_int64_item;
@@ -363,7 +361,6 @@ struct gen_ctx {
 #define dict_init_funcs gen_ctx->dict_init_funcs
 #define dict_init_func_count gen_ctx->dict_init_func_count
 #define global_ctor_decls gen_ctx->global_ctor_decls
-#define main_init_anchor gen_ctx->main_init_anchor
 #define dict_create_object_proto gen_ctx->dict_create_object_proto
 #define dict_create_object_item gen_ctx->dict_create_object_item
 #define dict_create_bool_proto gen_ctx->dict_create_bool_proto
@@ -9677,60 +9674,43 @@ static void gen_finish_global_dtors (c2m_ctx_t c2m_ctx) {
   gen_ctx->global_dtors_fwd = NULL;
 }
 
-/* Emit one function that runs every file-scope default constructor, in
-   definition order, and call it from main after prologue/dict_init_funcs and
-   before the body.  Built after the module is generated, so a global declared
-   after main is included and every object's storage already exists. */
+/* Emit one module-local function (__classyc_static_init_<seq>) that runs
+   every file-scope dict initializer and every file-scope default constructor
+   in definition order (and arms __cy_global_dtors if the file has global
+   class values).  Built after the module is generated, so every object's
+   storage already exists.  b2obj / b2objmac place it in .init_array /
+   __mod_init_func for AOT; the JIT driver and interpreter invoke every
+   __classyc_static_init_* across all loaded modules before main(). */
 static void gen_finish_global_ctors (c2m_ctx_t c2m_ctx) {
   gen_ctx_t gen_ctx = c2m_ctx->gen_ctx;
   check_ctx_t check_ctx = c2m_ctx->check_ctx;
   MIR_context_t ctx = c2m_ctx->ctx;
   size_t n, i, trap_base;
   MIR_module_t module;
-  MIR_item_t proto, init_func, init_fwd, main_item;
-  MIR_insn_t anchor, call;
-  MIR_op_t args[2];
+  MIR_item_t init_func;
   char namebuf[64];
   const char *init_sym;
   int seq, any;
 
-  if (global_ctor_decls == NULL || curr_func != NULL) return;
-  n = VARR_LENGTH (decl_t, global_ctor_decls);
-  if (n == 0) return;
-  any = FALSE;
-  for (i = 0; i < n; i++) {
+  if (curr_func != NULL) return;
+  n = global_ctor_decls != NULL ? VARR_LENGTH (decl_t, global_ctor_decls) : 0;
+  any = dict_init_func_count > 0;
+  for (i = 0; !any && i < n; i++) {
     decl_t d = VARR_GET (decl_t, global_ctor_decls, i);
-    if (d != NULL && d->ctor_call != NULL && d->u.item != NULL) {
-      any = TRUE;
-      break;
-    }
+    if (d != NULL && d->ctor_call != NULL && d->u.item != NULL) any = TRUE;
   }
   if (!any) return;
   module = DLIST_TAIL (MIR_module_t, *MIR_get_module_list (ctx));
   if (module == NULL) return;
-  main_item = NULL;
-  for (MIR_item_t it = DLIST_HEAD (MIR_item_t, module->items); it != NULL;
-       it = DLIST_NEXT (MIR_item_t, it))
-    if (it->item_type == MIR_func_item && it->u.func != NULL && it->u.func->name != NULL
-        && strcmp (it->u.func->name, "main") == 0)
-      main_item = it;
-  if (main_item == NULL) return;
-  seq = global_ctor_seq++;
-  snprintf (namebuf, sizeof namebuf, "__cy_gctor_p%d", seq);
-  proto = MIR_new_proto_arr (ctx, uniq_cstr (c2m_ctx, namebuf).s, 0, NULL, 0, NULL);
-  move_item_to_module_start (module, proto);
 
+  seq = global_ctor_seq++;
   snprintf (namebuf, sizeof namebuf, "__classyc_static_init_%d", seq);
   init_sym = uniq_cstr (c2m_ctx, namebuf).s;
-  /* Forward-declare init_func at module start so main's call to it resolves
-     when b2obj / m2b reads the module sequentially. */
-  init_fwd = MIR_new_forward (ctx, init_sym);
-  move_item_to_module_start (module, init_fwd);
 
   trap_base = cold_trap_base;
   cold_trap_base = VARR_LENGTH (cold_trap_t, cold_traps);
   curr_func = init_func = MIR_new_func (ctx, init_sym, 0, NULL, 0);
-  /* The previous function (often main) left its frame and labels here.
+  /* The previous function left its frame and labels here.
      A constructor call must not allocate into that frame or branch to it.
      N_CALL reads the current function's block scope for the arg area, so
      this function gets its own empty block and a frame. */
@@ -9757,6 +9737,29 @@ static void gen_finish_global_ctors (c2m_ctx_t c2m_ctx) {
     frame_alloca_insn = MIR_new_insn (ctx, MIR_ALLOCA, MIR_new_reg_op (ctx, fp_reg),
                                       MIR_new_int_op (ctx, (long) fns->size));
     MIR_append_insn (ctx, curr_func, frame_alloca_insn);
+    if (dict_init_func_count > 0) {
+      MIR_item_t init_proto = MIR_new_proto_arr (ctx, "__dict_init_p", 0, NULL, 0, NULL);
+      move_item_to_module_start (module, init_proto);
+      for (int di = 0; di < dict_init_func_count; di++) {
+        MIR_op_t init_args[2];
+        init_args[0] = MIR_new_ref_op (ctx, init_proto);
+        init_args[1] = MIR_new_ref_op (ctx, dict_init_funcs[di]);
+        emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 2, init_args));
+      }
+      dict_init_func_count = 0;
+    }
+    if (gen_ctx->global_value_count > 0) {
+      MIR_op_t gargs[2];
+      if (gen_ctx->global_dtors_fwd == NULL) {
+        gen_ctx->global_reg_proto = MIR_new_proto_arr (ctx, "__cy_greg_p", 0, NULL, 0, NULL);
+        move_item_to_module_start (module, gen_ctx->global_reg_proto);
+        gen_ctx->global_dtors_fwd = MIR_new_forward (ctx, "__cy_greg");
+        move_item_forward (c2m_ctx, gen_ctx->global_dtors_fwd);
+      }
+      gargs[0] = MIR_new_ref_op (ctx, gen_ctx->global_reg_proto);
+      gargs[1] = MIR_new_ref_op (ctx, gen_ctx->global_dtors_fwd);
+      emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 2, gargs));
+    }
     for (i = 0; i < n; i++) {
       decl_t d = VARR_GET (decl_t, global_ctor_decls, i);
       size_t tmark;
@@ -9774,19 +9777,7 @@ static void gen_finish_global_ctors (c2m_ctx_t c2m_ctx) {
   curr_func = NULL;
   cold_trap_base = trap_base;
   finish_curr_func_reg_vars (c2m_ctx);
-
-  args[0] = MIR_new_ref_op (ctx, proto);
-  args[1] = MIR_new_ref_op (ctx, init_func);
-  call = MIR_new_insn_arr (ctx, MIR_CALL, 2, args);
-  if (main_init_anchor != NULL) {
-    MIR_insert_insn_after (ctx, main_item, main_init_anchor, call);
-  } else {
-    anchor = DLIST_HEAD (MIR_insn_t, main_item->u.func->insns);
-    if (anchor != NULL && anchor->code == MIR_ALLOCA)
-      MIR_insert_insn_after (ctx, main_item, anchor, call);
-    else
-      MIR_prepend_insn (ctx, main_item, call);
-  }
+  (void) init_func;
 }
 
 static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_t false_label,
@@ -13524,18 +13515,6 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
         }
       }
     }
-    /* Inject dict module init calls at the start of main() */
-    if (dict_init_func_count > 0 && strcmp (name, "main") == 0) {
-      MIR_item_t init_proto = MIR_new_proto_arr (ctx, "__dict_init_p", 0, NULL, 0, NULL);
-      move_item_to_module_start (curr_func->module, init_proto);
-      for (int di = 0; di < dict_init_func_count; di++) {
-        MIR_op_t init_args[2];
-        init_args[0] = MIR_new_ref_op (ctx, init_proto);
-        init_args[1] = MIR_new_ref_op (ctx, dict_init_funcs[di]);
-        emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 2, init_args));
-      }
-      dict_init_func_count = 0; /* consumed */
-    }
     if (func_uses_global_values_p (c2m_ctx, stmt)) {
       /* this function can fill a global that must be destroyed at exit */
       MIR_op_t args[2];
@@ -13549,8 +13528,6 @@ static op_t gen (c2m_ctx_t c2m_ctx, node_t r, MIR_label_t true_label, MIR_label_
       args[1] = MIR_new_ref_op (ctx, gen_ctx->global_dtors_fwd);
       emit_insn (c2m_ctx, MIR_new_insn_arr (ctx, MIR_CALL, 2, args));
     }
-    if (strcmp (name, "main") == 0)
-      main_init_anchor = DLIST_TAIL (MIR_insn_t, curr_func->u.func->insns);
     /* Automatic String scope reclamation: if the body allocates Strings
        (substr/replace), take an allocation checkpoint here and release back to
        it at every exit so per-call temporaries don't accumulate.  Returned
@@ -16331,7 +16308,6 @@ static void gen_mir (c2m_ctx_t c2m_ctx, node_t r) {
   VARR_CREATE (node_t, defer_stmts, alloc, 16);
   VARR_CREATE (node_t, auto_release_shadow, alloc, 16);
   VARR_CREATE (decl_t, global_ctor_decls, alloc, 16);
-  main_init_anchor = NULL;
   cleanup_block_items = NULL;
   VARR_CREATE (MIR_op_t, value_temp_ops, alloc, 16);
   VARR_CREATE (node_t, value_temp_nodes, alloc, 8);

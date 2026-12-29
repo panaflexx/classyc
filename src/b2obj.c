@@ -1120,15 +1120,33 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
     size_t nm_rela_debug_line = strtab_add(&shstrtab, &shstrtab_size, &shstrtab_cap, ".rela.debug_line");
     size_t nm_rela_debug_frame = strtab_add(&shstrtab, &shstrtab_size, &shstrtab_cap, ".rela.debug_frame");
 
-    /* Dynamic sections: optional .tdata then [[registry]] cyreg_* pairs. */
+    /* Dynamic sections: optional .tdata, [[registry]] cyreg_* pairs, and
+       optional .init_array + .rela.init_array for per-TU static initializers. */
+    const char **init_funcs = NULL;
+    size_t n_init_funcs = 0;
+    for (size_t i = 0; i < n_funcs; i++) {
+        if (funcs[i].name != NULL && strncmp(funcs[i].name, "__classyc_static_init_", 22) == 0) {
+            init_funcs = realloc(init_funcs, (n_init_funcs + 1) * sizeof *init_funcs);
+            init_funcs[n_init_funcs++] = funcs[i].name;
+        }
+    }
     size_t sec_tdata = 0;
+    size_t sec_init_array = 0, sec_rela_init_array = 0;
+    size_t nm_init_array = 0, nm_rela_init_array = 0;
     size_t n_extra = 2 * n_cyr;
     if (tdata_size > 0 || n_tlss > 0) {
         sec_tdata = NUM_SECTIONS;
         n_extra += 1;
     }
-    size_t total_sections = NUM_SECTIONS + n_extra;
     size_t cyr_base = NUM_SECTIONS + (sec_tdata ? 1 : 0);
+    if (n_init_funcs > 0) {
+        sec_init_array      = cyr_base + 2 * n_cyr;
+        sec_rela_init_array = sec_init_array + 1;
+        nm_init_array       = strtab_add(&shstrtab, &shstrtab_size, &shstrtab_cap, ".init_array");
+        nm_rela_init_array  = strtab_add(&shstrtab, &shstrtab_size, &shstrtab_cap, ".rela.init_array");
+        n_extra += 2;
+    }
+    size_t total_sections = NUM_SECTIONS + n_extra;
     for (size_t k = 0; k < n_cyr; k++) {
         char snm[160], rnm[168];
         snprintf(snm, sizeof snm, "cyreg_%s", cyr[k].name);
@@ -1482,6 +1500,21 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
 #endif
             cyr[k].rbuf[r].r_addend = cyr[k].rel[r].add;
         }
+    }
+
+    /* Resolve .init_array relocations to per-TU __classyc_static_init_* funcs. */
+    Elf64_Rela *rela_init_array = n_init_funcs ? calloc(n_init_funcs, sizeof(Elf64_Rela)) : NULL;
+    for (size_t k = 0; k < n_init_funcs; k++) {
+        size_t sym_idx = 0;
+        { int _f; size_t _sm; SYM_MAP_FIND(init_funcs[k], _f, _sm);
+          if (_f) sym_idx = sym_map[_sm].idx; }
+        rela_init_array[k].r_offset = k * 8;
+#if defined(__aarch64__)
+        rela_init_array[k].r_info   = ELF64_R_INFO(sym_idx, R_AARCH64_ABS64);
+#else
+        rela_init_array[k].r_info   = ELF64_R_INFO(sym_idx, R_X86_64_64);
+#endif
+        rela_init_array[k].r_addend = 0;
     }
 
     DBG("phase 3 done: %zu symbols", n_syms);
@@ -2324,6 +2357,17 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         off += cyr[k].nrel * sizeof(Elf64_Rela);
     }
 
+    /* .init_array + .rela.init_array */
+    size_t init_array_file_off = 0, rela_init_array_file_off = 0;
+    if (n_init_funcs > 0) {
+        off = align8(off);
+        init_array_file_off = off;
+        off += n_init_funcs * 8;
+        off = align8(off);
+        rela_init_array_file_off = off;
+        off += n_init_funcs * sizeof(Elf64_Rela);
+    }
+
     /* section headers */
     off = align8(off);
     size_t sh_off = off;
@@ -2529,6 +2573,27 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
         rs->sh_entsize   = sizeof(Elf64_Rela);
     }
 
+    /* .init_array (SHT_INIT_ARRAY) + .rela.init_array */
+    if (n_init_funcs > 0) {
+        Elf64_Shdr *is = &shdrs[sec_init_array];
+        is->sh_name      = nm_init_array;
+        is->sh_type      = SHT_INIT_ARRAY;
+        is->sh_flags     = SHF_ALLOC | SHF_WRITE;
+        is->sh_offset    = init_array_file_off;
+        is->sh_size      = n_init_funcs * 8;
+        is->sh_addralign = 8;
+        is->sh_entsize   = 8;
+        Elf64_Shdr *rs = &shdrs[sec_rela_init_array];
+        rs->sh_name      = nm_rela_init_array;
+        rs->sh_type      = SHT_RELA;
+        rs->sh_offset    = rela_init_array_file_off;
+        rs->sh_size      = n_init_funcs * sizeof(Elf64_Rela);
+        rs->sh_link      = SEC_SYMTAB;
+        rs->sh_info      = sec_init_array;
+        rs->sh_addralign = 8;
+        rs->sh_entsize   = sizeof(Elf64_Rela);
+    }
+
     /* ----- ELF header ----- */
     Elf64_Ehdr ehdr;
     memset(&ehdr, 0, sizeof(ehdr));
@@ -2686,6 +2751,14 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
           if (cyr[k].nrel) write(fd, cyr[k].rbuf, cyr[k].nrel * sizeof(Elf64_Rela));
           cur = cyr[k].rela_file_off + cyr[k].nrel * sizeof(Elf64_Rela);
       }
+      if (n_init_funcs > 0) {
+          if (init_array_file_off > cur) write_padding(fd, init_array_file_off - cur);
+          write_padding(fd, n_init_funcs * 8);
+          cur = init_array_file_off + n_init_funcs * 8;
+          if (rela_init_array_file_off > cur) write_padding(fd, rela_init_array_file_off - cur);
+          write(fd, rela_init_array, n_init_funcs * sizeof(Elf64_Rela));
+          cur = rela_init_array_file_off + n_init_funcs * sizeof(Elf64_Rela);
+      }
       /* padding to sh_off */
       if (sh_off > cur) write_padding(fd, sh_off - cur); }
 
@@ -2716,6 +2789,8 @@ static void create_object_file_from_module(MIR_context_t ctx, const char *output
     for (size_t k = 0; k < n_cyr; k++) { free(cyr[k].buf); free(cyr[k].rel); free(cyr[k].rbuf); }
     free(cyr);
     free(cyr_syms);
+    free(init_funcs);
+    free(rela_init_array);
     free(sym_map);
     free(sym_idx_tab);
     for (size_t i = 0; i < n_funcs; i++) free(funcs[i].code);

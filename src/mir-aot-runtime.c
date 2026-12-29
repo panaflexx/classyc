@@ -226,7 +226,12 @@ static void aot_tr_crash (int sig, siginfo_t *si, void *ucv) {
   raise (sig);
 }
 
-__attribute__ ((constructor)) static void aot_tr_install (void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__APPLE__)
+__attribute__ ((constructor (101)))
+#else
+__attribute__ ((constructor))
+#endif
+static void aot_tr_install (void) {
   static char altstack[64 * 1024]; /* a stack overflow still gets a trace */
   stack_t ss;
   struct sigaction sa;

@@ -845,10 +845,23 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
      depend on the FINAL text_size (Phase 2c may add branch stubs), so they are
      computed later (see "finalize cyreg/bss addresses").  n_cyr==0 leaves
      everything exactly as before. */
+  /* Collect per-TU __classyc_static_init_* functions for (__DATA,__mod_init_func). */
+  const char **init_funcs = NULL;
+  size_t n_init_funcs = 0;
+  for (size_t i = 0; i < n_funcs; i++) {
+    if (funcs[i].name != NULL && strncmp (funcs[i].name, "__classyc_static_init_", 22) == 0) {
+      init_funcs = realloc (init_funcs, (n_init_funcs + 1) * sizeof *init_funcs);
+      init_funcs[n_init_funcs++] = funcs[i].name;
+    }
+  }
+  size_t n_init_sect = n_init_funcs > 0 ? 1 : 0;
+  size_t mod_init_size = n_init_funcs * 8;
+
   /* Section numbering (1-based):
        1 __text
        2 __data
        3..2+n_cyr  cyreg_*
+       then optional __mod_init_func
        then optional __thread_data, __thread_vars (Mach-O TLS, x64+arm64)
        then __bss last (zerofill)
   */
@@ -859,12 +872,12 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
   for (size_t k = 0; k < n_cyr; k++) cyr[k].n_sect = 3 + k; /* __text=1,__data=2 */
   size_t sect_thread_data = 0, sect_thread_vars = 0, sect_thread_bss = 0;
   {
-    size_t s = 3 + n_cyr;
+    size_t s = 3 + n_cyr + n_init_sect;
     if (tdata_size > 0) sect_thread_data = s++;
     if (tvars_size > 0) sect_thread_vars = s++;
     if (tbss_size > 0) sect_thread_bss = s++;
   }
-  size_t bss_sect = 3 + n_cyr + n_tls_sects; /* __bss is the last section */
+  size_t bss_sect = 3 + n_cyr + n_init_sect + n_tls_sects; /* __bss is the last section */
 
   /* __bss: just total size (8-byte aligned per item) */
   size_t bss_size = 0;
@@ -1199,8 +1212,8 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
     MACH_SECT_BSS  = 3,
   };
 
-  /* Finalize cyreg/TLS/bss addresses now that text_size is final (post-stubs). */
-  uint64_t tdata_addr = 0, tvars_addr = 0, tbss_addr = 0;
+  /* Finalize cyreg/mod_init/TLS/bss addresses now that text_size is final (post-stubs). */
+  uint64_t mod_init_addr = 0, tdata_addr = 0, tvars_addr = 0, tbss_addr = 0;
   {
     uint64_t a = text_size + data_size;
     for (size_t k = 0; k < n_cyr; k++) {
@@ -1209,6 +1222,11 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
       a += cyr[k].size;
     }
     cyreg_total = a - (text_size + data_size);
+    if (mod_init_size > 0) {
+      a = align_up (a, 8);
+      mod_init_addr = a;
+      a += mod_init_size;
+    }
     if (tdata_size > 0) {
       a = align_up (a, 8);
       tdata_addr = a;
@@ -1534,6 +1552,29 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
     }
   }
 
+  /* Resolve (__DATA,__mod_init_func) relocations to per-TU __classyc_static_init_* funcs. */
+  struct relocation_info *mod_init_rbuf
+    = n_init_funcs ? calloc (n_init_funcs, sizeof (struct relocation_info)) : NULL;
+  for (size_t k = 0; k < n_init_funcs; k++) {
+    const char *mname = macho_mangle (init_funcs[k]);
+    size_t sym_idx = 0;
+    for (size_t j = 0; j < n_sym_map; j++)
+      if (strcmp (sym_map[j].name, mname) == 0) { sym_idx = sym_map[j].idx; break; }
+    struct relocation_info ri;
+    memset (&ri, 0, sizeof ri);
+    ri.r_address = (int32_t) (k * 8);
+    ri.r_symbolnum = sym_idx;
+    ri.r_extern = 1;
+#if defined(__aarch64__)
+    ri.r_type = ARM64_RELOC_UNSIGNED;
+#else
+    ri.r_type = X86_64_RELOC_UNSIGNED;
+#endif
+    ri.r_length = 3;
+    ri.r_pcrel = 0;
+    mod_init_rbuf[k] = ri;
+  }
+
   DBG ("  __text relocs: %zu, __data relocs: %zu", n_reloc_text, n_reloc_data);
 
   /* ----- Phase 4b: DWARF + .debug_frame (x86_64 and aarch64) ----- */
@@ -1601,7 +1642,7 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
 
   /* Count load commands: one segment only (required for MH_OBJECT). */
   uint32_t ncmds = 4; /* LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB, LC_VERSION_MIN_MACOSX */
-  size_t n_all_sects = 3 + n_cyr + n_tls_sects + n_dwarf_sects; /* + __DWARF,* */
+  size_t n_all_sects = 3 + n_cyr + n_init_sect + n_tls_sects + n_dwarf_sects; /* + __DWARF,* */
   size_t sizeofcmds = sizeof (struct segment_command_64)
                      + sizeof (struct section_64) * n_all_sects
                      + sizeof (struct symtab_command)
@@ -1625,9 +1666,17 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
   }
   size_t cyreg_file_end = cyreg_run;
 
-  /* Native TLS file content after cyreg (x64 + arm64) */
+  /* (__DATA,__mod_init_func) data follows cyreg (8-aligned). */
+  size_t mod_init_file_off = 0;
+  size_t mod_init_file_end = cyreg_file_end;
+  if (mod_init_size > 0) {
+    mod_init_file_off = align_up (mod_init_file_end, 8);
+    mod_init_file_end = mod_init_file_off + mod_init_size;
+  }
+
+  /* Native TLS file content after __mod_init_func (x64 + arm64) */
   size_t tdata_file_off = 0, tvars_file_off = 0;
-  size_t tls_file_end = cyreg_file_end;
+  size_t tls_file_end = mod_init_file_end;
   if (tdata_size > 0) {
     tdata_file_off = align_up (tls_file_end, 8);
     tls_file_end = tdata_file_off + tdata_size;
@@ -1667,8 +1716,12 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
     cyreg_reloc_run += cyr[k].nrel * sizeof (struct relocation_info);
   }
 
+  /* __mod_init_func relocations follow cyreg relocations. */
+  size_t mod_init_reloc_off = cyreg_reloc_run;
+  size_t after_mod_init_relocs = mod_init_reloc_off + n_init_funcs * sizeof (struct relocation_info);
+
   /* __thread_vars: 2 UNSIGNED relocs per TLS symbol (bootstrap + $tlv$init). */
-  size_t tvars_reloc_off = cyreg_reloc_run;
+  size_t tvars_reloc_off = after_mod_init_relocs;
   size_t tvars_reloc_bytes = n_tlss * 2 * sizeof (struct relocation_info);
   size_t after_tvars_relocs = tvars_reloc_off + tvars_reloc_bytes;
 
@@ -1923,6 +1976,20 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
     sc->flags = S_REGULAR;
   }
 
+  struct section_64 sec_mod_init;
+  memset (&sec_mod_init, 0, sizeof (sec_mod_init));
+  if (mod_init_size > 0) {
+    strncpy (sec_mod_init.sectname, "__mod_init_func", 16);
+    strncpy (sec_mod_init.segname, "__DATA", 16);
+    sec_mod_init.addr = mod_init_addr;
+    sec_mod_init.size = mod_init_size;
+    sec_mod_init.offset = (uint32_t) mod_init_file_off;
+    sec_mod_init.align = 3; /* 8 bytes */
+    sec_mod_init.reloff = (uint32_t) mod_init_reloc_off;
+    sec_mod_init.nreloc = (uint32_t) n_init_funcs;
+    sec_mod_init.flags = S_MOD_INIT_FUNC_POINTERS;
+  }
+
   struct section_64 sec_tdata, sec_tvars;
   memset (&sec_tdata, 0, sizeof (sec_tdata));
   memset (&sec_tvars, 0, sizeof (sec_tvars));
@@ -1963,6 +2030,7 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
   write (fd, &sec_text, sizeof (sec_text));
   write (fd, &sec_data, sizeof (sec_data));
   for (size_t k = 0; k < n_cyr; k++) write (fd, &cyreg_secs[k], sizeof (struct section_64));
+  if (mod_init_size > 0) write (fd, &sec_mod_init, sizeof (sec_mod_init));
   if (tdata_size > 0) write (fd, &sec_tdata, sizeof (sec_tdata));
   if (tvars_size > 0) write (fd, &sec_tvars, sizeof (sec_tvars));
   if (tbss_size > 0) write (fd, &sec_tbss, sizeof (sec_tbss));
@@ -2001,6 +2069,11 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
       if (cyr[k].file_off > cur) write_padding (fd, cyr[k].file_off - cur);
       if (cyr[k].size) write (fd, cyr[k].buf, cyr[k].size);
       cur = cyr[k].file_off + cyr[k].size;
+    }
+    if (mod_init_size > 0) {
+      if (mod_init_file_off > cur) write_padding (fd, mod_init_file_off - cur);
+      write_padding (fd, mod_init_size);
+      cur = mod_init_file_off + mod_init_size;
     }
     if (tdata_size > 0) {
       if (tdata_file_off > cur) write_padding (fd, tdata_file_off - cur);
@@ -2067,6 +2140,10 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
   /* cyreg section relocation entries */
   for (size_t k = 0; k < n_cyr; k++)
     if (cyr[k].nrel) write (fd, cyr[k].rbuf, cyr[k].nrel * sizeof (struct relocation_info));
+
+  /* __mod_init_func relocation entries */
+  if (n_init_funcs)
+    write (fd, mod_init_rbuf, n_init_funcs * sizeof (struct relocation_info));
 
   /* __thread_vars relocs (clang): per descriptor
        +0  UNSIGNED → __tlv_bootstrap
@@ -2180,6 +2257,8 @@ static void create_macho_object_file_from_module (MIR_context_t ctx,
   free (cyr);
   free (cyr_syms);
   free (cyreg_secs);
+  free (init_funcs);
+  free (mod_init_rbuf);
   for (size_t i = 0; i < n_funcs; i++) free (funcs[i].code);
   free (funcs);
   for (size_t i = 0; i < n_datas; i++) free (datas[i].bytes);

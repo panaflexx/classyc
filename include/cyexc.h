@@ -662,7 +662,12 @@ C2M_EXC_API void cy__mem_report (void) {
     _exit (70);
   }
 }
-__attribute__ ((constructor)) static void cy__mem_arm (void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__APPLE__)
+__attribute__ ((constructor (101)))
+#else
+__attribute__ ((constructor))
+#endif
+static void cy__mem_arm (void) {
   const char *v = getenv ("CY_MEM_STATS");
   if (v == NULL || *v == '\0' || strcmp (v, "0") == 0) return;
 #ifdef C2M_CSTRING_H

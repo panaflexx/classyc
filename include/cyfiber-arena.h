@@ -65,7 +65,12 @@ static void cy__fiber_arena_hook (void **state, int op) {
 
 #if defined(__GNUC__) || defined(__clang__)
 static void cy__fiber_rc_drop (void *p) { c2m_str_coll_drop ((const char *) p); }
-__attribute__ ((constructor)) static void cy__fiber_arena_install (void) {
+#if !defined(__APPLE__)
+__attribute__ ((constructor (101)))
+#else
+__attribute__ ((constructor))
+#endif
+static void cy__fiber_arena_install (void) {
   cy_fiber_set_arena_hook (cy__fiber_arena_hook);
   cy_fiber_set_rc_drop (cy__fiber_rc_drop);
 }

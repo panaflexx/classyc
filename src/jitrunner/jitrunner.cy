@@ -455,6 +455,27 @@ RunResult *run_bmir(char **paths, int npaths, int jit_mode, int verbose,
         }
         jit_link(ctx, jit_mode);
 
+        /* Run per-TU static initializers (__classyc_static_init_*) before main(),
+         * matching .init_array / __mod_init_func in AOT. */
+        JIT_module imod = jit_first_module(ctx);
+        while (imod) {
+            JIT_item iitem = jit_first_item(imod);
+            while (iitem) {
+                if (jit_item_is_func(iitem)) {
+                    char *iname = jit_func_name(iitem);
+                    if (iname && strncmp(iname, "__classyc_static_init_", 22) == 0) {
+                        void *iaddr = jit_get_func_addr(iitem);
+                        if (iaddr) {
+                            void (*ifn)(void) = iaddr;
+                            ifn();
+                        }
+                    }
+                }
+                iitem = jit_next_item(iitem);
+            }
+            imod = jit_next_module(imod);
+        }
+
         void *addr = jit_get_func_addr(main_func);
         if (!addr) {
             fprintf(stderr, "[jitrunner] error: main() has no address\n");

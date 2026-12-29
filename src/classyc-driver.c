@@ -1711,6 +1711,17 @@ int main (int argc, char *argv[], char *env[]) {
                    (real_usec_time () - start_time) / 1000.0);
         }
         start_time = real_usec_time ();
+        for (MIR_module_t m = DLIST_HEAD (MIR_module_t, *MIR_get_module_list (main_ctx));
+             m != NULL; m = DLIST_NEXT (MIR_module_t, m)) {
+          for (MIR_item_t it = DLIST_HEAD (MIR_item_t, m->items); it != NULL;
+               it = DLIST_NEXT (MIR_item_t, it)) {
+            if (it->item_type == MIR_func_item && it->u.func != NULL && it->u.func->name != NULL
+                && strncmp (it->u.func->name, "__classyc_static_init_", 22) == 0) {
+              MIR_val_t init_val;
+              MIR_interp (main_ctx, it, &init_val, 0);
+            }
+          }
+        }
         MIR_interp (main_ctx, main_func, &val, 3,
                     (MIR_val_t){.i = VARR_LENGTH (char_ptr_t, exec_argv)},
                     (MIR_val_t){.a = (void *) VARR_ADDR (char_ptr_t, exec_argv)},
@@ -1784,6 +1795,17 @@ int main (int argc, char *argv[], char *env[]) {
                    cstktr_count);
         fun_addr = main_func->addr;
         start_time = real_usec_time ();
+        for (MIR_module_t m = DLIST_HEAD (MIR_module_t, *MIR_get_module_list (main_ctx));
+             m != NULL; m = DLIST_NEXT (MIR_module_t, m)) {
+          for (MIR_item_t it = DLIST_HEAD (MIR_item_t, m->items); it != NULL;
+               it = DLIST_NEXT (MIR_item_t, it)) {
+            if (it->item_type == MIR_func_item && it->u.func != NULL && it->u.func->name != NULL
+                && strncmp (it->u.func->name, "__classyc_static_init_", 22) == 0
+                && it->addr != NULL) {
+              ((void (*) (void)) it->addr) ();
+            }
+          }
+        }
         result_code = call_jit_main (fun_addr, fun_argc, (void *) fun_argv, env);
         /* void main() has no return register — treat as exit 0 */
         if (main_func->u.func->nres == 0) result_code = 0;

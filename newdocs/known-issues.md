@@ -14,9 +14,6 @@ Known gaps:
 - A local `T arr[N];` does not run `T()` on each element (elements with user
   destructors are tracked per slot so `~T()` runs only after a store, and not
   after `move arr[i]`). `thread_local` class objects are not constructed.
-  File-scope constructors run only in the translation unit that defines `main`:
-  a global with a constructor in another file stays zeroed (a `List`, `Map`
-  or `Set` works zeroed, so collections are fine).
 
 Completed. Global and `static` class values are destroyed at process exit,
 last first, in every file, not only the one with `main`: each function that
@@ -26,12 +23,14 @@ uses one registers its file's destructor with `atexit` on first use
 Completed. A global, a file-scope `static`, and a function-local `static`
 of class type run the same default constructor a local `Tick t;` runs,
 when that constructor exists (no parameters, or every parameter has a
-default). File-scope objects run at the start of `main` (after global `dict`
-initializers), in definition order, including one declared after `main`. A
-function-local `static` runs the first time control reaches it, and not again
-(`global-ctor.cy`). A polymorphic object with no such constructor still
-gets only its type header, so a virtual call returns the zeroed fields
-instead of crashing (`bugs/023`).
+default). File-scope objects (and global `dict` initializers) run before
+`main` in every translation unit — via `.init_array` / `(__DATA,__mod_init_func)`
+in AOT and a pre-`main` module scan in the JIT/interpreter driver — in
+definition order within each file, including objects declared after `main`
+(`bugs/079`). A function-local `static` runs the first time control reaches
+it, and not again (`global-ctor.cy`). A polymorphic object with no such
+constructor still gets only its type header, so a virtual call returns the
+zeroed fields instead of crashing (`bugs/023`).
 
 A by-value field of a polymorphic class that has only parameterized
 constructors is a compile error (`poly-field-onlyarg.cy`: "field 'O'
